@@ -8,10 +8,11 @@
 
 export type IniData = Record<string, Record<string, string>>;
 
-export function parseIni(text: string): IniData {
+export function parseIni(text: string, duplicateKeys?: Set<string>): IniData {
   // Null-prototype records: an INI in a game folder is untrusted input, and a
   // key literally named __proto__ must not reach Object.prototype.
   const out: IniData = Object.create(null) as IniData;
+  const seen = duplicateKeys ? new Set<string>() : undefined;
   let section = '';
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -25,6 +26,11 @@ export function parseIni(text: string): IniData {
     const eq = line.indexOf('=');
     if (eq < 0) continue;
     const key = line.slice(0, eq).trim();
+    if (seen && duplicateKeys) {
+      const id = JSON.stringify([section.toLowerCase(), key.toLowerCase()]);
+      if (seen.has(id)) duplicateKeys.add(id);
+      seen.add(id);
+    }
     const value = line.slice(eq + 1).split(';')[0]!.trim();
     out[section] ??= Object.create(null) as Record<string, string>;
     out[section]![key] = value;

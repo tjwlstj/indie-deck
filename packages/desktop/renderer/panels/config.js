@@ -22,6 +22,7 @@ const config = {
   loadToken: 0,
   applyToken: 0,
   outcome: null,
+  repairOpen: false,
   seenSections: new Set(),
 };
 
@@ -34,6 +35,7 @@ export function resetConfigPanel() {
   config.gameId = null;
   config.gameRevision = -1;
   config.outcome = null;
+  config.repairOpen = false;
 }
 
 export function maySelectConfigGame(nextGameId) {
@@ -177,6 +179,11 @@ function renderFooterCount() {
   const footer = $('cfgFooter');
   if (!footer) return;
   const count = config.pending.size;
+  for (const button of document.querySelectorAll('#cfgRepair button')) {
+    button.disabled = config.busy || mutationBlocked() || count > 0;
+  }
+  const draftHint = $('cfgRepairDraft');
+  if (draftHint) draftHint.hidden = count === 0;
   footer.hidden = count === 0;
   const label = $('cfgCount');
   if (label) {
@@ -193,6 +200,11 @@ function renderOutcome() {
   log.hidden = !config.outcome;
   log.textContent = config.outcome?.text ?? '';
   log.dataset.outcome = config.outcome?.kind ?? '';
+  const repairLog = $('cfgRepairOutcome');
+  if (repairLog) {
+    repairLog.textContent = config.outcome?.repairFeedback ?? '';
+    repairLog.hidden = !repairLog.textContent;
+  }
 }
 
 function syncMutationControls() {
@@ -202,6 +214,51 @@ function syncMutationControls() {
   for (const node of host.querySelectorAll('input, select, button.toggle, .cfg-footer button')) {
     node.disabled = disabled;
   }
+  for (const node of host.querySelectorAll('#cfgRepair button')) node.disabled = disabled || config.pending.size > 0;
+}
+
+function renderRepair(host, current) {
+  if (current.translatorId !== 'xunity-autotranslator') return;
+  const repair = current.repair;
+  const card = el('details', 'cfg-technical');
+  card.id = 'cfgRepair';
+  card.open = config.repairOpen;
+  card.addEventListener('toggle', () => { if (card.isConnected) config.repairOpen = card.open; });
+  const count = repair?.changes.length ?? 0;
+  card.append(el('summary', null, count ? t('ui.config.repairCount', { count }) : t('ui.config.repairTitle')));
+  if (count) {
+    const list = el('ul', 'cfg-repair-list');
+    for (const change of repair.changes) {
+      const label = current.values.find((setting) => setting.id === change.id)?.label ?? change.key;
+      const item = el('li');
+      item.append(el('strong', null, label), el('div', 'plan-sub', retranslate(change.reason, 'key', 'params', 'text')),
+        el('code', null, `[${change.section}] ${change.key} · ${change.from || t('ui.config.none')} → ${change.to}`));
+      list.append(item);
+    }
+    card.append(el('p', 'plan-sub', current.location.path), list, el('p', 'cfg-help', t('ui.config.repairBackup')));
+    const fix = el('button', 'primary', t('ui.config.repairApply', { count }));
+    fix.addEventListener('click', () => apply(false, repair.reviewId));
+    card.append(fix);
+  } else card.append(el('p', 'cfg-help', t(repair ? 'ui.config.repairClear' : 'ui.config.repairUnavailable')));
+  const check = el('button', 'ghost', t('ui.config.repairCheck'));
+  check.addEventListener('click', async () => {
+    if (config.busy || config.pending.size || mutationBlocked()) return;
+    config.busy = true;
+    config.repairOpen = true;
+    const token = ++config.applyToken;
+    syncMutationControls();
+    try { await load(true); }
+    finally {
+      if (config.applyToken === token) { config.busy = false; syncMutationControls(); }
+    }
+  });
+  card.append(check);
+  const hint = el('p', 'cfg-help', t('ui.config.repairPending'));
+  hint.id = 'cfgRepairDraft';
+  const result = el('p', 'cfg-help');
+  result.id = 'cfgRepairOutcome';
+  card.append(hint, result);
+  host.append(card);
 }
 
 function section(host, id, label, settings, extra, initiallyOpen = false) {
@@ -239,6 +296,7 @@ function render() {
   const current = data.config;
 
   host.append(el('p', 'cfg-scope', t('ui.config.gameScope', undefined, 'These settings apply only to this game. Translation defaults affect new installations.')));
+  renderRepair(host, current);
   const technical = el('details', 'cfg-technical');
   technical.append(el('summary', null, t('ui.config.technicalDetails', undefined, 'Version, file and schema details')));
 
@@ -401,13 +459,14 @@ function planText(plan) {
   return lines.join('\n');
 }
 
-async function apply(previewOnly) {
+async function apply(previewOnly, repairReviewId) {
   if (config.busy || mutationBlocked()) return;
   const gameId = config.gameId;
   const translatorId = config.data?.config.translatorId;
   if (!gameId || !translatorId || state.selected !== gameId) return;
   const changes = [...config.pending.entries()].map(([id, value]) => ({ id, value }));
-  if (changes.length === 0) return;
+  if (repairReviewId ? changes.length > 0 : changes.length === 0) return;
+  if (repairReviewId) config.repairOpen = true;
 
   config.busy = true;
   const applyToken = ++config.applyToken;
@@ -432,7 +491,9 @@ async function apply(previewOnly) {
       return;
     }
 
-    const { plan, result } = await api.translatorConfig.write(gameId, translatorId, changes);
+    const { plan, result } = repairReviewId
+      ? await api.translatorConfig.repair(gameId, repairReviewId)
+      : await api.translatorConfig.write(gameId, translatorId, changes);
     if (applyToken !== config.applyToken || config.gameId !== gameId) return;
     if (state.selected !== gameId || !$('cfgLog')) {
       if (result) {
@@ -449,6 +510,9 @@ async function apply(previewOnly) {
     }
     config.outcome = { kind: 'saved', text: planText(plan) + `\n\n${t('ui.config.written', { count: result.changed, path: result.path }, '{count} setting(s) written to {path}')}` };
     if (result.backup) config.outcome.text += `\n${t('ui.config.backedUp', { path: result.backup }, 'original backed up to {path}')}`;
+    if (repairReviewId && result.backup) {
+      config.outcome.repairFeedback = t('ui.config.repairSaved', { count: result.changed, path: result.backup });
+    }
     config.outcome.text += `\n${t('ui.config.restartNotice', undefined, 'Restart the game to use saved settings.')}`;
     renderOutcome();
     config.pending.clear();
@@ -459,8 +523,10 @@ async function apply(previewOnly) {
   } catch (err) {
     if (applyToken === config.applyToken && state.selected === gameId && config.gameId === gameId && $('cfgLog')) {
       config.outcome = { kind: 'error', text: err.message };
+      if (repairReviewId) config.outcome.repairFeedback = err.message;
       renderOutcome();
       setStatus(err.message, 'err');
+      if (repairReviewId) await load(true);
     }
   } finally {
     if (applyToken === config.applyToken) {

@@ -35,6 +35,7 @@ import {
   planConfigChanges,
   redactConfigPlan,
   readGameConfig,
+  repairGameConfig,
   writeGameConfig,
   modHosts,
   readReceipts,
@@ -772,6 +773,25 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       && bar && bar.value >= 10 && bar.value < 90;
   })()`, 'streamed download progress');
   await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  const stableProgress = await evaluate<boolean>(`(async () => {
+    const { state } = await import('./store.js');
+    const card = document.querySelector('#detail .operation-card.active');
+    const row = document.querySelector('#gameList .game');
+    const initialBytes = state.operation.received;
+    const open = card?.querySelector('.operation-log-open');
+    open?.click();
+    const dialog = document.getElementById('installationLogDialog');
+    const log = document.getElementById('installationLogText');
+    const end = performance.now() + 3000;
+    while (state.operation.received === initialBytes && !state.operation.outcome && performance.now() < end)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const passed = dialog.open && state.operation.received > initialBytes && state.operation.log.length > 0
+      && log.textContent.includes(state.operation.log[0]) && card.isConnected && row?.isConnected;
+    document.getElementById('closeInstallationLog').click();
+    return passed && !dialog.open;
+  })()`);
+  if (!stableProgress) throw new Error('Streamed installation progress replaced the library or lost its live log.');
   const progressShot = process.env['INDIEDECK_FLOW_PROGRESS_SCREENSHOT'];
   if (progressShot) await writeFile(progressShot, (await window.webContents.capturePage()).toPNG());
   await evaluate(`(() => {
@@ -809,6 +829,17 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     return state.detail?.profile.id === ${JSON.stringify(start.gameId)}
       && !!document.querySelector('#detail .detail-sticky .operation-card.ok');
   })()`, 'completed operation detail');
+  const recoveredLog = await evaluate<boolean>(`(async () => {
+    const { state } = await import('./store.js');
+    document.getElementById('openInstallationLog').click();
+    const logs = state.operation.log;
+    const text = document.getElementById('installationLogText').textContent;
+    const open = document.getElementById('installationLogDialog').open;
+    document.getElementById('closeInstallationLog').click();
+    return open && logs.length > 1 && text.includes(logs[0]) && text.includes(logs.at(-1));
+  })()`);
+  if (!recoveredLog) throw new Error('The installation log did not survive reload and completion.');
+  console.log('[smoke] live installation log retained across streamed progress, reload and completion');
   const settingsFile = path.join(requireGamePath(start.gameId), 'BepInEx/config/AutoTranslatorConfig.ini');
   const settingsBeforePreview = await readFile(settingsFile);
   await waitFor(`!!document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]')`, 'game translation settings');
@@ -859,6 +890,22 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   const settingsAfter = await readFile(settingsFile, 'utf8');
   if (!settingsAfter.includes('UseSimplest=True') || (await loadConfig()).defaults.targetLanguage !== 'ko') throw new Error('Provider options or launcher defaults were unexpectedly changed.');
   console.log('[smoke] translation form preview/save → persistent feedback → non-secret provider boolean → fallback controls → independent launcher defaults passed');
+  const lineBreak = settingsAfter.includes('\r\n') ? '\r\n' : '\n';
+  const brokenSettings = /^EnableBatching=.*$/m.test(settingsAfter)
+    ? settingsAfter.replace(/^EnableBatching=[^\r\n]*/m, 'EnableBatching=invalid')
+    : settingsAfter + [ '', '[Behaviour]', 'EnableBatching=invalid', '' ].join(lineBreak);
+  await writeFile(settingsFile, brokenSettings);
+  await evaluate(`(() => {
+    const panel = document.getElementById('cfgRepair'); panel.open = true; panel.querySelector('button.ghost').click();
+  })()`);
+  await waitFor(`document.querySelector('#cfgRepair button.primary:not(:disabled)') && document.querySelector('#cfgRepair code')?.textContent.includes('EnableBatching')`, 'repair preview for invalid existing settings');
+  if ((await readFile(settingsFile, 'utf8')) !== brokenSettings) throw new Error('Repair preview changed the settings file.');
+  await evaluate(`document.querySelector('#cfgRepair button.primary').click()`);
+  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'saved' && !!document.querySelector('#cfgRepair') && !document.querySelector('#cfgRepair button.primary')`, 'repair saved with refreshed diagnostics');
+  if ((await readFile(settingsFile, 'utf8')) !== brokenSettings.replace('EnableBatching=invalid', 'EnableBatching=True')) {
+    throw new Error('The repair did not preserve the other translation settings.');
+  }
+  console.log('[smoke] targeted translation settings repair preview and apply passed');
   // Restore this disposable fixture before independent font ownership tests.
   // Actual user edits must never become removable original files via a font.
   await writeFile(settingsFile, settingsBeforePreview);
@@ -2076,9 +2123,21 @@ function installBlockReason(
 
 async function runMaintenance(
   request: OperationRequest, plan: TranslatorPlan | undefined, options: FontResolveOptions,
-  report: (update: ProgressUpdate) => void,
+  publish: (update: ProgressUpdate) => void,
   translatorMaintenance?: TranslatorMaintenancePreview,
 ): Promise<OperationResult> {
+  let lastPhase: ProgressUpdate['phase'];
+  let lastStep: number | undefined;
+  const report = (update: ProgressUpdate) => {
+    if (update.phase && (update.phase !== lastPhase || (update.stepIndex !== undefined && update.stepIndex !== lastStep))) {
+      lastPhase = update.phase;
+      lastStep = update.stepIndex;
+      const label = t('ui.operation.phase.' + update.phase);
+      const step = update.stepIndex && update.stepCount ? t('ui.operation.step', { current: update.stepIndex, total: update.stepCount }) : '';
+      if (!update.log) update = { ...update, log: step ? step + ' · ' + label : label };
+    }
+    publish(update);
+  };
   let result: OperationResult = {
     status: 'failed', mutationStatus: 'rolled-back', rollbackStatus: 'not-run',
     rollbackFailures: [], refreshStatus: 'failed',
@@ -2927,8 +2986,13 @@ function register(): void {
     return redactConfigPlan(plan);
   });
 
-  handleMutation('config:write', async (gameId: string, translatorId: string, changes: ConfigChange[]) => {
+  handleMutation('config:write', async (gameId: string, translatorId: string, changes: ConfigChange[], repairReviewId?: string) => {
     const { schema, config, profile } = await configContext(gameId, translatorId);
+    if (repairReviewId !== undefined) {
+      const repaired = await repairGameConfig(schema, profile, config, repairReviewId);
+      markGameChanged(gameId);
+      return repaired;
+    }
     const plan = planConfigChanges(schema, config, sanitiseChanges(changes), {
       fontBundles: profile.installedFontBundles,
     });

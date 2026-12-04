@@ -10,7 +10,7 @@ import { applyStaticTranslations, t } from './i18n.js';
 import { renderGameList as drawGameList, renderSidebar } from './panels/library.js';
 import { SECTIONS } from './panels/index.js';
 import { hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
-import { operationCard } from './panels/detail.js';
+import { operationCard, updateOperationProgress } from './panels/detail.js';
 import { refreshMToolStatus, syncMToolIntegrationControls } from './panels/mtool.js';
 import { archiveProgressLabel, bindArchiveEvents, recoverArchiveProgress, refreshArchiveRecords } from './panels/archives.js';
 import { releaseThumbnails } from './thumbnail.js';
@@ -145,12 +145,13 @@ function operationLabel(operation) {
 }
 
 /** Global operation chrome remains visible in both the library and settings. */
-function renderOperationChrome() {
+function renderTaskIndicator() {
   const operation = state.operation;
   const task = $('taskStatus');
   if (operation && !state.archiveBusy && !isArchiveActive(state.archiveProgress)) {
     task.hidden = false;
-    task.textContent = operationLabel(operation);
+    const label = operationLabel(operation);
+    if (task.textContent !== label) task.textContent = label;
     task.classList.toggle('terminal', Boolean(operation.outcome));
     task.classList.toggle('failed', Boolean(operation.outcome && operation.outcome.status === 'failed'));
     task.classList.toggle(
@@ -173,6 +174,12 @@ function renderOperationChrome() {
     task.classList.remove('terminal', 'failed', 'warning');
   }
 
+  $('openInstallationLog').hidden = !operation;
+  renderInstallationLog(operation);
+}
+
+function renderOperationChrome() {
+  renderTaskIndicator();
   $('scan').disabled = libraryBusy || mutationBlocked();
   setSettingsMutationDisabled();
   syncMToolIntegrationControls();
@@ -385,12 +392,58 @@ function outcomeStatus(outcome) {
   return t('ui.operation.failedRollbackPartial', undefined, 'The task failed and some changes could not be restored.');
 }
 
+let progressFrame = 0;
+let shownLog;
+let shownOutcome;
+
+function renderInstallationLog(operation) {
+  const dialog = $('installationLogDialog');
+  if (!dialog.open) return;
+  if (!operation) {
+    dialog.close();
+    return;
+  }
+  const status = $('installationLogStatus');
+  const label = operation.outcome ? outcomeStatus(operation.outcome) : operationLabel(operation);
+  if (status.textContent !== label) status.textContent = label;
+  if (shownLog === operation.log && shownOutcome === operation.outcome) return;
+  shownLog = operation.log;
+  shownOutcome = operation.outcome;
+  const area = $('installationLogText');
+  const follow = area.scrollHeight - area.clientHeight - area.scrollTop <= 4;
+  const lines = [...operation.log];
+  if (operation.outcome?.error) lines.push(operation.outcome.error);
+  if (operation.outcome?.refreshError) lines.push(operation.outcome.refreshError);
+  for (const failure of operation.outcome?.rollbackFailures ?? []) lines.push(failure.path + ': ' + failure.error);
+  area.textContent = lines.join('\n') || t('ui.operation.waitingForLog', undefined, 'Waiting for the first log entry…');
+  if (follow) area.scrollTop = area.scrollHeight;
+}
+
+function openInstallationLog() {
+  if (!state.operation || $('installationLogDialog').open) return;
+  shownLog = undefined;
+  $('installationLogDialog').showModal();
+  renderInstallationLog(state.operation);
+  $('installationLogText').scrollTop = $('installationLogText').scrollHeight;
+}
+
 function onMaintenanceProgress(progress) {
   const next = reduceOperationProgress(state.operation, progress);
   if (next === state.operation) return;
+  const entering = !state.operation;
   state.operation = next;
-  setStatus(operationLabel(next));
-  showOperationState();
+  if (entering) showOperationState();
+  if (progressFrame) return;
+  // Reduce every event immediately. Paint the newest active snapshot once per frame.
+  progressFrame = requestAnimationFrame(() => {
+    progressFrame = 0;
+    const operation = state.operation;
+    if (!operation || operation.outcome) return;
+    const label = operationLabel(operation);
+    if ($('status').textContent !== label) setStatus(label);
+    renderTaskIndicator();
+    updateOperationProgress($('detail').querySelector('.operation-card.active'), operation);
+  });
 }
 
 async function onMaintenanceOutcome(outcome, { present = true } = {}) {
@@ -434,6 +487,15 @@ async function onMaintenanceOutcome(outcome, { present = true } = {}) {
 
 function bindMaintenanceEvents() {
   // Exactly one subscription for the lifetime of this renderer document.
+  $('openInstallationLog').addEventListener('click', openInstallationLog);
+  window.addEventListener('indiedeck:open-installation-log', openInstallationLog);
+  $('installationLogDialog').addEventListener('close', () => {
+    // Completion can replace the detail button that originally opened the log.
+    if (document.activeElement === document.body && !$('openInstallationLog').hidden) $('openInstallationLog').focus();
+    shownLog = undefined;
+    shownOutcome = undefined;
+  });
+  $('closeInstallationLog').addEventListener('click', () => $('installationLogDialog').close());
   api.on.maintenanceProgress(onMaintenanceProgress);
   api.on.maintenanceOutcome((outcome) => void onMaintenanceOutcome(outcome));
 }

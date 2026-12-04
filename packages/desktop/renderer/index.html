@@ -44,6 +44,7 @@
           title="Open the game for this task"
           hidden
         ></button>
+        <button id="openInstallationLog" aria-haspopup="dialog" aria-controls="installationLogDialog" class="ghost" type="button" data-i18n="ui.operation.showLog" hidden>Installation log</button>
         <button id="scan" class="ghost" data-i18n-attr="title:ui.app.refreshTitle" title="Rescan library roots">
           <span data-i18n="ui.app.refresh">Refresh</span>
         </button>
@@ -266,6 +267,12 @@
       <span id="counts" class="muted"></span>
     </footer>
 
+    <dialog id="installationLogDialog" class="library-options-dialog installation-log-dialog" aria-labelledby="installationLogHeading">
+      <h2 id="installationLogHeading" data-i18n="ui.operation.showLog">Installation log</h2>
+      <p id="installationLogStatus" role="status"></p>
+      <pre id="installationLogText" class="operation-log" tabindex="0" aria-labelledby="installationLogHeading"></pre>
+      <button id="closeInstallationLog" class="ghost" type="button" data-i18n="ui.operation.dismiss" autofocus>Close</button>
+    </dialog>
     <script type="module" src="app.js"></script>
   </body>
 </html>

@@ -42,8 +42,8 @@ const { state, subscribe } = await import('../packages/desktop/renderer/store.js
 const { renderGameList } = await import('../packages/desktop/renderer/panels/library.js');
 const idA = '0123456789abcdef', idB = 'fedcba9876543210', idC = 'aaaaaaaaaaaaaaaa';
 state.games = [
-  { id: idA, name: 'Demo', path: 'C:/fixture/A/Demo', engineId: 'unity', engineName: 'Unity', arch: 'unknown', installedTranslators: [] },
-  { id: idB, name: ' demo ', path: 'C:/fixture/B/Demo', engineId: 'rpg', engineName: 'RPG Maker', arch: 'unknown', installedTranslators: [] },
+  { id: idA, name: 'RJ001', title: 'Demo', path: 'C:/fixture/A/RJ001', engineId: 'unity', engineName: 'Unity', arch: 'unknown', installedTranslators: [] },
+  { id: idB, name: 'RJ002', title: 'Demo', path: 'C:/fixture/B/RJ002', engineId: 'rpg', engineName: 'RPG Maker', arch: 'unknown', installedTranslators: [] },
   { id: idC, name: 'Other', path: 'C:/fixture/C/Other', engineId: 'unity', engineName: 'Unity', arch: 'unknown', installedTranslators: [] },
 ];
 let selections = 0;
@@ -68,6 +68,9 @@ assert.equal(state.libraryPreferencesError, false);
 
 if (phase === 'write') {
   assert.equal(rows().length, 3);
+  const first = rows().find(row => row.dataset.gameId === idA);
+  assert.equal(rowName(first), 'Demo — RJ001');
+  assert.equal(first.getAttribute('aria-label'), 'Demo');
   const other = rows().find((row) => rowName(row) === 'Other');
   findClass(other, 'favorite-toggle').click();
   assert.equal(selections, 0, 'the favorite button must not select or launch the game');

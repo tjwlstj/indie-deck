@@ -5,7 +5,9 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { detectGame, isGameExecutableName, scanLibrary } from '../src/detect/index.ts';
 import { loadRegistry } from '../src/registry/index.ts';
+import { findGames, libraryPath, loadLibrary, refreshLibraryGame } from '../src/library/index.ts';
 import { peArchFromBuffer } from '../src/util/pe.ts';
+import { FsProbe } from '../src/util/fsx.ts';
 
 const reg = loadRegistry();
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'indiedeck-detect-'));
@@ -72,7 +74,7 @@ test('detects a Mono Unity game and its version', () => {
   assert.equal(profile.executable, 'Game.exe', 'the exe paired with _Data wins over helpers');
 });
 
-test('detects an IL2CPP Unity game, including a Unity China build string', () => {
+test('IL2CPP bulk scans skip metadata; a deep scan shares one capped read for both features', (context) => {
   const root = makeGame('unity-il2cpp', {
     'Yog.exe': fakeExe(0x8664),
     'UnityPlayer.dll': 'stub',
@@ -81,23 +83,58 @@ test('detects an IL2CPP Unity game, including a Unity China build string', () =>
     'Yog_Data/il2cpp_data/Metadata/global-metadata.dat': 'TMProUnityEngine.InputSystem',
   });
 
+  const head = context.mock.method(FsProbe.prototype, 'head');
+  const metadataReads = () => head.mock.calls.filter(call => call.arguments[0].endsWith('/global-metadata.dat'));
+  const shallow = detectGame(reg, root);
+  assert.equal(metadataReads().length, 0);
+  assert.equal(shallow?.unity?.usesTextMeshPro, undefined);
   const profile = detectGame(reg, root, { deep: true });
   assert.ok(profile);
   assert.equal(profile.unity?.backend, 'il2cpp');
   assert.equal(profile.unity?.version, '2021.3.23f1c1');
   assert.equal(profile.unity?.usesTextMeshPro, true);
   assert.equal(profile.unity?.usesNewInputSystem, true);
+  assert.deepEqual(metadataReads().map(call => call.arguments[1]), [24 * 1024 * 1024]);
+  fs.truncateSync(path.join(root, 'Yog_Data/il2cpp_data/Metadata/global-metadata.dat'));
+  const empty = detectGame(reg, root, { deep: true });
+  assert.equal(empty?.unity?.usesTextMeshPro, undefined);
+  assert.equal(empty?.unity?.usesNewInputSystem, undefined);
 });
 
 test('an unrelated _Data folder does not hide the Unity executable and its matching payload', () => {
   const root = makeGame('MultiData', {
-    'A_Data/note.txt': 'fixture', 'Starlight_Data/Managed/Assembly-CSharp.dll': 'fixture',
+    'A_Data/app.info': 'Other studio\nOther game', 'Starlight_Data/Managed/Assembly-CSharp.dll': 'fixture',
+    'Starlight_Data/app.info': '\ufeffStudio\r\n  별빛 이야기  \r\n',
     'Starlight.exe': fakeExe(0x8664), 'LaunchConfig.exe': Buffer.alloc(1000), 'UnityPlayer.dll': 'fixture',
   });
   const profile = detectGame(reg, root);
   assert.equal(profile?.executable, 'Starlight.exe');
   assert.equal(profile?.unity?.backend, 'mono');
   assert.equal(profile?.unity?.dataDir, 'Starlight_Data');
+  assert.equal(profile?.title, '별빛 이야기');
+  assert.equal(profile?.name, 'MultiData');
+});
+
+test('refresh updates the stored title in place and still finds the original folder', async () => {
+  const root = makeGame('RJFixture_v2', {
+    'Game.exe': fakeExe(0x8664), 'UnityPlayer.dll': 'fixture', 'Game_Data/app.info': 'Studio only',
+  });
+  const dataDir = path.join(tmp, 'title-refresh-index');
+  const first = await refreshLibraryGame(reg, root, { dataDir, deep: false });
+  assert.equal(first.profile?.title, undefined);
+  // Older RPG Maker imports could persist a JSON value instead of display text.
+  const legacy = JSON.parse(fs.readFileSync(libraryPath(dataDir), 'utf8'));
+  legacy.games[0].title = { invalid: true };
+  fs.writeFileSync(libraryPath(dataDir), JSON.stringify(legacy));
+  assert.equal((await loadLibrary(dataDir)).games[0]?.title, undefined);
+  fs.writeFileSync(path.join(root, 'Game_Data', 'app.info'), 'Studio\n달의 문');
+  await refreshLibraryGame(reg, root, { dataDir, deep: false });
+  const index = await loadLibrary(dataDir);
+  assert.equal(index.games.length, 1);
+  assert.equal(findGames(index, '달의 문')[0]?.path, root);
+  assert.equal(findGames(index, 'RJFixture_v2')[0]?.title, '달의 문');
+  fs.writeFileSync(path.join(root, 'Game_Data', 'app.info'), 'Studio\nTitle\n' + 'x'.repeat(4096));
+  assert.equal(detectGame(reg, root)?.title, undefined);
 });
 
 test("detects Ren'Py and reads its version", () => {
@@ -130,13 +167,37 @@ test('separates RPG Maker MV from MZ and reads the game title', () => {
     'nw.dll': 'stub',
     'package.json': '{"name":"mz"}',
     'js/rmmz_core.js': '//',
-    'data/System.json': JSON.stringify({ gameTitle: 'New School' }),
+    'www/data/System.json': JSON.stringify({ gameTitle: 'Unrelated folder' }),
+    'data/System.json': '\ufeff' + JSON.stringify({ gameTitle: 'New School' }),
   });
 
   assert.equal(detectGame(reg, mv)?.engineId, 'rpgmaker-mv');
   assert.equal(detectGame(reg, mv)?.title, 'Old School');
   assert.equal(detectGame(reg, mz)?.engineId, 'rpgmaker-mz');
   assert.equal(detectGame(reg, mz)?.title, 'New School');
+});
+
+test('RPG Maker nested deployment uses an explicit window title when System.json has an invalid title', () => {
+  const root = makeGame('rpg-nested', {
+    'Game.exe': fakeExe(0x8664), 'www/js/rpg_core.js': '//',
+    'www/data/System.json': '{"gameTitle":{"invalid":true}}',
+    'www/package.json': '\ufeff{"name":"internal-id","window":{"title":"  夜の庭  "}}',
+    'data/System.json': '{"gameTitle":"Stray root data"}',
+  });
+  assert.equal(detectGame(reg, root)?.title, '夜の庭');
+  fs.writeFileSync(path.join(root, 'www', 'package.json'), '{"name":"internal-id","window":{"title":" "}}');
+  assert.equal(detectGame(reg, root)?.title, undefined);
+});
+
+test('RGSS uses a complete Title field from the Game section of UTF-16 Game.ini', () => {
+  const ini = '[Other]\r\nTitle=Unrelated\r\n[Game]\r\nSubtitle=Decoy\r\nTitle=별빛\r\nLibrary=RGSS301.dll\r\n';
+  const root = makeGame('rgss-title', {
+    'Game.exe': fakeExe(0x014c), 'Game.rgss3a': 'fixture',
+    'Game.ini': Buffer.from('\ufeff' + ini, 'utf16le'),
+  });
+  assert.equal(detectGame(reg, root)?.title, '별빛');
+  fs.writeFileSync(path.join(root, 'Game.ini'), ini.replace('Title=별빛', 'Title='));
+  assert.equal(detectGame(reg, root)?.title, undefined);
 });
 
 test('distinguishes BepInEx 5 from BepInEx 6 by its negative marker', () => {

@@ -302,7 +302,8 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
   const focus = captureListFocus(container);
   releaseThumbnails(container);
   clear(container);
-  const games = visibleGames();
+  const duplicates = duplicateNameCounts(state.games);
+  const games = visibleGames(duplicates);
   if (state.selected && !games.some(game => game.id === state.selected)) {
     state.selected = null;
     state.detail = null;
@@ -323,7 +324,6 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
     return;
   }
 
-  const duplicates = duplicateNameCounts(state.games);
   const favorites = new Set(state.libraryPreferences.favorites);
   if (games.length === 0) container.append(el('p', 'empty-library', t('ui.library.noMatches', undefined, 'No games match these filters.')));
   for (const game of games) {
@@ -349,13 +349,13 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
       row.append(hidden);
     }
 
-    row.append(el('div', 'name', game.title && game.title !== game.name ? `${game.name} — ${game.title}` : game.name));
+    row.append(el('div', 'name', game.title && game.title !== game.name ? `${game.title} — ${game.name}` : game.name));
     row.append(el('span', `dot ${healthDot(game)}`));
     const isFavorite = favorites.has(game.id);
     const favoriteLabel = isFavorite ? t('ui.library.favoriteRemove', undefined, 'Remove from favorites') : t('ui.library.favoriteAdd', undefined, 'Add to favorites');
     const favoriteButton = el('button', 'favorite-toggle', isFavorite ? '★' : '☆');
     favoriteButton.type = 'button'; favoriteButton.title = favoriteLabel;
-    favoriteButton.setAttribute('aria-label', `${favoriteLabel}: ${game.name}`);
+    favoriteButton.setAttribute('aria-label', `${favoriteLabel}: ${game.title || game.name}`);
     favoriteButton.setAttribute('aria-pressed', String(isFavorite));
     favoriteButton.disabled = !state.libraryPreferencesLoaded || state.libraryPreferencesError || mutationBlocked();
     favoriteButton.addEventListener('click', (event) => {

@@ -303,6 +303,7 @@ export function createSecurityScanner(options: SecurityScannerOptions = {}) {
     const signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
     try {
       const engine = await resolve(signal);
+      checked(signal);
       if (engine.status.state !== 'ready' || !engine.executable) return result('not-checked', engine.status.reason ?? 'engine-unavailable', undefined, engine.status);
       const before = await fingerprintSecurityTarget(target, { ...limits, signal });
       checked(signal);
@@ -315,6 +316,7 @@ export function createSecurityScanner(options: SecurityScannerOptions = {}) {
       const after = await fingerprintSecurityTarget(target, { ...limits, signal });
       if (JSON.stringify(before) !== JSON.stringify(after)) return result('not-checked', 'target-changed', undefined, engine.status);
       const final = await resolve(signal);
+      checked(signal);
       if (final.status.state !== 'ready' || final.executable !== engine.executable || final.sha256 !== engine.sha256 || final.status.engineVersion !== engine.status.engineVersion || final.status.signatureVersion !== engine.status.signatureVersion) return result('not-checked', 'engine-changed', undefined, engine.status);
       return result('clean', undefined, after, final.status);
     } catch (error) {

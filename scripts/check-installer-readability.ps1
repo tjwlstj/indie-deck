@@ -1,4 +1,4 @@
-# Hosted-only, non-installing inspection of the installer created by this job.
+# Hosted-only inspection of the current installer, using a fresh per-user fixture.
 # No display scaling, font installation, locale or personal settings are changed.
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:CI -ne 'true' -or
@@ -11,6 +11,7 @@ $taskExe = [IO.Path]::GetFullPath((Join-Path $PWD "release\IndieDeck-Setup-$task
 if ($env:INDIEDECK_INSTALLER_PROBE_EXE -cne $taskExe -or -not (Test-Path -LiteralPath $taskExe -PathType Leaf)) { throw 'Only the current fixed installer may be probed.' }
 $taskParent = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path
 $taskFixture = Join-Path $taskParent ('indiedeck-installer-font-' + [guid]::NewGuid().ToString('N'))
+$taskDestination = Join-Path $taskFixture 'IndieDeck'
 $taskEvidence = Join-Path $PWD 'out\installer-readability'
 New-Item -ItemType Directory -Path $taskFixture | Out-Null
 New-Item -ItemType Directory -Path $taskEvidence -Force | Out-Null
@@ -36,12 +37,16 @@ public static class IndieDeckInstallerNative {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent, int id);
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int mode);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
  [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr ReadText(IntPtr h, uint m, IntPtr w, StringBuilder text, uint flags, uint timeout, out IntPtr result);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
  [DllImport("gdi32.dll",CharSet=CharSet.Unicode)] public static extern int GetObject(IntPtr h, int size, out LOGFONT font);
@@ -65,6 +70,19 @@ public static class IndieDeckInstallerNative {
   return found;
  }
  public static IntPtr[] Children(IntPtr parent) { var all=new List<IntPtr>(); EnumChildWindows(parent,(h,l)=>{all.Add(h);return all.Count<256;},IntPtr.Zero);return all.ToArray(); }
+ public static IntPtr VisibleControl(IntPtr parent, string className, int id) {
+  foreach(var h in Children(parent)) {
+   if(GetDlgCtrlID(h)!=id || !IsWindowVisible(h)) continue;
+   var cls=new StringBuilder(64); GetClassName(h,cls,cls.Capacity);
+   if(String.Equals(cls.ToString(),className,StringComparison.OrdinalIgnoreCase)) return h;
+  }
+  return IntPtr.Zero;
+ }
+ public static string ControlText(IntPtr h) {
+  var text=new StringBuilder(2048); IntPtr result;
+  if(h==IntPtr.Zero || ReadText(h,0x000D,new IntPtr(text.Capacity),text,2,1000,out result)==IntPtr.Zero) return "";
+  return text.ToString();
+ }
  public static string ResolveLocalFont(ref LOGFONT requested) {
   // GDI handles are process-private: never select the wizard's borrowed HFONT.
   // https://learn.microsoft.com/en-us/windows/win32/sysinfo/gdi-objects
@@ -112,12 +130,11 @@ try {
     if (-not $taskResult.manifestDpiAware) { throw 'Compiled installer does not declare DPI awareness.' }
     [IO.File]::WriteAllText((Join-Path $taskEvidence 'manifest.xml'), $taskXmlText, [Text.UTF8Encoding]::new($false))
   } finally { [void][IndieDeckInstallerNative]::FreeLibrary($taskModule) }
-  # A normal wizard is created but no navigation/installation button is clicked.
-  # All cleanup below is confined to this exact owned Process object/PID.
+  # Open the real directory page, skipping the optional account scope selector.
   $taskPriorTemp=$env:TEMP; $taskPriorTmp=$env:TMP
   try {
     $env:TEMP=$taskFixture; $env:TMP=$taskFixture
-    $taskInstaller = Start-Process -FilePath $taskExe -ArgumentList @("/D=$taskFixture\UnusedInstall") -WindowStyle Hidden -PassThru
+    $taskInstaller = Start-Process -FilePath $taskExe -ArgumentList @('/currentuser', "/D=$taskDestination") -WindowStyle Hidden -PassThru
   } finally { $env:TEMP=$taskPriorTemp; $env:TMP=$taskPriorTmp }
   $taskWindow = [IntPtr]::Zero
   for ($taskN=0; $taskN -lt 100 -and $taskWindow -eq [IntPtr]::Zero; $taskN++) {
@@ -162,8 +179,36 @@ try {
       throw "The wizard's $taskRequiredClass controls did not resolve to the expected 10 pt Malgun Gothic font. Local font mapper returned [$taskObservedFaces]; the requested font may be unavailable on this runner."
     }
   }
+  $taskDirectoryBox = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'Edit',1019)
+  if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) { throw 'Wizard destination did not match the isolated fixture.' }
+  $taskNext = [IndieDeckInstallerNative]::GetDlgItem($taskWindow,1)
+  if (-not [IndieDeckInstallerNative]::IsWindowEnabled($taskNext) -or
+      -not [IndieDeckInstallerNative]::PostMessage($taskNext,0x00F5,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Could not start the fixture installation.' }
+  $taskResult.maxVisibleDetailRows=0
+  $taskResult.sawProgressBar=$false
+  $taskDeadline = [DateTime]::UtcNow.AddSeconds(90)
+  $taskInstalledExe = Join-Path $taskDestination 'IndieDeck.exe'
+  $taskUninstaller = Join-Path $taskDestination 'Uninstall IndieDeck.exe'
+  while ([DateTime]::UtcNow -lt $taskDeadline -and -not $taskInstaller.HasExited) {
+    $taskProgress = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'msctls_progress32',1004)
+    $taskList = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'SysListView32',1016)
+    if ($taskProgress -ne [IntPtr]::Zero -and $taskList -ne [IntPtr]::Zero) {
+      $taskResult.sawProgressBar=$true
+      $taskRows=[IntPtr]::Zero
+      # LVM_GETITEMCOUNT returns a scalar and takes no cross-process pointer.
+      if ([IndieDeckInstallerNative]::SendMessageTimeout($taskList,0x1004,[IntPtr]::Zero,[IntPtr]::Zero,2,500,[ref]$taskRows) -ne [IntPtr]::Zero) {
+        $taskResult.maxVisibleDetailRows=[Math]::Max($taskResult.maxVisibleDetailRows,$taskRows.ToInt32())
+      }
+    }
+    if ($taskResult.sawProgressBar -and [IndieDeckInstallerNative]::IsWindowEnabled($taskNext) -and
+        (Test-Path -LiteralPath $taskInstalledExe -PathType Leaf) -and (Test-Path -LiteralPath $taskUninstaller -PathType Leaf)) {
+      $taskResult.installationPerformed=$true
+      break
+    }
+    Start-Sleep -Milliseconds 75
+  }
+  if (-not $taskResult.installationPerformed -or $taskResult.maxVisibleDetailRows -lt 3) { throw 'The wizard did not finish with a visible progress bar and live installation details.' }
   $taskResult.passed=$true
-  Write-Output '[installer-readability] PASS: compiled DPI manifest and actual wizard font verified; no installation performed.'
 } catch {
   $taskResult.error=$_.Exception.Message
   throw
@@ -173,9 +218,24 @@ try {
     if ($taskOwnedWindow -ne [IntPtr]::Zero) { [void][IndieDeckInstallerNative]::PostMessage($taskOwnedWindow,0x10,[IntPtr]::Zero,[IntPtr]::Zero) }
     if (-not $taskInstaller.WaitForExit(4000)) { $taskInstaller.Kill(); $taskInstaller.WaitForExit() }
   }
-  [IO.File]::WriteAllText((Join-Path $taskEvidence 'result.json'),($taskResult | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
   $taskResolved=[IO.Path]::GetFullPath($taskFixture)
   if ([IO.Path]::GetDirectoryName($taskResolved) -ne $taskParent -or -not [IO.Path]::GetFileName($taskResolved).StartsWith('indiedeck-installer-font-')) { throw 'Refusing unexpected fixture cleanup.' }
-  if (Test-Path -LiteralPath (Join-Path $taskResolved 'UnusedInstall\IndieDeck.exe')) { throw 'The inspection unexpectedly installed the application; preserving it for inspection.' }
-  Remove-Item -LiteralPath $taskResolved -Recurse -Force
+  try {
+    $taskCleanupExe=Join-Path $taskResolved 'IndieDeck\Uninstall IndieDeck.exe'
+    if (Test-Path -LiteralPath $taskCleanupExe -PathType Leaf) {
+      $taskCleanup=Start-Process -FilePath $taskCleanupExe -ArgumentList @('/currentuser','/S') -WindowStyle Hidden -Wait -PassThru
+      if ($taskCleanup.ExitCode -ne 0) { throw "Fixture uninstaller returned $($taskCleanup.ExitCode)." }
+      for ($taskN=0; $taskN -lt 50 -and (Test-Path -LiteralPath $taskDestination); $taskN++) { Start-Sleep -Milliseconds 200 }
+      if (Test-Path -LiteralPath $taskDestination) { throw 'Fixture uninstaller did not remove its installation directory.' }
+      $taskResult.uninstalled=$true
+    }
+    Remove-Item -LiteralPath $taskResolved -Recurse -Force
+  } catch {
+    $taskResult.passed=$false
+    $taskResult.cleanupError=$_.Exception.Message
+    throw
+  } finally {
+    [IO.File]::WriteAllText((Join-Path $taskEvidence 'result.json'),($taskResult | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
+  }
 }
+Write-Output '[installer-readability] PASS: compiled DPI, wizard font, visible progress and live detail rows verified; fixture uninstalled.'

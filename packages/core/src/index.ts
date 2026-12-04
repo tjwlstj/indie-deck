@@ -71,6 +71,7 @@ export { runProbes, type ProbeContext, type ProbeResult } from './detect/probes.
 
 export {
   readGameConfig,
+  repairGameConfig,
   planConfigChanges,
   redactConfigPlan,
   writeGameConfig,

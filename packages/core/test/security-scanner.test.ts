@@ -171,6 +171,17 @@ test('cancellation and a total scan timeout produce no verdict and do not global
   assert.equal(slow.calls.some((call) => call.args.includes('-Cancel')), false);
 });
 
+test('cancellation during engine inspection stays cancelled even if the health check also fails', async () => {
+  const controller = new AbortController();
+  const item = fixture({}, async () => {
+    controller.abort();
+    return { code: 1, stdout: '' };
+  });
+  const result = await item.scanner.scanTarget(item.target, { signal: controller.signal });
+  assert.equal(result.verdict, 'not-checked');
+  assert.equal(result.reason, 'cancelled');
+});
+
 test('signature refresh is explicit, accepts stale intelligence and verifies fresh status after the update', async () => {
   let updated = false;
   const item = fixture({}, (request) => {

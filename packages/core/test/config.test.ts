@@ -8,6 +8,7 @@ import {
   planConfigChanges,
   readGameConfig,
   redactConfigPlan,
+  repairGameConfig,
   writeGameConfig,
   resolveMapping,
 } from '../src/config/index.ts';
@@ -135,6 +136,57 @@ test('the installed version comes from the assembly, not the Migrations tag', as
   assert.equal(config.detected.version, '5.4.5');
   assert.equal(config.detected.confidence, 'community');
   assert.ok(config.warnings.some((w) => /Migrations tag/.test(w.text)));
+});
+
+test('installed Unity settings repair previews only present invalid values and backs up the exact original', async () => {
+  const broken = REAL_CONFIG.replace('Tag=5.4.5', 'Tag=5.6.1')
+    .replace('MaxCharactersPerTranslation=2000', 'MaxCharactersPerTranslation=-5 ;custom note\r\nEnableBatching=maybe\r\nMinDialogueChars=12');
+  const root = makeGame('repair-current', { config: broken });
+  const profile = detectGame(reg, root)!;
+  const read = () => readGameConfig(reg, schemas, profile, schema.translator);
+  const current = await read(), review = current.repair!;
+  assert.deepEqual(review.changes.map(({ key, from, to }) => [key, from, to]), [
+    ['MaxCharactersPerTranslation', '-5', '2000'], ['EnableBatching', 'maybe', 'True'],
+  ]);
+  const ini = path.join(root, current.location.path);
+  assert.equal(await fsp.readFile(ini, 'utf8'), broken);
+  assert.ok(!JSON.stringify(review).includes('secret-key'));
+  const { result } = await repairGameConfig(schema, profile, await read(), review.reviewId);
+  assert.equal(await fsp.readFile(path.join(root, result.backup!), 'utf8'), broken);
+  assert.equal(await fsp.readFile(ini, 'utf8'), broken.replace('=-5 ;', '=2000 ;').replace('=maybe', '=True'));
+  assert.deepEqual((await read()).repair?.changes, []);
+  await assert.rejects(repairGameConfig(schema, profile, await read(), review.reviewId));
+});
+
+test('repair rejects stale reviewed values, skips duplicate keys and needs the installed version mapping', async () => {
+  const broken = REAL_CONFIG.replace('MaxCharactersPerTranslation=2000', 'MaxCharactersPerTranslation=0\r\nEnableBatching=wrong\r\nEnableBatching=also-wrong');
+  const root = makeGame('repair-stale', { config: broken }), profile = detectGame(reg, root)!;
+  const read = () => readGameConfig(reg, schemas, profile, schema.translator);
+  const current = await read(), ini = path.join(root, current.location.path);
+  assert.deepEqual(current.repair?.changes.map(({ key }) => key), ['MaxCharactersPerTranslation']);
+  const newer = broken.replace('Translation=0', 'Translation=700');
+  await fsp.writeFile(ini, newer);
+  await assert.rejects(repairGameConfig(schema, profile, current, current.repair!.reviewId));
+  await assert.rejects(repairGameConfig(schema, profile, await read(), current.repair!.reviewId));
+  assert.equal(await fsp.readFile(ini, 'utf8'), newer);
+  await fsp.writeFile(ini, broken.replace('Tag=5.4.5', 'Tag='));
+  assert.equal((await read()).repair, undefined);
+});
+
+test('repair detects an edit made during backup and rollback leaves that edit in place', async (testContext) => {
+  const broken = REAL_CONFIG.replace('MaxCharactersPerTranslation=2000', 'MaxCharactersPerTranslation=-1');
+  const root = makeGame('repair-concurrent', { config: broken }), profile = detectGame(reg, root)!;
+  const current = await readGameConfig(reg, schemas, profile, schema.translator);
+  const ini = path.join(root, current.location.path);
+  const concurrent = broken.replace('Language=en', 'Language=ko');
+  const originalCopy = fsp.cp;
+  testContext.mock.method(fsp, 'cp', async (...args: Parameters<typeof originalCopy>) => {
+    await originalCopy(...args);
+    if (args[0] === ini) await fsp.writeFile(ini, concurrent);
+  });
+  await assert.rejects(repairGameConfig(schema, profile, current, current.repair!.reviewId),
+    (error: Error & { rollbackResult?: { attempted: number } }) => error.rollbackResult?.attempted === 0);
+  assert.equal(await fsp.readFile(ini, 'utf8'), concurrent);
 });
 
 test('a missing config file is reported as "not generated yet", not as an error', async () => {

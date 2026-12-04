@@ -10,8 +10,10 @@ function sequenceOf(value) {
   return Number.isSafeInteger(value) ? value : -1;
 }
 
+const LOG_LIMIT = 500;
+
 function normaliseLog(value) {
-  if (Array.isArray(value)) return value.map(String);
+  if (Array.isArray(value)) return value.slice(-LOG_LIMIT).map(String);
   if (typeof value === 'string' && value.length > 0) return [value];
   return [];
 }
@@ -67,9 +69,12 @@ export function reduceOperationProgress(operation, event) {
   if (!sameOperation(operation, event)) return operation;
   if (sequenceOf(event.sequence) <= sequenceOf(operation.sequence)) return operation;
 
-  const log = normaliseLog(operation.log);
-  if (typeof event.log === 'string' && event.log.length > 0) log.push(event.log);
-  else if (Array.isArray(event.log)) log.splice(0, log.length, ...normaliseLog(event.log));
+  let log = operation.log;
+  if (typeof event.log === 'string' && event.log.length > 0) {
+    log = [...log.slice(1 - LOG_LIMIT), event.log];
+  } else if (Array.isArray(event.log)) {
+    log = normaliseLog(event.log);
+  }
 
   const transferChanged =
     event.phase !== operation.phase || (event.assetId !== undefined && event.assetId !== operation.assetId);
@@ -101,7 +106,7 @@ export function restoreOperationSnapshot(operation, snapshot) {
       // the accumulated snapshot logs. When both describe the exact same
       // operation sequence, the snapshot is authoritative for log history.
       const snapshotLog = normaliseLog(snapshot.logs ?? snapshot.log);
-      if (snapshotLog.length > normaliseLog(operation.log).length) return { ...operation, log: snapshotLog };
+      if (snapshotLog.length > operation.log.length) return { ...operation, log: snapshotLog };
       return operation;
     }
     if (sequenceOf(snapshot.sequence) < sequenceOf(operation.sequence)) return operation;

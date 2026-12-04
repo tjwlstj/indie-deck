@@ -166,6 +166,19 @@ test('adult and purchase filters use only explicit per-game metadata, including 
   assert.equal(games[0]?.adult, true, 'filtering must not mutate detected profile data');
 });
 
+test('name sorting and same-name candidates use the visible product title with a folder fallback', () => {
+  const games = [
+    { id: first, name: 'A-folder', title: 'Zenith' },
+    { id: second, name: 'RJ002', title: 'zenith' },
+    { id: third, name: 'Dawn' },
+  ];
+  const duplicates = duplicateNameCounts(games);
+  assert.equal(duplicates.get(first), 2);
+  assert.equal(duplicates.get(second), 2);
+  assert.equal(duplicates.has(third), false);
+  assert.equal(sortedLibraryGames(games, initial, duplicates)[0]?.id, third);
+});
+
 test('same-name candidates and sorting never merge entries or invent game versions', () => {
   const games = [
     { id: first, name: 'Demo', path: 'C:/A/Demo', engineName: 'Unity', installedTranslators: [] },

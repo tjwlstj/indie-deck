@@ -5,6 +5,14 @@ Versioning while the project is pre-1.0.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-04
+
+- Read the game's own title from Unity and RPG Maker metadata and keep the folder name searchable.
+- Preview and repair invalid supported XUnity settings with a backup, including on the current translator version.
+- Read live installation logs from the library or settings. Transfer progress preserves the current view and its controls.
+- Show installation details in Windows Setup and reduce repeated work during game detection.
+- Choose and remember the browser companion panel's corner. Collapse, reopen, and navigate the panel on smaller screens.
+
 ## [0.1.22] - 2026-11-20
 
 ### Library and settings navigation

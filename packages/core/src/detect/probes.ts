@@ -24,6 +24,24 @@ export interface ProbeResult {
 // common in Asian indie releases and otherwise read as "version unknown".
 const UNITY_VERSION_RE = /\b(\d{1,4})\.(\d+)\.(\d+)([abfpcx]\d+(?:c\d+)?)\b/;
 
+/** Metadata is optional; an incomplete file or a lossy name must not replace the folder name. */
+function metadataText(probe: FsProbe, rel: string, limit: number): string {
+  const size = probe.stat(rel)?.size;
+  if (!size || size > limit) return '';
+  const bytes = probe.head(rel, size + 1);
+  if (bytes.length !== size) return '';
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' :
+    bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+  try { return new TextDecoder(encoding, { fatal: true }).decode(bytes); }
+  catch { return ''; }
+}
+
+export function metadataTitle(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const title = value.trim();
+  return title && title.length <= 512 && !/[\u0000-\u001f\u007f-\u009f\ufffd]/u.test(title) ? title : undefined;
+}
+
 /* -------------------------------------------------------------------- unity */
 
 export function unityDataDir(ctx: ProbeContext): string | undefined {
@@ -67,38 +85,31 @@ export function probeUnityVersion(ctx: ProbeContext): { version?: string; source
   return {};
 }
 
-/** TextMeshPro presence decides whether a CJK fallback font is needed at all. */
-export function probeTextMeshPro(ctx: ProbeContext, backend: Backend): boolean | undefined {
-  const { probe } = ctx;
-  const data = unityDataDir(ctx);
-  if (!data) return undefined;
-
+/** Both features live in the same assembly directory or IL2CPP metadata file. */
+function probeUnityFeatures(ctx: ProbeContext, backend: Backend, data = unityDataDir(ctx)):
+  Pick<UnityInfo, 'usesTextMeshPro' | 'usesNewInputSystem'> {
+  if (!data) return {};
+  const { probe, deep } = ctx;
   if (backend === 'mono') {
     const managed = probe.namesIn(`${data}/Managed`);
-    return managed.some((n) => /textmeshpro/i.test(n) || /^Unity\.TextMeshPro\.dll$/i.test(n));
+    return {
+      usesTextMeshPro: managed.some((name) => /textmeshpro/i.test(name)),
+      usesNewInputSystem: managed.some((name) => /^Unity\.InputSystem/i.test(name)),
+    };
   }
-  if (backend === 'il2cpp') {
-    if (!ctx.deep) return undefined;
+  if (backend === 'il2cpp' && deep) {
     const meta = probe.head(`${data}/il2cpp_data/Metadata/global-metadata.dat`, 24 * 1024 * 1024);
-    if (meta.length === 0) return undefined;
-    return meta.includes(Buffer.from('TMPro'));
+    if (meta.length) return { usesTextMeshPro: meta.includes('TMPro'), usesNewInputSystem: meta.includes('UnityEngine.InputSystem') };
   }
-  return undefined;
+  return {};
+}
+
+export function probeTextMeshPro(ctx: ProbeContext, backend: Backend): boolean | undefined {
+  return probeUnityFeatures(ctx, backend).usesTextMeshPro;
 }
 
 export function probeNewInputSystem(ctx: ProbeContext, backend: Backend): boolean | undefined {
-  const { probe } = ctx;
-  const data = unityDataDir(ctx);
-  if (!data) return undefined;
-  if (backend === 'mono') {
-    return probe.namesIn(`${data}/Managed`).some((n) => /^Unity\.InputSystem/i.test(n));
-  }
-  if (backend === 'il2cpp' && ctx.deep) {
-    const meta = probe.head(`${data}/il2cpp_data/Metadata/global-metadata.dat`, 24 * 1024 * 1024);
-    if (meta.length === 0) return undefined;
-    return meta.includes(Buffer.from('UnityEngine.InputSystem'));
-  }
-  return undefined;
+  return probeUnityFeatures(ctx, backend).usesNewInputSystem;
 }
 
 export function probeUnity(ctx: ProbeContext): ProbeResult {
@@ -110,16 +121,14 @@ export function probeUnity(ctx: ProbeContext): ProbeResult {
   };
   if (version) unity.version = version;
   if (source) unity.versionSource = source;
-  const tmp = probeTextMeshPro(ctx, backend);
-  if (tmp !== undefined) unity.usesTextMeshPro = tmp;
-  const input = probeNewInputSystem(ctx, backend);
-  if (input !== undefined) unity.usesNewInputSystem = input;
+  Object.assign(unity, probeUnityFeatures(ctx, backend, unity.dataDir));
 
   const notes: string[] = [];
   if (backend === 'unknown') notes.push('Could not tell Mono from IL2CPP - neither GameAssembly.dll nor a Managed folder was found.');
   if (!version) notes.push('Unity version unknown; version-gated compatibility rules will be reported as advisory only.');
 
-  return { unity, engineVersion: version, notes };
+  const title = unity.dataDir && metadataTitle(metadataText(ctx.probe, unity.dataDir + '/app.info', 4096).split(/\r\n?|\n/)[1]);
+  return { unity, title, engineVersion: version, notes };
 }
 
 /* -------------------------------------------------------------------- renpy */
@@ -145,15 +154,17 @@ export function probeRenpy(ctx: ProbeContext): ProbeResult {
 
 export function probeRpgMaker(ctx: ProbeContext): ProbeResult {
   const { probe } = ctx;
-  const base = probe.hasDir('www') ? 'www' : '';
+  const script = ctx.captures['rpgCoreScript'];
+  const nested = script ? script.startsWith('www/') : !probe.hasFile('data/System.json') && probe.hasFile('www/data/System.json');
+  const base = nested ? 'www' : '';
   const systemPath = base ? `${base}/data/System.json` : 'data/System.json';
-  const raw = probe.readText(systemPath, 256 * 1024);
+  const raw = metadataText(probe, systemPath, 256 * 1024);
   const result: ProbeResult = { extra: { contentRoot: base || '.' } };
   if (raw) {
     try {
       const system = JSON.parse(raw) as { gameTitle?: string; locale?: string };
-      if (system.gameTitle) result.title = system.gameTitle;
-      if (system.locale) (result.extra ??= {})['locale'] = system.locale;
+      result.title = metadataTitle(system.gameTitle);
+      if (typeof system.locale === 'string') (result.extra ??= {})['locale'] = system.locale;
     } catch {
       /* malformed System.json is common in edited games - ignore */
     }
@@ -163,9 +174,12 @@ export function probeRpgMaker(ctx: ProbeContext): ProbeResult {
 
 export function probeRgss(ctx: ProbeContext): ProbeResult {
   const { probe, captures } = ctx;
-  const ini = probe.readText('Game.ini', 8192);
-  const lib = /Library\s*=\s*(.+)/i.exec(ini)?.[1]?.trim();
-  const title = /Title\s*=\s*(.+)/i.exec(ini)?.[1]?.trim();
+  const ini = metadataText(probe, 'Game.ini', 8192);
+  const header = /^[ \t]*\[Game\][ \t]*\r?$/im.exec(ini);
+  // Early packages also ship unsectioned key/value pairs.
+  const fields = ini.slice(header ? header.index + header[0].length : 0).split(/^[ \t]*\[/m, 1)[0] ?? '';
+  const lib = /^[ \t]*Library[ \t]*=[ \t]*([^\r\n]*)/im.exec(fields)?.[1]?.trim();
+  const title = metadataTitle(/^[ \t]*Title[ \t]*=[ \t]*([^\r\n]*)/im.exec(fields)?.[1]);
 
   let variant = 'unknown';
   if (captures['rgssAce'] || /RGSS3/i.test(lib ?? '')) variant = 'VX Ace';
@@ -221,13 +235,14 @@ export function probeUnreal(ctx: ProbeContext): ProbeResult {
 
 export function probeNwjs(ctx: ProbeContext): ProbeResult {
   const { probe } = ctx;
-  const base = probe.hasFile('www/package.json') ? 'www' : '';
-  const raw = probe.readText(base ? `${base}/package.json` : 'package.json', 64 * 1024);
+  const script = ctx.captures['rpgCoreScript'];
+  const nested = (!script || script.startsWith('www/')) && probe.hasFile('www/package.json');
+  const raw = metadataText(probe, nested ? 'www/package.json' : 'package.json', 64 * 1024);
   const result: ProbeResult = {};
   if (!raw) return result;
   try {
     const pkg = JSON.parse(raw) as { name?: string; window?: { title?: string }; chromium_args?: string };
-    const title = pkg.window?.title ?? pkg.name;
+    const title = metadataTitle(pkg.window?.title) ?? (script ? undefined : metadataTitle(pkg.name));
     if (title) result.title = title;
   } catch {
     /* ignore */

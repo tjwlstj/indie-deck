@@ -156,7 +156,8 @@
             "js/rmmz_core.js",
             "www/js/rmmz_core.js"
           ],
-          "score": 70
+          "score": 70,
+          "capture": "rpgCoreScript"
         },
         {
           "kind": "fileAny",
@@ -212,7 +213,8 @@
             "js/rpg_core.js",
             "www/js/rpg_core.js"
           ],
-          "score": 70
+          "score": 70,
+          "capture": "rpgCoreScript"
         },
         {
           "kind": "fileAny",

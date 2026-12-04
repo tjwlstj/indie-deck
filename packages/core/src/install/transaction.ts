@@ -147,7 +147,7 @@ export class FileTransaction {
   }
 
   /** Writes a file, recording whether it displaced an existing one. */
-  async write(rel: string, data: Buffer | string): Promise<ReceiptEntry> {
+  async write(rel: string, data: Buffer | string, guard?: { expectedOriginal: Buffer; conflictMessage: string }): Promise<ReceiptEntry> {
     const normalised = rel.replace(/\\/g, '/');
     const target = this.abs(normalised);
     const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
@@ -163,11 +163,27 @@ export class FileTransaction {
       return entry;
     }
 
+    if (guard) {
+      const backupTarget = this.abs(path.join(this.backupDir, this.stamp, normalised));
+      await ordinaryParents(target);
+      await ordinaryParents(backupTarget);
+      const before = await lstatIfExists(target);
+      if (!existed || !before?.isFile() || before.nlink !== 1 || await lstatIfExists(backupTarget)) throw new Error(guard.conflictMessage);
+    }
     if (existed) entry.backup = await this.backup(normalised);
+    if (guard && entry.backup) {
+      const backup = this.abs(entry.backup);
+      await ordinaryParents(target);
+      const currentStat = await lstatIfExists(target);
+      const backupStat = await lstatIfExists(backup);
+      if (!currentStat?.isFile() || currentStat.nlink !== 1 || !backupStat?.isFile() || backupStat.nlink !== 1
+        || !(await fsp.readFile(backup)).equals(guard.expectedOriginal)
+        || !(await fsp.readFile(target)).equals(guard.expectedOriginal)) throw new Error(guard.conflictMessage);
+    }
     // Journal before the first target mutation. A short/failed write must still
     // be removable (or restorable from the backup) by rollback().
     this.journal.push(entry);
-    await ensureDir(path.dirname(target));
+    if (!guard) await ensureDir(path.dirname(target));
     await fsp.writeFile(target, buffer);
     return entry;
   }

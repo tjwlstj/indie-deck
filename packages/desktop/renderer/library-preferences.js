@@ -65,7 +65,7 @@ export function filterLibraryGames(games, preferences) {
 
 /** Presentation-only grouping. Similar names are clues, not identity evidence. */
 function nameKey(game) {
-  return String(game.name ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  return String(game.title || game.name || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 export function duplicateNameCounts(games) {
   const groups = new Map(), result = new Map();
@@ -82,7 +82,7 @@ export function duplicateNameCounts(games) {
 export function sortedLibraryGames(games, preferences, duplicates = duplicateNameCounts(games)) {
   const favorites = new Set(preferences.favorites);
   const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-  const nameOrder = (a, b) => collator.compare(String(a.name ?? ''), String(b.name ?? '')) ||
+  const nameOrder = (a, b) => collator.compare(a.title || a.name || '', b.title || b.name || '') ||
     collator.compare(String(a.path ?? ''), String(b.path ?? '')) || String(a.id).localeCompare(String(b.id));
   return [...games].sort((a, b) => {
     switch (preferences.sort) {

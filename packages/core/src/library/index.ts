@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { GameProfile, Registry } from '../types.ts';
 import { scanLibraryAsync, detectGame, throwIfScanCancelled, type ScanOptions } from '../detect/index.ts';
+import { metadataTitle } from '../detect/probes.ts';
 import { defaultDataDir } from '../install/download.ts';
 import { t } from '../i18n/index.ts';
 import { isNativeLoader } from '../registry/index.ts';
@@ -50,6 +51,10 @@ export async function loadLibrary(dataDir = defaultDataDir()): Promise<LibraryIn
     const parsed = JSON.parse(await fsp.readFile(file, 'utf8')) as Omit<LibraryIndex, 'revision'> & {
       revision?: unknown;
     };
+    // Earlier probes trusted JSON types and could save objects as display names.
+    for (const game of parsed.games) {
+      if (game.title !== undefined) game.title = metadataTitle(game.title);
+    }
     return {
       ...parsed,
       revision:

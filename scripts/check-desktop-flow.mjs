@@ -203,6 +203,8 @@ try {
     '[smoke] browser companion metadata',
     '[smoke] library keyboard focus and settings navigation',
     '[smoke] old/current options',
+    '[smoke] targeted translation settings repair',
+    '[smoke] live installation log retained',
     '[smoke] mocked security gates',
   ];
   if (requiredSmokeMarkers.some((marker) => !smokeOutput.includes(marker))) {

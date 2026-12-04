@@ -52,11 +52,11 @@ async function main() {
       spawnSync('C:\\Windows\\System32\\taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:10000,stdio:'ignore'});
     }
     finish({code:null,error:'Owned installer probe exceeded its time limit.'});
-  },90000);
+  },180000);
   let outcome;
   try { outcome=await completion; }
   finally { clearTimeout(timer); if(timedOut) child.unref(); }
-  assert.equal(outcome.code, 0, 'Installer wizard font/DPI probe failed.');
+  assert.equal(outcome.code, 0, 'Installer wizard readability and progress probe failed.');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

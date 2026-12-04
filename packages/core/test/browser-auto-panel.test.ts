@@ -4,7 +4,7 @@ import { browserCall } from '../../../extensions/browser-companion/browser-api.j
 import { AUTO_PANEL_KEY, AUTO_PANEL_SCRIPT_ID, changeAutoPanelOrigin, normalizeAutoPanelSettings,
   readAutoPanelSettings, reconcileAutoPanelScripts, mountAutoPanelSettings, mountCompanionReload, supportedSiteOrigin } from '../../../extensions/browser-companion/auto-panel-settings.js';
 import { installAutoPanelBackground } from '../../../extensions/browser-companion/background.js';
-import { collectPanelArtwork, mountProductPanel, PANEL_HOST_ID } from '../../../extensions/browser-companion/page-panel.js';
+import { collectPanelArtwork, mountProductPanel, PANEL_HOST_ID, PANEL_CORNER_KEY } from '../../../extensions/browser-companion/page-panel.js';
 
 class Signal {
   listeners = new Set<(...args: any[]) => any>();
@@ -13,6 +13,7 @@ class Signal {
   fire(...args: any[]) { return [...this.listeners].map(fn => fn(...args)); }
 }
 class Element {
+  activeElement: Element | null = null;
   tagName: string; id = ''; textContent = ''; className = ''; parent: Element | null = null;
   children: Element[] = []; dataset: any = {}; hidden = false; disabled = false; value = ''; checked = false;
   type = ''; maxLength = 0; autocomplete = ''; href = ''; target = ''; rel = ''; lang = ''; name = '';
@@ -26,6 +27,12 @@ class Element {
   addEventListener(event: string, fn: (event: any) => any) { this.events.set(event, [...(this.events.get(event) ?? []), fn]); }
   removeEventListener(event: string, fn: (event: any) => any) { this.events.set(event, (this.events.get(event) ?? []).filter(item => item !== fn)); }
   click() { if (this.disabled) return; for (const fn of this.events.get('click') ?? []) fn({ preventDefault() {}, stopPropagation() {} }); }
+  focus() {
+    let root: Element = this;
+    while (root.parent) root = root.parent;
+    root.activeElement = this;
+  }
+  contains(node: Element) { return all(this).includes(node); }
   getElementById(id: string): Element | undefined { return all(this).find(node => node.id === id); }
   querySelectorAll(selector: string) { return all(this).filter(node => selector === '[data-i18n]' && node.dataset.i18n); }
   attachShadow(_options: unknown) { const shadow = new Element('shadow'); shadows.set(this, shadow); return shadow; }
@@ -36,13 +43,21 @@ const flush = async () => { for (let index = 0; index < 5; index += 1) await new
 const site = 'https://store.steampowered.com';
 function browserFixture(enabled = false) {
   let stored: any = { schemaVersion: 1, enabledOrigins: enabled ? [site] : [], collapsedOrigins: [] };
+  let corner: unknown;
   let scripts: any[] = [], grants = new Set(enabled ? [`${site}/*`] : []), grantResult = true;
   const requested: any[] = [], injected: any[] = [], registrations: any[] = [];
   const changed = new Signal();
   const api: any = {
     runtime: { id: 'fixture-id', getURL: (name: string) => `chrome-extension://fixture-id/${name}`, onInstalled: new Signal(), onStartup: new Signal(), onMessage: new Signal() },
-    storage: { local: { get: async () => ({ [AUTO_PANEL_KEY]: structuredClone(stored) }), set: async (input: any) => {
-      const oldValue = stored; stored = structuredClone(input[AUTO_PANEL_KEY]); changed.fire({ [AUTO_PANEL_KEY]: { oldValue, newValue: stored } }, 'local');
+    storage: { local: { get: async () => ({ [AUTO_PANEL_KEY]: structuredClone(stored), [PANEL_CORNER_KEY]: corner }), set: async (input: any) => {
+      if (PANEL_CORNER_KEY in input) {
+        const oldValue = corner; corner = input[PANEL_CORNER_KEY];
+        changed.fire({ [PANEL_CORNER_KEY]: { oldValue, newValue: corner } }, 'local');
+      }
+      if (AUTO_PANEL_KEY in input) {
+        const oldValue = stored; stored = structuredClone(input[AUTO_PANEL_KEY]);
+        changed.fire({ [AUTO_PANEL_KEY]: { oldValue, newValue: stored } }, 'local');
+      }
     } }, onChanged: changed },
     permissions: { contains: async (input: any) => input.origins.every((origin: string) => grants.has(origin)), request: (input: any) => {
       requested.push(input); if (grantResult) for (const origin of input.origins) grants.add(origin); return Promise.resolve(grantResult);
@@ -171,7 +186,7 @@ test('a product panel mounts once with scoped controls, captures only on request
   shadow.getElementById('findArtwork')!.click(); await flush();
   assert.equal(page.queries, 1); assert.equal(shadow.getElementById('includeArtwork')!.checked, true);
   assert.equal(shadow.getElementById('artworkChoice')!.value, 'https://cdn.cloudflare.steamstatic.com/steam/apps/440/header.jpg');
-  shadow.getElementById('panelHide')!.click(); await flush();
+  shadow.getElementById('panelCollapse')!.click(); await flush();
   assert.deepEqual(f.stored.collapsedOrigins, [site]); assert.equal(shadow.getElementById('indiedeckPanel')!.hidden, true);
   shadow.getElementById('panelReopen')!.click(); await flush();
   assert.deepEqual(f.stored.collapsedOrigins, []); assert.equal(shadow.getElementById('indiedeckPanel')!.hidden, false);
@@ -180,6 +195,43 @@ test('a product panel mounts once with scoped controls, captures only on request
   assert.equal(page.queries, 1, 'changed private route must be rejected before querying metadata');
   page.window.location.href = site + '/app/440/Fixture/';
   shadow.getElementById('panelDisableSite')!.click(); await flush(); assert.equal(page.body.children.length, 0);
+});
+
+test('a chosen corner persists independently of per-site collapse and opt-in', async () => {
+  const f = browserFixture(true);
+  await f.api.storage.local.set({ [PANEL_CORNER_KEY]: 'invalid' });
+  const first = pageFixture(site + '/app/440/');
+  const mounted = await mountProductPanel({ ...first, api: f.api, promiseApi: true });
+  assert.equal(mounted?.host.dataset.corner, 'top-right');
+  const shadow = first.shadow()!, picker = shadow.getElementById('panelPosition')!;
+  picker.value = 'bottom-left';
+  for (const listener of picker.events.get('change')!) listener({});
+  await flush();
+  assert.equal(mounted?.host.dataset.corner, 'bottom-left');
+  assert.deepEqual(f.stored, { schemaVersion: 1, enabledOrigins: [site], collapsedOrigins: [] });
+  const collapse = shadow.getElementById('panelCollapse')!, opener = shadow.getElementById('panelReopen')!;
+  collapse.focus(); collapse.click(); await flush();
+  assert.equal(shadow.activeElement, opener); assert.equal(opener.getAttribute('aria-expanded'), 'false');
+  opener.click(); await flush();
+  assert.equal(shadow.activeElement, collapse); assert.equal(collapse.getAttribute('aria-expanded'), 'true');
+  const panel = shadow.getElementById('indiedeckPanel')!;
+  function escape(target: Element, composing: boolean) {
+    const event = { key: 'Escape', target, isComposing: composing, preventDefault() {}, stopPropagation() {} };
+    for (const listener of panel.events.get('keydown')!) listener(event);
+  }
+  const title = shadow.getElementById('productTitle')!;
+  escape(title, true); await flush(); assert.equal(panel.hidden, false);
+  title.focus(); escape(title, false); await flush();
+  assert.equal(shadow.activeElement, opener); assert.equal(panel.hidden, true);
+  const next = pageFixture(site + '/app/441/');
+  const nextPanel = await mountProductPanel({ ...next, api: f.api, promiseApi: true });
+  assert.equal(nextPanel?.host.dataset.corner, 'bottom-left');
+  assert.equal(next.shadow()!.getElementById('panelReopen')!.hidden, false);
+  assert.equal(next.shadow()!.activeElement, null, 'automatic panels never take page focus on mount');
+  await f.api.storage.local.set({ [PANEL_CORNER_KEY]: 'top-left' });
+  assert.equal(mounted?.host.dataset.corner, 'top-left'); assert.equal(nextPanel?.host.dataset.corner, 'top-left');
+  assert.equal(next.shadow()!.getElementById('indiedeckPanel')!.hidden, true);
+  assert.deepEqual(f.stored.collapsedOrigins, [site]);
 });
 
 test('background sync accepts only its trusted popup and removes revoked origins without exposing runtime errors', async () => {

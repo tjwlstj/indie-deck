@@ -96,11 +96,10 @@ export function emit(scope = 'all') {
   for (const fn of listeners) fn(scope);
 }
 
-export function visibleGames() {
+export function visibleGames(duplicates = duplicateNameCounts(state.games)) {
   const query = state.query.trim().toLowerCase();
   const preferences = state.libraryPreferences;
   const favorites = new Set(preferences.favorites);
-  const duplicates = duplicateNameCounts(state.games);
   const games = filterLibraryGames(state.games, preferences).filter((game) => {
     if (state.engineFilter !== 'all' && game.engineId !== state.engineFilter) return false;
     if (preferences.favoritesOnly && !favorites.has(game.id)) return false;

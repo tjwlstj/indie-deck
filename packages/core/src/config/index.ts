@@ -1,4 +1,5 @@
 import fsp from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { Confidence, GameProfile, Registry } from '../types.ts';
 import { message, t, tRegistry, type Message } from '../i18n/index.ts';
@@ -166,6 +167,10 @@ export interface GameConfig {
   /** How much of the file the schema actually describes. */
   coverage: { described: number; total: number };
   warnings: Message[];
+  repair?: {
+    reviewId: string;
+    changes: { id: string; section: string; key: string; from: string; to: string; reason: Message }[];
+  };
 }
 
 const SECRET_TYPES = new Set(['secret']);
@@ -208,7 +213,13 @@ export async function readGameConfig(
 
   const absolute = path.join(profile.path, location.path);
   const text = location.exists ? await fsp.readFile(absolute, 'utf8') : '';
-  const data = parseIni(text);
+  const installed = profile.installedTranslators.filter((item) => item.translatorId === translatorId);
+  const canRepair = translatorId === 'xunity-autotranslator' && profile.engineId === 'unity'
+    && installed.length === 1 && installed[0]?.variantId === location.variant && location.exists
+    && /^\d+\.\d+(?:\.\d+){0,2}$/.test(detected.version ?? '');
+  const duplicates = canRepair ? new Set<string>() : undefined;
+  const data = parseIni(text, duplicates);
+  const repairs: NonNullable<GameConfig['repair']>['changes'] = [];
   const warnings: Message[] = [];
 
   if (!location.exists) {
@@ -267,6 +278,14 @@ export async function readGameConfig(
     if (setting.help) entry.help = tRegistry(`configSchema.${schema.translator}.settings.${setting.id}.help`, setting.help);
     if (setting.ui.deprecated) entry.deprecated = true;
     if (setting.default !== undefined) entry.default = setting.default;
+    if (duplicates && !mapping.assumed && !entry.deprecated && raw !== undefined && setting.default !== undefined
+      && ['boolean', 'integer', 'number'].includes(entry.type)
+      && !duplicates.has(JSON.stringify([entry.section.toLowerCase(), entry.key.toLowerCase()]))) {
+      const reason = validateScalar(entry.type, raw, setting.ui);
+      if (reason && !validateScalar(entry.type, setting.default, setting.ui)) {
+        repairs.push({ id: entry.id, section: entry.section, key: entry.key, from: raw, to: setting.default, reason });
+      }
+    }
     values.push(entry);
   }
 
@@ -328,6 +347,11 @@ export async function readGameConfig(
     unknown,
     coverage: { described: total - unknown.length, total },
     warnings,
+    ...(canRepair ? { repair: {
+      reviewId: createHash('sha256').update(JSON.stringify([profile.path, location.path, location.variant, detected.version,
+        repairs.map(({ id, from, to }) => [id, from, to])])).digest('hex'),
+      changes: repairs,
+    } } : {}),
   };
 }
 
@@ -707,6 +731,19 @@ export interface WriteConfigResult {
   diff: string[];
 }
 
+/** Apply only the schema repairs that were actually displayed for this installed game. */
+export async function repairGameConfig(
+  schema: ConfigSchema, profile: GameProfile, current: GameConfig, reviewed: unknown,
+): Promise<{ plan: PublicConfigPlan; result: WriteConfigResult }> {
+  const repair = current.repair;
+  if (!repair || repair.reviewId !== reviewed || !repair.changes.length) {
+    throw new Error(t('core.config.error.repair-stale'));
+  }
+  const plan = planConfigChanges(schema, current, repair.changes.map(({ id, to }) => ({ id, value: to })));
+  if (!plan.valid || plan.changes.length !== repair.changes.length) throw new Error(t('core.config.error.invalid-plan'));
+  return { plan: redactConfigPlan(plan), result: await writeGameConfig(profile, current, plan, { repair: true }) };
+}
+
 /**
  * Applies a validated plan.
  *
@@ -718,7 +755,7 @@ export async function writeGameConfig(
   profile: GameProfile,
   config: GameConfig,
   plan: ConfigPlan,
-  options: { dryRun?: boolean } = {},
+  options: { dryRun?: boolean; repair?: boolean } = {},
 ): Promise<WriteConfigResult> {
   if (!plan.valid) throw new Error(t('core.config.error.invalid-plan', {}, 'Refusing to write an invalid config plan.'));
   if (plan.changes.length === 0) {
@@ -726,8 +763,22 @@ export async function writeGameConfig(
   }
 
   const absolute = path.join(profile.path, config.location.path);
-  const existing = (await pathExists(absolute)) ? await fsp.readFile(absolute, 'utf8') : '';
+  if (options.repair) {
+    await checkRepairPath(absolute, true);
+    await checkRepairPath(path.join(profile.path, BACKUP_DIR), false);
+  }
+  const bytes = (await pathExists(absolute)) ? await fsp.readFile(absolute) : Buffer.alloc(0);
+  const existing = bytes.toString('utf8');
+  if (options.repair && (!Buffer.from(existing, 'utf8').equals(bytes) || existing.includes('\0')
+    || (existing.includes('\r\n') && /(?<!\r)\n/.test(existing)))) throw new Error(t('core.config.error.repair-file'));
   const updated = applyIni(existing, plan.patch);
+  if (options.repair) {
+    const duplicates = new Set<string>();
+    const before = parseIni(existing, duplicates), after = parseIni(updated);
+    if (plan.changes.some(({ section, key, from, to }) =>
+      duplicates.has(JSON.stringify([section.toLowerCase(), key.toLowerCase()])) ||
+      before[section]?.[key] !== from || after[section]?.[key] !== to)) throw new Error(t('core.config.error.repair-stale'));
+  }
 
   const diff = plan.changes.map((change) => {
     const from = change.isSecret ? redact(change.from) : change.from;
@@ -738,7 +789,8 @@ export async function writeGameConfig(
   if (options.dryRun) return { path: config.location.path, changed: plan.changes.length, diff };
 
   const { entries } = await withTransaction({ root: profile.path, backupDir: BACKUP_DIR }, async (tx) => {
-    await tx.write(config.location.path, updated);
+    await tx.write(config.location.path, updated, options.repair
+      ? { expectedOriginal: bytes, conflictMessage: t('core.config.error.repair-stale') } : undefined);
     return undefined;
   });
 
@@ -746,6 +798,25 @@ export async function writeGameConfig(
   const backup = entries.find((e) => e.path === config.location.path.replace(/\\/g, '/'))?.backup;
   if (backup) result.backup = backup;
   return result;
+}
+
+/** A repair needs an existing, singly linked INI and an ordinary backup directory. */
+async function checkRepairPath(target: string, file: boolean): Promise<void> {
+  const absolute = path.resolve(target), root = path.parse(absolute).root;
+  const parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
+  let cursor = root;
+  for (const [index, part] of parts.entries()) {
+    cursor = path.join(cursor, part);
+    const stat = await fsp.lstat(cursor).catch((error: NodeJS.ErrnoException) => {
+      if (!file && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!stat) return;
+    const leafFile = file && index === parts.length - 1;
+    if (stat.isSymbolicLink() || (leafFile ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())) {
+      throw new Error(t('core.config.error.repair-file'));
+    }
+  }
 }
 
 /** Restores a config file from a backup an earlier write produced. */

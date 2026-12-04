@@ -69,6 +69,44 @@ function formatBytes(value) {
   return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
+export function updateOperationProgress(card, operation) {
+  if (!card || card.dataset.requestId !== operation.requestId || operation.outcome) return;
+  const bar = card.querySelector('.operation-progress');
+  if (!bar) return;
+  const label = operationText(operation);
+  const phase = card.querySelector('.operation-phase');
+  if (phase.textContent !== label) phase.textContent = label;
+  if (Number(operation.total) > 0) {
+    bar.value = Math.max(0, Math.min(100, (Number(operation.received ?? 0) / Number(operation.total)) * 100));
+  } else {
+    bar.removeAttribute('value');
+  }
+  bar.setAttribute('aria-label', label);
+
+  const meta = [];
+  if (Number(operation.stepCount) > 0) {
+    meta.push(
+      t(
+        'ui.operation.step',
+        {
+          current: Math.max(1, Math.min(Number(operation.stepIndex ?? 1), Number(operation.stepCount))),
+          total: operation.stepCount,
+        },
+        'Step {current}/{total}',
+      ),
+    );
+  }
+  if (Number(operation.total) > 0) {
+    meta.push(`${formatBytes(operation.received)} / ${formatBytes(operation.total)}`);
+  } else if (operation.phase === 'download') {
+    meta.push(t('ui.operation.unknownSize', undefined, 'download size unknown'));
+  }
+  if (operation.fromCache) meta.push(t('ui.operation.fromCache', undefined, 'from cache'));
+  const info = card.querySelector('.operation-meta');
+  info.hidden = !meta.length;
+  info.textContent = meta.join(' · ');
+}
+
 /** State-derived card: it survives detail re-renders, view switches and reload. */
 export function operationCard(operation) {
   const outcome = operation.outcome;
@@ -80,6 +118,7 @@ export function operationCard(operation) {
         ? 'warn'
         : 'ok';
   const card = el('section', `operation-card ${tone}`);
+  card.dataset.requestId = operation.requestId;
   card.setAttribute('role', 'status');
   card.setAttribute('aria-live', 'polite');
 
@@ -106,34 +145,8 @@ export function operationCard(operation) {
     const bar = document.createElement('progress');
     bar.className = 'operation-progress';
     bar.max = 100;
-    if (Number(operation.total) > 0) {
-      bar.value = Math.max(0, Math.min(100, (Number(operation.received ?? 0) / Number(operation.total)) * 100));
-    } else {
-      bar.removeAttribute('value');
-    }
-    bar.setAttribute('aria-label', operationText(operation));
-    card.append(bar);
-
-    const meta = [];
-    if (Number(operation.stepCount) > 0) {
-      meta.push(
-        t(
-          'ui.operation.step',
-          {
-            current: Math.max(1, Math.min(Number(operation.stepIndex ?? 1), Number(operation.stepCount))),
-            total: operation.stepCount,
-          },
-          'Step {current}/{total}',
-        ),
-      );
-    }
-    if (Number(operation.total) > 0) {
-      meta.push(`${formatBytes(operation.received)} / ${formatBytes(operation.total)}`);
-    } else if (operation.phase === 'download') {
-      meta.push(t('ui.operation.unknownSize', undefined, 'download size unknown'));
-    }
-    if (operation.fromCache) meta.push(t('ui.operation.fromCache', undefined, 'from cache'));
-    if (meta.length > 0) card.append(el('div', 'operation-meta', meta.join(' · ')));
+    card.append(bar, el('div', 'operation-meta'));
+    updateOperationProgress(card, operation);
     card.append(el('div', 'operation-folder-note', t('ui.operation.folderNote', undefined, 'Folder view stays available; avoid editing files until this task finishes.')));
   }
 
@@ -178,14 +191,11 @@ export function operationCard(operation) {
     card.append(list);
   }
 
-  if ((operation.log ?? []).length > 0) {
-    const details = document.createElement('details');
-    const summary = el('summary', null, t('ui.operation.showLog', undefined, 'Task log'));
-    const log = el('pre', 'operation-log');
-    log.textContent = operation.log.join('\n');
-    details.append(summary, log);
-    card.append(details);
-  }
+  const openLog = el('button', 'ghost operation-log-open', t('ui.operation.showLog', undefined, 'Installation log'));
+  openLog.setAttribute('aria-haspopup', 'dialog');
+  openLog.setAttribute('aria-controls', 'installationLogDialog');
+  openLog.addEventListener('click', () => window.dispatchEvent(new Event('indiedeck:open-installation-log')));
+  card.append(openLog);
 
   if (outcome) {
     const actions = el('div', 'operation-terminal-actions');

@@ -60,6 +60,19 @@ test('font opt-out selects only the separately issued no-font plan and its own b
   assert.equal(selectedFontPlan(single, false), single);
 });
 
+test('byte-only progress shares the log and the renderer retains the newest 500 lines', () => {
+  const id = { requestId: 'r', gameId: 'g', kind: 'install', planId: 'p' };
+  let op = createProvisionalOperation(id);
+  const progress = (sequence: number, log?: string) => ({ ...id, sequence, phase: 'download', received: sequence, log });
+  for (let i = 0; i < 505; i++) op = reduceOperationProgress(op, progress(i, String(i)));
+  assert.equal(op.log.length, 500);
+  assert.equal(op.log[0], '5');
+  const retained = op.log;
+  for (let i = 505; i < 1505; i++) op = reduceOperationProgress(op, progress(i));
+  assert.equal(op.log, retained);
+  assert.equal(op.received, 1504);
+});
+
 test('operation progress is correlated by request/operation id and monotonic sequence', () => {
   let operation = createProvisionalOperation({ requestId: 'request-a', gameId: 'game-a', kind: 'install', planId: 'plan-a' });
   operation = reduceOperationProgress(operation, {

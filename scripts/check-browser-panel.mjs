@@ -88,6 +88,16 @@ async function main() {
       const node = await panelNode(id); if (!node) return false;
       return cdp.send('DOM.getBoxModel', { backendNodeId: node.backendNodeId }).then(value => value.model.width > 0 && value.model.height > 0, () => false);
     }
+    async function focused(id) {
+      const node = await panelNode(id); if (!node) return false;
+      const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: node.backendNodeId });
+      try {
+        const response = await cdp.send('Runtime.callFunctionOn', {
+          objectId: object.objectId, functionDeclaration: 'function(){return this.getRootNode().activeElement === this}', returnByValue: true,
+        });
+        return response.result.value === true;
+      } finally { await cdp.send('Runtime.releaseObject', { objectId: object.objectId }); }
+    }
     async function click(id) {
       await until(() => visible(id), 'visible ' + id);
       const node = await panelNode(id);
@@ -109,9 +119,28 @@ async function main() {
     assert.equal(downloads.length, 0, 'Automatic display must not export or download.');
     await page.screenshot({ path: path.join(evidence, 'automatic-panel-ko.png') });
     result.checks.push('Real Chromium MV3 service worker registered a granted origin and automatically displayed the product panel.');
+    const picker = await panelNode('panelPosition');
+    await cdp.send('DOM.focus', { backendNodeId: picker.backendNodeId });
+    await page.keyboard.press('End'); await page.keyboard.press('ArrowUp');
+    await until(() => page.evaluate(() => document.getElementById('indiedeck-product-panel-host')?.dataset.corner === 'bottom-left'), 'keyboard corner selection');
+    await page.setViewportSize({ width: 360, height: 500 });
+    const panelBounds = await page.locator('#indiedeck-product-panel-host').boundingBox();
+    assert.ok(panelBounds && Math.abs(panelBounds.x - 16) <= 1 && Math.abs(panelBounds.y + panelBounds.height - 484) <= 1);
+    assert.ok(panelBounds.width <= 328 && panelBounds.height <= 341, 'Small panel leaves at least 32% of the product page visible.');
+    await page.screenshot({ path: path.join(evidence, 'small-panel-bottom-left-ko.png') });
+    const title = await panelNode('productTitle');
+    await cdp.send('DOM.focus', { backendNodeId: title.backendNodeId });
+    await page.keyboard.press('Escape'); await until(() => focused('panelReopen'), 'Escape focuses the compact opener');
+    const compactBounds = await page.locator('#indiedeck-product-panel-host').boundingBox();
+    assert.ok(compactBounds && compactBounds.width < 175 && compactBounds.height < 65, 'Collapsed host occupies only its button.');
+    await page.keyboard.press('Enter'); await until(() => focused('panelCollapse'), 'reopening by keyboard restores panel focus');
     await click('panelCollapse'); await until(() => visible('panelReopen'), 'collapsed reopen button');
     await page.reload(); await until(() => visible('panelReopen'), 'collapse persists after reload');
-    await click('panelReopen'); await until(() => visible('panelHide'), 'reopened panel');
+    assert.equal(await page.locator('#indiedeck-product-panel-host').getAttribute('data-corner'), 'bottom-left');
+    assert.equal(await focused('panelReopen'), false, 'Persistent collapse does not steal focus on reload.');
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await click('panelReopen'); await until(() => visible('panelCollapse'), 'reopened panel');
+    result.checks.push('Keyboard corner selection persisted independently of collapse. Escape and Enter restored focus; the compact host and panel fit a 360×500 viewport.');
     const downloadEvent = page.waitForEvent('download'); await click('saveLink');
     const downloaded = await downloadEvent, file = await downloaded.path();
     const text = await fs.readFile(file, 'utf8'); assert.ok(Buffer.byteLength(text) <= 8192);
@@ -124,8 +153,8 @@ async function main() {
     await until(async () => !(await panelNode('indiedeck-product-panel-host')), 'SPA navigation cannot retain a public product panel on private routes');
     assert.equal(downloads.length, 1);
     await page.goto('https://store.steampowered.com/app/440/Fixture/');
-    await until(() => visible('panelHide'), 'public navigation restores enabled panel');
-    await click('panelHide'); await until(() => visible('panelReopen'), 'hide leaves reopen button');
+    await until(() => visible('panelCollapse'), 'public navigation restores enabled panel');
+    await click('panelCollapse'); await until(() => visible('panelReopen'), 'hide leaves reopen button');
     await page.goto('https://store.steampowered.com/login/?fixture=private');
     await page.waitForTimeout(500);
     assert.equal(await panelNode('indiedeck-product-panel-host'), null, 'Private routes cannot mount a panel.');

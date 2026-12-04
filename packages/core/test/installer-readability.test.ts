@@ -37,3 +37,28 @@ test('NSIS customization applies native DPI/font policy after language setup and
   assert.ok(template.indexOf('!insertmacro addLangs') < template.indexOf('!insertmacro customHeader'));
   assert.match(include,/!macro customInit[\s\S]*ReadRegStr \$R0 HKCU[\s\S]*StrCpy \$INSTDIR "\$R0"/);
 });
+
+test('interactive progress restores stock file details while retaining the pinned process checks and directory validation', () => {
+  const root = new URL('../../../', import.meta.url);
+  const read = (relative: string) => fs.readFileSync(new URL(relative, root), 'utf8');
+  const include = read('build/installer.nsh');
+  const template = 'node_modules/app-builder-lib/templates/nsis/';
+  const section = read(template + 'installSection.nsh');
+  const stockCheck = read(template + 'include/allowOnlyOneInstallerInstance.nsh');
+  const wizard = read(template + 'assistedInstaller.nsh');
+
+  assert.match(read(template + 'common.nsh'), /ShowInstDetails nevershow/);
+  assert.match(include, /!ifndef BUILD_UNINSTALLER\s+ShowInstDetails show/);
+  assert.match(wizard, /MUI_PAGE_CUSTOMFUNCTION_PRE instFilesPre[\s\S]+!insertmacro customPageAfterChangeDir[\s\S]+!insertmacro MUI_PAGE_INSTFILES/);
+  assert.match(include, /!define MUI_PAGE_CUSTOMFUNCTION_SHOW indieDeckShowInstallLocation/);
+  assert.match(section, /SetDetailsPrint none[\s\S]+!insertmacro CHECK_APP_RUNNING[\s\S]+!insertmacro installApplicationFiles[\s\S]+!insertmacro customInstall/);
+  const original = /!insertmacro customCheckAppRunning\s+!else([\s\S]*?)!endif/.exec(stockCheck)?.[1];
+  assert.ok(original, 'could not find the default running-app check in the pinned installer');
+  const custom = /!macro customCheckAppRunning\b([\s\S]*?)!macroend/.exec(include)?.[1] ?? '';
+  assert.match(custom, /\$\{IfNot\} \$\{Silent\}\s+SetDetailsPrint both/);
+  const macros = (body: string) => [...body.matchAll(/!insertmacro (\w+)/g)].map(match => match[1]);
+  assert.deepEqual(macros(custom).filter(name => name !== 'indieDeckDetail'), macros(original));
+  assert.match(stockCheck, /!ifmacrondef customCheckAppRunning\s+!include "getProcessInfo.nsh"\s+Var pid/);
+  assert.match(include, /!include "getProcessInfo.nsh"\s+Var pid/);
+  assert.match(include, /!macro customInstall\s+\$\{IfNot\} \$\{Silent\}\s+SetDetailsPrint both/);
+});

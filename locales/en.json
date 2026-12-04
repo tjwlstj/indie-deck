@@ -137,6 +137,8 @@
       },
       "error": {
         "invalid-plan": "Refusing to write an invalid config plan.",
+        "repair-stale": "The translator settings changed. Check the updated repair preview before applying it.",
+        "repair-file": "Repair requires a regular UTF-8 settings file with consistent line endings and an ordinary backup folder.",
         "no-schema": "No config schema is registered for \"{translator}\".",
         "no-location": "Could not work out where {translator} keeps its config in this game."
       }
@@ -739,6 +741,15 @@
     },
     "config": {
       "title": "Translation settings",
+      "repairTitle": "Check translation settings",
+      "repairCount": "Review {count} invalid translation setting(s)",
+      "repairBackup": "Applying this repair backs up the file and replaces the listed values with their defaults for this translator version.",
+      "repairApply": "Back up and fix {count} setting(s)",
+      "repairClear": "The unambiguous numeric and boolean values with known version mappings passed the check.",
+      "repairUnavailable": "This check needs an installed Unity translator, its settings file and a recognizable version.",
+      "repairCheck": "Check again",
+      "repairPending": "Save or discard your edits before checking or applying a repair.",
+      "repairSaved": "Fixed {count} setting(s). Restart the game to apply them. Backup saved to {path}.",
       "primaryCredentials": "Primary engine settings",
       "fallbackCredentials": "Fallback engine settings",
       "primaryAndFallbackCredentials": "Primary and fallback engine settings",
@@ -970,7 +981,8 @@
       "failedCommitted": "Changes were applied, but the install record or final step failed. Review the error and current game state.",
       "stoppedBeforeChanges": "The task stopped before any game files were changed.",
       "failedRollbackPartial": "The task failed and some changes could not be restored.",
-      "showLog": "Task log",
+      "showLog": "Installation log",
+      "waitingForLog": "Waiting for the first log entry…",
       "refreshState": "Refresh state",
       "dismiss": "Dismiss",
       "refreshingState": "Refreshing game state…",
