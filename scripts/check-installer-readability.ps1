@@ -78,6 +78,12 @@ public static class IndieDeckInstallerNative {
   }
   return IntPtr.Zero;
  }
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW",ExactSpelling=true)]
+ static extern IntPtr WriteText(IntPtr h, uint msg, IntPtr w, string text, uint flags, uint timeout, out IntPtr result);
+ public static bool SetDirectory(IntPtr edit, string directory) {
+  IntPtr result;
+  return WriteText(edit,0x000C,IntPtr.Zero,directory,2,2000,out result)!=IntPtr.Zero && result!=IntPtr.Zero;
+ }
  public static string ControlText(IntPtr h) {
   var text=new StringBuilder(2048); IntPtr result;
   if(h==IntPtr.Zero || ReadText(h,0x000D,new IntPtr(text.Capacity),text,2,1000,out result)==IntPtr.Zero) return "";
@@ -134,10 +140,11 @@ try {
   $taskPriorTemp=$env:TEMP; $taskPriorTmp=$env:TMP
   try {
     $env:TEMP=$taskFixture; $env:TMP=$taskFixture
-    $taskInstaller = Start-Process -FilePath $taskExe -ArgumentList @('/currentuser', "/D=$taskDestination") -WindowStyle Hidden -PassThru
+    $taskInstaller = Start-Process -FilePath $taskExe -ArgumentList @('--currentuser', '/currentuser', "/D=$taskDestination") -WindowStyle Hidden -PassThru
   } finally { $env:TEMP=$taskPriorTemp; $env:TMP=$taskPriorTmp }
   $taskWindow = [IntPtr]::Zero
   $taskDirectoryBox = [IntPtr]::Zero
+  $taskScopeAdvanced = $false
   for ($taskN=0; $taskN -lt 100; $taskN++) {
     if ($taskInstaller.HasExited) { throw 'Installer exited before displaying its wizard.' }
     $taskCandidate = [IndieDeckInstallerNative]::OwnedWizard([uint32]$taskInstaller.Id)
@@ -145,11 +152,45 @@ try {
       $taskWindow = $taskCandidate
       if (-not [IndieDeckInstallerNative]::IsWindowVisible($taskWindow)) { [void][IndieDeckInstallerNative]::ShowWindow($taskWindow,4) }
       $taskDirectoryBox = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'Edit',1019)
-      if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -eq $taskDestination) { break }
+      if ($taskDirectoryBox -ne [IntPtr]::Zero) {
+        if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) {
+          if (-not [IndieDeckInstallerNative]::SetDirectory($taskDirectoryBox,$taskDestination)) { throw 'Could not enter fixture installation directory.' }
+        }
+        if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -eq $taskDestination) { break }
+      } elseif (-not $taskScopeAdvanced) {
+        # Some assisted builds show the account page first. Only advance when
+        # its explicit current-user radio button is selected on the hosted runner.
+        foreach ($control in [IndieDeckInstallerNative]::Children($taskWindow)) {
+          if (-not [IndieDeckInstallerNative]::IsWindowVisible($control)) { continue }
+          $caption = ([IndieDeckInstallerNative]::ControlText($control)).Replace('&','')
+          if ($caption -notmatch '^Only for me(?:\s|$)') { continue }
+          $checked = [IntPtr]::Zero
+          [void][IndieDeckInstallerNative]::SendMessageTimeout($control,0xF0,[IntPtr]::Zero,[IntPtr]::Zero,2,300,[ref]$checked)
+          $nextButton = [IndieDeckInstallerNative]::GetDlgItem($taskWindow,1)
+          if ($checked.ToInt32() -eq 1 -and [IndieDeckInstallerNative]::IsWindowEnabled($nextButton)) {
+            $taskScopeAdvanced = [IndieDeckInstallerNative]::PostMessage($taskWindow,0x0111,[IntPtr]1,$nextButton)
+          }
+          break
+        }
+      }
     }
     Start-Sleep -Milliseconds 200
   }
-  if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) { throw 'Owned wizard did not display the isolated destination on its directory page.' }
+  if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) {
+    $taskResult.windowFound = $taskWindow -ne [IntPtr]::Zero
+    $taskResult.scopeAdvanced = $taskScopeAdvanced
+    $taskResult.pageControls = @(
+      if ($taskResult.windowFound) {
+        foreach ($control in [IndieDeckInstallerNative]::Children($taskWindow)) {
+          $cls = [Text.StringBuilder]::new(80)
+          [void][IndieDeckInstallerNative]::GetClassName($control,$cls,$cls.Capacity)
+          $caption = [IndieDeckInstallerNative]::ControlText($control)
+          [PSCustomObject]@{id=[IndieDeckInstallerNative]::GetDlgCtrlID($control); class=$cls.ToString(); visible=[IndieDeckInstallerNative]::IsWindowVisible($control); caption=$caption.Substring(0,[Math]::Min(120,$caption.Length))}
+        }
+      }
+    )
+    throw 'Owned wizard did not display the isolated destination on its directory page.'
+  }
   $taskResult.dpi = [IndieDeckInstallerNative]::GetDpiForWindow($taskWindow)
   $taskResult.dpiAwareness = [IndieDeckInstallerNative]::GetAwarenessFromDpiAwarenessContext([IndieDeckInstallerNative]::GetWindowDpiAwarenessContext($taskWindow))
   if ($taskResult.dpi -le 0 -or $taskResult.dpiAwareness -lt 1) { throw 'The actual wizard is DPI-unaware.' }
