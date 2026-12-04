@@ -70,7 +70,8 @@ if (phase === 'write') {
   assert.equal(rows().length, 3);
   const first = rows().find(row => row.dataset.gameId === idA);
   assert.equal(rowName(first), 'Demo — RJ001');
-  assert.equal(first.getAttribute('aria-label'), 'Demo');
+  assert.equal(first.getAttribute('aria-label'), 'Demo — RJ001');
+  assert.equal(rows().find(row => row.dataset.gameId === idB).getAttribute('aria-label'), 'Demo — RJ002');
   const other = rows().find((row) => rowName(row) === 'Other');
   findClass(other, 'favorite-toggle').click();
   assert.equal(selections, 0, 'the favorite button must not select or launch the game');

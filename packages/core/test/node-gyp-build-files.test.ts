@@ -1,14 +1,55 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 
 const require = createRequire(import.meta.url);
 const fromRebuild = createRequire(require.resolve('@electron/rebuild'));
 const fromGyp = createRequire(fromRebuild.resolve('node-gyp/package.json'));
+
+test('node-gyp installs streamed headers using tar 8, filters files and verifies the download checksum', async (t) => {
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'indiedeck-gyp-headers-'));
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const version = '22.12.0';
+  const archiveRoot = `node-v${version}`;
+  const archiveName = `${archiveRoot}-headers.tar.gz`;
+  const source = path.join(fixture, archiveRoot, 'include', 'node');
+  await fs.mkdir(source, { recursive: true });
+  await fs.writeFile(path.join(source, 'version.h'), '/* header */');
+  await fs.writeFile(path.join(source, 'notes.txt'), 'not a header');
+  const archive = path.join(fixture, archiveName);
+  await fromGyp('tar').create({ cwd: fixture, file: archive, gzip: true }, [archiveRoot]);
+  const bytes = await fs.readFile(archive), lib = Buffer.from('fixture library');
+  const sha = (value: Buffer) => createHash('sha256').update(value).digest('hex');
+  let expected = sha(bytes);
+  const server = createServer((req, res) => {
+    switch (req.url) {
+      case `/v${version}/${archiveName}`: return res.end(bytes);
+      case `/v${version}/win-x64/node.lib`: return res.end(lib);
+      case `/v${version}/SHASUMS256.txt`: return res.end(`${expected}  ${archiveName}\n${sha(lib)}  win-x64/node.lib\n`);
+      default: res.writeHead(404); return res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const run = (cache: string) => promisify(execFile)(process.execPath, [fromGyp.resolve('./bin/node-gyp.js'), 'install',
+    `--target=${version}`, '--arch=x64', `--dist-url=http://127.0.0.1:${address.port}`, `--devdir=${path.join(fixture, cache)}`,
+  ], { windowsHide: true, timeout: 20_000, env: { ...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' } });
+  await run('ok');
+  const installed = path.join(fixture, 'ok', version, 'include', 'node');
+  assert.equal(await fs.readFile(path.join(installed, 'version.h'), 'utf8'), '/* header */');
+  await assert.rejects(fs.access(path.join(installed, 'notes.txt')), { code: 'ENOENT' });
+  expected = '0'.repeat(64);
+  await assert.rejects(run('mismatch'), /checksum/i);
+});
 
 test('the installed node-gyp uses exactly the two supported Windows lookups', async () => {
   assert.equal(fromGyp('./package.json').version, '12.4.0');

@@ -330,7 +330,8 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
     const row = el('div', 'game');
     row.tabIndex = 0;
     row.setAttribute('role', 'button');
-    row.setAttribute('aria-label', game.title || game.name);
+    const displayName = game.title && game.title !== game.name ? `${game.title} — ${game.name}` : game.name;
+    row.setAttribute('aria-label', displayName);
     row.dataset.gameId = game.id;
     row.addEventListener('keydown', (event) => {
       if (event.target !== row || !['Enter', ' '].includes(event.key)) return;
@@ -349,7 +350,7 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
       row.append(hidden);
     }
 
-    row.append(el('div', 'name', game.title && game.title !== game.name ? `${game.title} — ${game.name}` : game.name));
+    row.append(el('div', 'name', displayName));
     row.append(el('span', `dot ${healthDot(game)}`));
     const isFavorite = favorites.has(game.id);
     const favoriteLabel = isFavorite ? t('ui.library.favoriteRemove', undefined, 'Remove from favorites') : t('ui.library.favoriteAdd', undefined, 'Add to favorites');

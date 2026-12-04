@@ -21,6 +21,7 @@
     "packages/desktop"
   ],
   "scripts": {
+    "postinstall": "node scripts/prepare-node-gyp.mjs",
     "build": "tsc --build",
     "clean": "tsc --build --clean",
     "typecheck": "tsc --build --dry 2>&1 || tsc --build",

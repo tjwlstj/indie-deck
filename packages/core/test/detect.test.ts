@@ -101,6 +101,16 @@ test('IL2CPP bulk scans skip metadata; a deep scan shares one capped read for bo
   assert.equal(empty?.unity?.usesNewInputSystem, undefined);
 });
 
+test('ambiguous unpaired Unity payloads cannot supply another game title', () => {
+  const root = makeGame('Renamed', {
+    'Game.exe': fakeExe(0x8664), 'UnityPlayer.dll': 'fixture',
+    'Other_Data/app.info': 'Studio\nOther', 'Unrelated_Data/app.info': 'Studio\nUnrelated',
+  });
+  assert.equal(detectGame(reg, root)?.title, undefined);
+  fs.renameSync(path.join(root, 'Unrelated_Data'), path.join(root, 'Ignored'));
+  assert.equal(detectGame(reg, root)?.title, 'Other');
+});
+
 test('an unrelated _Data folder does not hide the Unity executable and its matching payload', () => {
   const root = makeGame('MultiData', {
     'A_Data/app.info': 'Other studio\nOther game', 'Starlight_Data/Managed/Assembly-CSharp.dll': 'fixture',

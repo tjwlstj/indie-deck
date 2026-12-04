@@ -127,7 +127,13 @@ export function probeUnity(ctx: ProbeContext): ProbeResult {
   if (backend === 'unknown') notes.push('Could not tell Mono from IL2CPP - neither GameAssembly.dll nor a Managed folder was found.');
   if (!version) notes.push('Unity version unknown; version-gated compatibility rules will be reported as advisory only.');
 
-  const title = unity.dataDir && metadataTitle(metadataText(ctx.probe, unity.dataDir + '/app.info', 4096).split(/\r\n?|\n/)[1]);
+  let title: string | undefined;
+  if (unity.dataDir) {
+    const paired = ctx.primaryExe && unity.dataDir.toLowerCase() === ctx.primaryExe.slice(0, -4).toLowerCase() + '_data';
+    const ambiguous = !paired && ctx.probe.namesIn('').some(name =>
+      name !== unity.dataDir && /_Data$/i.test(name) && ctx.probe.hasDir(name));
+    if (!ambiguous) title = metadataTitle(metadataText(ctx.probe, unity.dataDir + '/app.info', 4096).split(/\r\n?|\n/)[1]);
+  }
   return { unity, title, engineVersion: version, notes };
 }
 

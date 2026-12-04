@@ -137,14 +137,19 @@ try {
     $taskInstaller = Start-Process -FilePath $taskExe -ArgumentList @('/currentuser', "/D=$taskDestination") -WindowStyle Hidden -PassThru
   } finally { $env:TEMP=$taskPriorTemp; $env:TMP=$taskPriorTmp }
   $taskWindow = [IntPtr]::Zero
-  for ($taskN=0; $taskN -lt 100 -and $taskWindow -eq [IntPtr]::Zero; $taskN++) {
+  $taskDirectoryBox = [IntPtr]::Zero
+  for ($taskN=0; $taskN -lt 100; $taskN++) {
     if ($taskInstaller.HasExited) { throw 'Installer exited before displaying its wizard.' }
-    $taskWindow = [IndieDeckInstallerNative]::OwnedWizard([uint32]$taskInstaller.Id)
-    if ($taskWindow -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 200 }
+    $taskCandidate = [IndieDeckInstallerNative]::OwnedWizard([uint32]$taskInstaller.Id)
+    if ($taskCandidate -ne [IntPtr]::Zero) {
+      $taskWindow = $taskCandidate
+      if (-not [IndieDeckInstallerNative]::IsWindowVisible($taskWindow)) { [void][IndieDeckInstallerNative]::ShowWindow($taskWindow,4) }
+      $taskDirectoryBox = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'Edit',1019)
+      if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -eq $taskDestination) { break }
+    }
+    Start-Sleep -Milliseconds 200
   }
-  if ($taskWindow -eq [IntPtr]::Zero) { throw 'Owned installer wizard was not found.' }
-  [void][IndieDeckInstallerNative]::ShowWindow($taskWindow, 4)
-  Start-Sleep -Milliseconds 400
+  if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) { throw 'Owned wizard did not display the isolated destination on its directory page.' }
   $taskResult.dpi = [IndieDeckInstallerNative]::GetDpiForWindow($taskWindow)
   $taskResult.dpiAwareness = [IndieDeckInstallerNative]::GetAwarenessFromDpiAwarenessContext([IndieDeckInstallerNative]::GetWindowDpiAwarenessContext($taskWindow))
   if ($taskResult.dpi -le 0 -or $taskResult.dpiAwareness -lt 1) { throw 'The actual wizard is DPI-unaware.' }
@@ -182,8 +187,10 @@ try {
   $taskDirectoryBox = [IndieDeckInstallerNative]::VisibleControl($taskWindow,'Edit',1019)
   if ([IndieDeckInstallerNative]::ControlText($taskDirectoryBox) -ne $taskDestination) { throw 'Wizard destination did not match the isolated fixture.' }
   $taskNext = [IndieDeckInstallerNative]::GetDlgItem($taskWindow,1)
-  if (-not [IndieDeckInstallerNative]::IsWindowEnabled($taskNext) -or
-      -not [IndieDeckInstallerNative]::PostMessage($taskNext,0x00F5,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Could not start the fixture installation.' }
+  # NSIS handles the native button notification on the parent. BM_CLICK on an
+  # inactive dialog may be ignored even if it was queued successfully.
+  if (-not [IndieDeckInstallerNative]::IsWindowVisible($taskNext) -or -not [IndieDeckInstallerNative]::IsWindowEnabled($taskNext) -or
+      -not [IndieDeckInstallerNative]::PostMessage($taskWindow,0x0111,[IntPtr]1,$taskNext)) { throw 'Could not start the fixture installation.' }
   $taskResult.maxVisibleDetailRows=0
   $taskResult.sawProgressBar=$false
   $taskDeadline = [DateTime]::UtcNow.AddSeconds(90)
@@ -222,7 +229,10 @@ try {
   if ([IO.Path]::GetDirectoryName($taskResolved) -ne $taskParent -or -not [IO.Path]::GetFileName($taskResolved).StartsWith('indiedeck-installer-font-')) { throw 'Refusing unexpected fixture cleanup.' }
   try {
     $taskCleanupExe=Join-Path $taskResolved 'IndieDeck\Uninstall IndieDeck.exe'
-    if (Test-Path -LiteralPath $taskCleanupExe -PathType Leaf) {
+    # The builder writes this executable before registering its destination.
+    # During a partial installation it could still resolve a default path.
+    if ($taskResult.installationPerformed) {
+      if (-not (Test-Path -LiteralPath $taskCleanupExe -PathType Leaf)) { throw 'Completed fixture is missing its uninstaller.' }
       $taskCleanup=Start-Process -FilePath $taskCleanupExe -ArgumentList @('/currentuser','/S') -WindowStyle Hidden -Wait -PassThru
       if ($taskCleanup.ExitCode -ne 0) { throw "Fixture uninstaller returned $($taskCleanup.ExitCode)." }
       for ($taskN=0; $taskN -lt 50 -and (Test-Path -LiteralPath $taskDestination); $taskN++) { Start-Sleep -Milliseconds 200 }
