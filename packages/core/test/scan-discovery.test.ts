@@ -8,6 +8,7 @@ import {
   ScanCancelledError, ScanLimitError, type ScanProgress,
 } from '../src/detect/index.ts';
 import { configPath, libraryPath, loadConfig, loadLibrary, refreshLibrary, saveConfig, saveLibrary } from '../src/library/index.ts';
+import { createLibraryDiscovery } from '../src/library/discovery.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import { FsProbe, ProbeDirectoryLimitError } from '../src/util/fsx.ts';
 
@@ -159,6 +160,82 @@ test('directory-budget failure never saves a partial library index', async () =>
   await assert.rejects(refreshLibrary(registry, { dataDir, maxDirectories: 2, onBeforeSave: () => { commits += 1; } }), ScanLimitError);
   assert.equal(fs.readFileSync(libraryPath(dataDir), 'utf8'), before); assert.equal(commits, 0);
   assert.throws(() => scanLibrary(registry, [path.dirname(first)], { maxDirectories: 1 }), ScanLimitError);
+});
+
+test('desktop quick and limited pages retain unseen rows until the final page, then reconcile once', async () => {
+  const dataDir = path.join(temporary, 'paged-data');
+  const first = rpg('paged-tree/First');
+  const deep = rpg('paged-tree/ZZ-Group/Deep/Game');
+  const removed = rpg('paged-tree/NoLongerInstalled');
+  const root = path.dirname(first);
+  const old = await saveLibrary({ games: [detectGame(registry, removed)!], roots: [root], scannedAt: 'previous full scan' }, dataDir);
+  fs.rmSync(removed, { recursive: true });
+  const discovery = createLibraryDiscovery(registry, [root], old, { dataDir, maxDirectories: 3, priorityPaths: [first] });
+  const quick = await discovery.nextPage();
+  assert.equal(quick.phase, 'quick');
+  assert.equal(quick.complete, false);
+  assert.deepEqual(quick.index.games.map(g => g.path).sort(), [first, removed].sort());
+  const limited = await discovery.nextPage();
+  assert.equal(limited.complete, false);
+  assert.equal(limited.limitedDrives.length, 1);
+  assert.equal(limited.index.scannedAt, old.scannedAt);
+  assert.deepEqual((await loadLibrary(dataDir)).games, limited.index.games);
+  let page = limited;
+  for (let n = 0; !page.complete && n < 8; n++) page = await discovery.nextPage();
+  assert.equal(page.complete, true);
+  assert.deepEqual(page.index.games.map(g => g.path).sort(), [first, deep].sort());
+  assert.deepEqual(page.index.roots, [root]);
+  assert.notEqual(page.index.scannedAt, old.scannedAt);
+});
+
+test('staged discovery keeps the saved quick checkpoint on cancellation and refuses a stale resume', async () => {
+  const dataDir = path.join(temporary, 'paused-data');
+  const game = rpg('paused-tree/First');
+  const root = path.dirname(game);
+  const old = await loadLibrary(dataDir);
+  const create = (index: typeof old) => createLibraryDiscovery(registry, [root], index, { dataDir, priorityPaths: [game] });
+  const cancelled = create(old);
+  const quick = await cancelled.nextPage();
+  await assert.rejects(cancelled.nextPage({ signal: AbortSignal.abort() }), ScanCancelledError);
+  assert.deepEqual(await loadLibrary(dataDir), quick.index);
+
+  const stale = create(quick.index);
+  await stale.nextPage();
+  const newer = await saveLibrary({ ...quick.index, scannedAt: 'a later scan' }, dataDir);
+  await assert.rejects(stale.nextPage());
+  assert.deepEqual(await loadLibrary(dataDir), newer);
+});
+
+test('two case-distinct game directories survive quick and full saves on Linux', { skip: process.platform !== 'linux' }, async () => {
+  const first = rpg('case-tree/Game');
+  const second = rpg('case-tree/game');
+  const dataDir = path.join(temporary, 'case-data');
+  const discovery = createLibraryDiscovery(registry, [path.dirname(first)], await loadLibrary(dataDir), { dataDir });
+  for (const phase of ['quick', 'full']) {
+    const page = await discovery.nextPage();
+    assert.equal(page.phase, phase);
+    assert.deepEqual(page.index.games.map(game => game.path).sort(), [first, second].sort());
+  }
+});
+
+test('upgrading preserves existing entries in newly excluded cache paths without adding new games there', async () => {
+  const root = path.join(temporary, 'cache-migration');
+  const known = rpg('cache-migration/Local/Temp/PreviouslyInstalled');
+  rpg('cache-migration/Local/Temp/NotInLibrary');
+  const dataDir = path.join(temporary, 'cache-migration-index');
+  const previous = await saveLibrary({ games: [detectGame(registry, known)!], scannedAt: 'old', roots: [root] }, dataDir);
+  const oldLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = path.join(root, 'Local');
+  try {
+    const discovery = createLibraryDiscovery(registry, [root], previous, { dataDir });
+    await discovery.nextPage();
+    const result = await discovery.nextPage();
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.index.games, previous.games);
+  } finally {
+    if (oldLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = oldLocal;
+  }
 });
 
 test('cancelled discovery and cancellation immediately before save keep the previous index', async () => {

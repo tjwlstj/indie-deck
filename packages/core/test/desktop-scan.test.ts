@@ -80,6 +80,44 @@ test('commit atomically closes late cancellation before saving the complete inde
   assert.equal(controller.snapshot()!.status, 'complete');
 });
 
+test('a quick checkpoint is sent once, survives reload, and restores cancellability for the remaining scan', () => {
+  const events: LibraryScanTask[] = [];
+  const controller = new LibraryScanController(task => events.push(task));
+  const signal = controller.start(6);
+  const id = controller.snapshot()!.id;
+  const quick = { index: { revision: 3, games: [{ id: 'game' }] } };
+  controller.commit();
+  assert.equal(controller.cancel(id), false);
+  controller.checkpoint(quick);
+  assert.deepEqual(events.at(-1)?.result, quick);
+  assert.deepEqual(controller.snapshot()?.result, quick);
+  assert.equal(controller.cancel(id), true);
+  assert.equal(signal.aborted, true);
+  assert.equal(events.at(-1)?.result, undefined, 'the cancelling event contains only lightweight status');
+  controller.finish('cancelled');
+  assert.equal(controller.snapshot()?.saved, true);
+  assert.deepEqual(controller.snapshot()?.result, quick);
+  assert.equal(events.at(-1)?.result, undefined);
+});
+
+test('a partial page is resumable until invalidation; no stale payload can be restored after roots change', () => {
+  const controller = new LibraryScanController(() => {});
+  controller.start(2);
+  controller.commit();
+  controller.finish('partial', { saved: true, result: { index: { games: [] } }, limitedDrives: ['X:'] });
+  const partial = controller.snapshot()!;
+  assert.equal(partial.canResume, true);
+  assert.deepEqual(partial.limitedDrives, ['X:']);
+  assert.equal(controller.cancel(partial.id), false);
+  controller.invalidateResume();
+  const closed = controller.snapshot()!;
+  assert.equal(closed.canResume, false);
+  assert.equal(closed.result, undefined);
+  assert.ok(closed.sequence > partial.sequence);
+  controller.start(3);
+  assert.notEqual(controller.snapshot()!.id, partial.id);
+});
+
 test('scan cancel and snapshot IPC bypass the writer queue and scan options keep main authority', () => {
   const main = fs.readFileSync(new URL('../../desktop/src/main.ts', import.meta.url), 'utf8');
   const preload = fs.readFileSync(new URL('../../desktop/preload.cjs', import.meta.url), 'utf8');

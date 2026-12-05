@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DriveQueue, driveForDirectory, scheduledVisits, type DirectoryVisit, type ScanPhase } from './scan-drive.ts';
 import type { GameProfile, InstalledLoader, InstalledTranslator, Registry } from '../types.ts';
 import { tRegistry } from '../i18n/index.ts';
 import { dirSize, FsProbe, matchesGlob } from '../util/fsx.ts';
@@ -292,6 +293,11 @@ export function normalizeScanDepth(value: unknown): number {
 }
 
 export interface ScanProgress {
+  phase?: 'quick' | 'full';
+  /** Current drive or UNC share. driveVisited counts visits in this allowance. */
+  drive?: string;
+  driveVisited?: number;
+  driveLimit?: number;
   /** Unique inspected directories, including the registered roots themselves. */
   visited: number;
   /** Directories with a regular, non-helper root executable. */
@@ -313,7 +319,7 @@ export interface ScanOptions extends DetectOptions {
   onProgress?: (current: string, found: number) => void;
   onStatus?: (progress: ScanProgress) => void;
   signal?: AbortSignal;
-  /** Unique directories to inspect; defaults to 20,000, capped at 100,000. */
+  /** Unique directories per drive per allowance; defaults to 20,000, capped at 100,000. */
   maxDirectories?: number;
   /** Preserve rows affected by unavailable roots, access errors or limited probes. */
   onUnreadable?: (directory: string) => void;
@@ -326,7 +332,7 @@ export class ScanCancelledError extends Error {
 export class ScanLimitError extends Error {
   readonly maxDirectories: number;
   constructor(maxDirectories: number) {
-    super(`Library scan reached its ${maxDirectories} directory limit. Narrow the roots or lower the search depth.`);
+    super(`Library scan reached its per-drive limit of ${maxDirectories} directories. The previous library was kept. Narrow the roots or lower the search depth.`);
     this.name = 'ScanLimitError'; this.maxDirectories = maxDirectories;
   }
 }
@@ -336,162 +342,299 @@ export function throwIfScanCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new ScanCancelledError();
 }
 
-function directoryKey(directory: string): string { return path.resolve(directory).toLowerCase(); }
+export function directoryKey(directory: string): string {
+  const key = path.resolve(directory);
+  return path.sep === '\\' ? key.toLowerCase() : key;
+}
 
 function missingDirectory(error: unknown): boolean {
   return ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException)?.code ?? '');
 }
 
 /** Only actual OS locations are excluded, not identically named game folders. */
-function systemDirectories(): Set<string> {
-  return new Set(['SystemRoot', 'WINDIR', 'ProgramData'].map((name) => process.env[name])
-    .filter((value): value is string => typeof value === 'string' && value.length > 0 &&
-      !value.includes('\0') && path.isAbsolute(value)).map(directoryKey));
+function environmentDirectory(name: string): string | undefined {
+  const value = process.env[name];
+  return value && !value.includes('\0') && path.isAbsolute(value) ? directoryKey(value) : undefined;
 }
 
-/**
- * Shared bounded walker. A cheap root listing selects EXE candidates before any
- * engine-specific recursive rules or version/loader probes run. Marker-only
- * folders cannot swallow a playable build farther below them. The public
- * detectGame API intentionally still accepts non-launchable engine evidence.
- */
-function* walkLibrary(reg: Registry, roots: string[], options: ScanOptions): Generator<ScanProgress, GameProfile[]> {
-  const depth = normalizeScanDepth(options.depth);
-  const maxDirectories = typeof options.maxDirectories === 'number' && Number.isFinite(options.maxDirectories) && options.maxDirectories > 0
-    ? Math.max(1, Math.min(100_000, Math.floor(options.maxDirectories))) : DEFAULT_MAX_DIRECTORIES;
-  const progress: ScanProgress = { visited: 0, candidates: 0, found: 0, skipped: 0, unreadable: 0, probeLimited: 0, depthLimited: 0, current: '', depth };
-  const results: GameProfile[] = [];
-  const directories = new Map<string, { entries: fs.Dirent[]; terminal: boolean }>();
-  const inspected = new Set<string>();
-  const walked = new Map<string, number>();
-  const unreadable = new Set<string>();
-  const system = systemDirectories();
-
-  const reportUnreadable = (directory: string, error: unknown, explicitRoot = false): void => {
-    // A missing registered drive/share can be temporarily disconnected. Only
-    // missing children of an available root are affirmative deletion evidence.
-    if (missingDirectory(error) && !explicitRoot) { progress.skipped += 1; return; }
-    const key = directoryKey(directory);
-    if (unreadable.has(key)) return;
-    unreadable.add(key); progress.unreadable += 1;
-    options.onUnreadable?.(directory);
-  };
-  const publish = (): ScanProgress => {
-    const snapshot = { ...progress };
-    options.onProgress?.(snapshot.current, snapshot.found);
-    options.onStatus?.(snapshot);
-    return snapshot;
-  };
-  const excluded = (directory: string, name: string, explicit: boolean): boolean => {
-    const lower = name.toLowerCase();
-    return SKIP_DIRS.has(lower) || system.has(directoryKey(directory)) ||
-      lower.startsWith('.staging') || lower.startsWith('.indiedeck') || (!explicit && name.startsWith('.'));
-  };
-  // Do not follow a directly selected junction or one in its ancestors. Child
-  // entries are checked again with lstat immediately before reading them.
-  const ordinaryRoot = (absolute: string): boolean => {
-    const parsed = path.parse(absolute);
-    let current = parsed.root;
-    const candidates = [current, ...absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)
-      .map((part) => { current = path.join(current, part); return current; })];
-    try {
-      return candidates.every((candidate) => {
-        const stat = fs.lstatSync(candidate);
-        return stat.isDirectory() && !stat.isSymbolicLink();
-      });
-    } catch (error) { reportUnreadable(absolute, error, true); return false; }
-  };
-
-  throwIfScanCancelled(options.signal);
-  for (const root of roots) {
-    throwIfScanCancelled(options.signal);
-    const resolved = path.resolve(root);
-    if (excluded(resolved, path.basename(resolved), true) || !ordinaryRoot(resolved)) {
-      progress.skipped += 1; progress.current = resolved; yield publish(); continue;
-    }
-    const stack: { directory: string; level: number }[] = [{ directory: resolved, level: 0 }];
-    while (stack.length > 0) {
-      throwIfScanCancelled(options.signal);
-      const { directory, level } = stack.pop()!;
-      const key = directoryKey(directory), remaining = depth - level;
-      if ((walked.get(key) ?? -1) >= remaining) continue;
-      walked.set(key, remaining);
-      progress.current = directory;
-      let record = directories.get(key);
-      if (!record) {
-        if (!inspected.has(key)) {
-          if (progress.visited >= maxDirectories) throw new ScanLimitError(maxDirectories);
-          inspected.add(key); progress.visited += 1;
-        }
-        let entries: fs.Dirent[];
-        try {
-          const stat = fs.lstatSync(directory);
-          if (!stat.isDirectory() || stat.isSymbolicLink()) { progress.skipped += 1; yield publish(); continue; }
-          entries = fs.readdirSync(directory, { withFileTypes: true });
-        } catch (error) { reportUnreadable(directory, error, level === 0); yield publish(); continue; }
-        record = { entries, terminal: false };
-        directories.set(key, record);
-        // Never interpret a drive/share root as one game, even if stray player
-        // binaries happen to be placed there. Directly registered game roots
-        // retain depth-zero support.
-        const executableNames = entries.filter((entry) => entry.isFile() && !entry.isSymbolicLink() &&
-          isGameExecutableName(entry.name)).map((entry) => entry.name);
-        if (directory !== path.parse(directory).root && executableNames.length > 0) {
-          progress.candidates += 1;
-          let limited = false;
-          const profile = detectGame(reg, directory, {
-            deep: options.deep, measureSize: options.measureSize, probeDirectoryLimit: 128,
-            onProbeLimit: (engineId) => {
-              if (!limited) { limited = true; progress.probeLimited = (progress.probeLimited ?? 0) + 1; options.onUnreadable?.(directory); }
-              options.onProbeLimit?.(engineId);
-            },
-          });
-          if (profile?.executable && executableNames.includes(profile.executable)) {
-            results.push(profile); progress.found = results.length; record.terminal = true;
-          }
-        }
-      }
-      if (!record.terminal) {
-        const children: { directory: string; level: number }[] = [];
-        for (const entry of record.entries) {
-          if (entry.isSymbolicLink()) { progress.skipped += 1; continue; }
-          if (!entry.isDirectory()) continue;
-          const child = path.join(directory, entry.name);
-          if (excluded(child, entry.name, false)) { progress.skipped += 1; continue; }
-          if (level >= depth) { progress.depthLimited += 1; continue; }
-          children.push({ directory: child, level: level + 1 });
-        }
-        // Reverse push preserves the old directory-listing traversal order.
-        for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]!);
-      }
-      yield publish();
+function scanExclusions() {
+  const system = new Set(['SystemRoot', 'WINDIR', 'ProgramData'].map(environmentDirectory).filter(Boolean));
+  const local = environmentDirectory('LOCALAPPDATA');
+  const temporary = new Set(['TEMP', 'TMP'].map(environmentDirectory).filter(Boolean));
+  const browserData = new Set<string>();
+  if (local) {
+    temporary.add(directoryKey(path.join(local, 'Temp')));
+    for (const browser of ['Google/Chrome', 'Microsoft/Edge', 'Naver/Naver Whale']) {
+      browserData.add(directoryKey(path.join(local, browser, 'User Data')));
     }
   }
-  throwIfScanCancelled(options.signal);
-  return results.sort((a, b) => a.name.localeCompare(b.name));
+  return (directory: string, name: string, explicit: boolean): 'system' | 'cache' | undefined => {
+    const lower = name.toLowerCase(), key = directoryKey(directory);
+    if (SKIP_DIRS.has(lower) || system.has(key) || lower.startsWith('.staging') || lower.startsWith('.indiedeck')) return 'system';
+    if (explicit) return;
+    if (temporary.has(key)) return 'cache';
+    if (name.startsWith('.')) return 'system';
+    if (!['cache', 'code cache', 'gpucache'].includes(lower)) return;
+    const parent = path.dirname(key);
+    if (browserData.has(path.dirname(parent)) && /^(?:default|profile \d+|guest profile|system profile)$/i.test(path.basename(parent))) return 'cache';
+  };
 }
 
-/** Synchronous compatibility API; shares exactly the async traversal rules. */
-export function scanLibrary(reg: Registry, roots: string[], options: ScanOptions = {}): GameProfile[] {
-  const iterator = walkLibrary(reg, roots, options);
-  let next = iterator.next();
-  while (!next.done) next = iterator.next();
-  return next.value;
+function normalizedLimit(options: ScanOptions): number {
+  const value = options.maxDirectories;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.max(1, Math.min(100_000, Math.floor(value))) : DEFAULT_MAX_DIRECTORIES;
 }
 
-/** Cooperatively yields so desktop progress, cancellation and other IPC run. */
-export async function scanLibraryAsync(reg: Registry, roots: string[], options: ScanOptions = {}): Promise<GameProfile[]> {
-  const iterator = walkLibrary(reg, roots, options);
+export interface LibraryScanPage {
+  phase: ScanPhase;
+  games: GameProfile[];
+  complete: boolean;
+  limitedDrives: string[];
+}
+
+type PageControls = Pick<ScanOptions, 'signal' | 'onStatus' | 'onUnreadable'> & {
+  /** A previously known location under an automatically excluded cache. */
+  onExcluded?: (directory: string) => void;
+};
+export interface LibraryScanSession {
+  nextPage(controls?: PageControls): Promise<LibraryScanPage>;
+}
+
+type StagedScanOptions = ScanOptions & { priorityPaths?: readonly string[] };
+
+/** Hints identify preferred edges of the ordinary walk. They never open an arbitrary
+ * path: every component must be a real child of a registered root, outside exclusions
+ * and outside any terminal game. Only that exact chain can exceed the normal depth. */
+function preferredDirectories(roots: Set<string>, hints: readonly string[]): Set<string> {
+  const preferred = new Set<string>();
+  for (const hint of hints) {
+    if (typeof hint !== 'string' || !path.isAbsolute(hint) || hint.includes('\0') || hint.length > 32767) continue;
+    const chain: string[] = [];
+    let current = directoryKey(hint);
+    while (!roots.has(current) && !preferred.has(current)) {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      chain.push(current);
+      current = parent;
+    }
+    if (roots.has(current) || preferred.has(current)) {
+      for (const item of chain) preferred.add(item);
+    }
+  }
+  return preferred;
+}
+
+/** A pending directory may have been replaced with a junction while a page was
+ * paused. Validate the full path before reading files through it. */
+interface DirectoryIssue { directory: string; error?: unknown }
+
+function firstDirectoryIssue(directory: string): DirectoryIssue | undefined {
+  try {
+    // A handle-resolved canonical path checks all ancestors in one native
+    // operation. Aliases (e.g. short names or SUBST), links and errors need
+    // the component-by-component fallback to identify the exact boundary.
+    if (directoryKey(fs.realpathSync.native(directory)) === directoryKey(directory)) {
+      const leaf = fs.lstatSync(directory);
+      if (leaf.isDirectory() && !leaf.isSymbolicLink()) return;
+    }
+  } catch { /* Diagnose an unavailable ancestor below. */ }
+  let current = path.parse(directory).root;
+  const parts = directory.slice(current.length).split(path.sep).filter(Boolean);
+  for (let index = 0; ; index++) {
+    try {
+      const stat = fs.lstatSync(current);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return { directory: current };
+    } catch (error) { return { directory: current, error }; }
+    if (index === parts.length) return undefined;
+    current = path.join(current, parts[index]!);
+  }
+}
+
+/** Keep only pending directory names, deduplication keys and confirmed profiles;
+ * completed pages do not retain file listings or open directory handles. */
+function makeScanWalker(reg: Registry, roots: string[], options: StagedScanOptions) {
+  const depth = normalizeScanDepth(options.depth), limit = normalizedLimit(options);
+  const progress: ScanProgress = { visited: 0, candidates: 0, found: 0, skipped: 0, unreadable: 0, probeLimited: 0, depthLimited: 0, current: '', depth };
+  const games: GameProfile[] = [];
+  const scheduled = new Set<string>();
+  const unreadable = new Set<string>();
+  const excluded = scanExclusions();
+  const driveMap = new Map<string, DriveQueue>();
+  const rootKeys = new Set(roots.map(directoryKey));
+  const preferred = preferredDirectories(rootKeys, options.priorityPaths ?? []);
+  for (const root of roots) {
+    const directory = path.resolve(root), key = directoryKey(directory), id = driveForDirectory(directory);
+    if (scheduled.has(key)) continue;
+    const drive = driveMap.get(id) ?? new DriveQueue(path.parse(directory).root);
+    driveMap.set(id, drive);
+    drive.preferred.push({ directory, level: 0 });
+    scheduled.add(key);
+  }
+  const drives = [...driveMap.values()];
+  for (const drive of drives) drive.preferred.reverse();
+  let nextPhase: ScanPhase = 'quick', refill = false;
+
+  function reportReadFailure(drive: DriveQueue, directory: string, issue: DirectoryIssue, notify?: ScanOptions['onUnreadable']): void {
+    let root = directory;
+    while (!rootKeys.has(directoryKey(root)) && path.dirname(root) !== root) root = path.dirname(root);
+    // Identify the actual blocked ancestor, even when it is above the selected
+    // root. The authorized preservation scope never extends outside that root.
+    const relative = path.relative(root, issue.directory);
+    let affected = relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)
+      ? root : issue.directory;
+    if (affected !== root && issue.error !== undefined) {
+      // A pending child may vanish between pages. A disconnected drive must
+      // not turn ENOENT into deletion evidence for its previously stored games.
+      if (firstDirectoryIssue(root)) affected = root;
+      else if (missingDirectory(issue.error)) { progress.skipped += 1; return; }
+    }
+    const key = directoryKey(affected);
+    if (!unreadable.has(key)) {
+      unreadable.add(key); progress.unreadable += 1; notify?.(affected);
+      if (affected === root || issue.error === undefined) drive.discardBelow(affected);
+    }
+  }
+
+  function inspect(drive: DriveQueue, visit: DirectoryVisit, controls: PageControls): void {
+    const { directory, level } = visit;
+    const onUnreadable = controls.onUnreadable ?? options.onUnreadable;
+    const explicit = level === 0;
+    if (excluded(directory, path.basename(directory), explicit)) { progress.skipped += 1; return; }
+
+    const issue = firstDirectoryIssue(directory);
+    if (issue) { reportReadFailure(drive, directory, issue, onUnreadable); return; }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      reportReadFailure(drive, directory, { directory, error }, onUnreadable);
+      return;
+    }
+
+    // Never treat an entire drive or share as a game because of a stray EXE.
+    if (directory !== path.parse(directory).root) {
+      const executables = entries.filter(e => e.isFile() && !e.isSymbolicLink() && isGameExecutableName(e.name)).map(e => e.name);
+      if (executables.length) {
+        progress.candidates += 1;
+        let limited = false;
+        const profile = detectGame(reg, directory, {
+          deep: options.deep, measureSize: options.measureSize, probeDirectoryLimit: 128,
+          onProbeLimit(engineId) {
+            if (!limited) {
+              limited = true; progress.probeLimited = (progress.probeLimited ?? 0) + 1;
+              onUnreadable?.(directory);
+            }
+            options.onProbeLimit?.(engineId);
+          },
+        });
+        if (profile?.executable && executables.includes(profile.executable)) {
+          games.push(profile); progress.found = games.length;
+          return;
+        }
+      }
+    }
+
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index]!;
+      if (entry.isSymbolicLink()) {
+        progress.skipped += 1;
+        const linked = path.join(directory, entry.name);
+        if (preferred.has(directoryKey(linked))) reportReadFailure(drive, linked, { directory: linked }, onUnreadable);
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      const child = path.join(directory, entry.name), key = directoryKey(child);
+      if (scheduled.has(key)) continue;
+      const priority = preferred.has(key);
+      const exclusion = excluded(child, entry.name, false);
+      if (exclusion) {
+        progress.skipped += 1;
+        if (priority && exclusion === 'cache') controls.onExcluded?.(child);
+        continue;
+      }
+      if (!priority && level >= depth) { progress.depthLimited += 1; continue; }
+      const queue = priority ? drive.preferred : explicit ? drive.shallow : drive.rest;
+      queue.push({ directory: child, level: level + 1 });
+      scheduled.add(key);
+    }
+  }
+
+  function* page(controls: PageControls): Generator<void, LibraryScanPage> {
+    const phase = nextPhase;
+    const signal = controls.signal ?? options.signal;
+    throwIfScanCancelled(signal);
+    if (refill) {
+      for (const drive of drives) drive.visited = 0;
+      refill = false;
+    }
+    // Return priority discoveries promptly even on installations with thousands
+    // of direct child folders. The rest use the same allowance in the full phase.
+    const pageLimit = phase === 'quick' ? Math.min(limit, 1024) : limit;
+    const visits = scheduledVisits(drives, phase, pageLimit);
+    while (true) {
+      throwIfScanCancelled(signal);
+      const item = visits.next();
+      if (item.done) break;
+      const { drive, visit } = item.value;
+      progress.visited += 1;
+      progress.current = visit.directory;
+      progress.phase = phase; progress.drive = drive.drive; progress.driveVisited = drive.visited; progress.driveLimit = limit;
+      inspect(drive, visit, controls);
+      options.onProgress?.(progress.current, progress.found);
+      (controls.onStatus ?? options.onStatus)?.({ ...progress });
+      yield;
+    }
+    nextPhase = 'full';
+    const limitedDrives = phase === 'full' ? drives.filter(d => d.hasWork()).map(d => d.drive) : [];
+    refill = limitedDrives.length > 0;
+    return { phase, games: [...games].sort((a, b) => a.name.localeCompare(b.name)),
+      complete: phase === 'full' && limitedDrives.length === 0, limitedDrives };
+  }
+  return { page, limit };
+}
+
+async function readPage(iterator: Generator<void, LibraryScanPage>): Promise<LibraryScanPage> {
   let start = performance.now(), processed = 0;
   while (true) {
-    throwIfScanCancelled(options.signal);
     const next = iterator.next();
     if (next.done) return next.value;
-    processed += 1;
-    if (processed >= 32 || performance.now() - start >= 16) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      throwIfScanCancelled(options.signal);
+    if (++processed >= 32 || performance.now() - start >= 16) {
+      await new Promise<void>(resolve => setImmediate(resolve));
       processed = 0; start = performance.now();
     }
   }
+}
+
+/** The first page is a quick checkpoint; the second checks the remainder of the
+ * same per-drive allowances. Further calls continue from each unfinished drive. */
+export function createLibraryScanSession(reg: Registry, roots: string[], options: StagedScanOptions = {}): LibraryScanSession {
+  const walker = makeScanWalker(reg, roots, options);
+  let busy = false;
+  return { async nextPage(controls = {}) {
+    if (busy) throw new Error('A scan page is already running.');
+    busy = true;
+    try { return await readPage(walker.page(controls)); }
+    finally { busy = false; }
+  } };
+}
+
+/** Compatibility API: an incomplete scan is never returned as a complete list. */
+export function scanLibrary(reg: Registry, roots: string[], options: ScanOptions = {}): GameProfile[] {
+  const walker = makeScanWalker(reg, roots, options);
+  for (const phase of ['quick', 'full']) {
+    const page = walker.page({});
+    let next = page.next();
+    while (!next.done) next = page.next();
+    if (phase === 'full' && next.value.complete) return next.value.games;
+  }
+  throw new ScanLimitError(walker.limit);
+}
+
+export async function scanLibraryAsync(reg: Registry, roots: string[], options: ScanOptions = {}): Promise<GameProfile[]> {
+  const session = createLibraryScanSession(reg, roots, options);
+  await session.nextPage();
+  const page = await session.nextPage();
+  if (!page.complete) throw new ScanLimitError(normalizedLimit(options));
+  return page.games;
 }

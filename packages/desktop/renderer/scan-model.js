@@ -1,5 +1,5 @@
 /** Pure scan correlation and presentation. Filesystem decisions remain in main. */
-const statuses = new Set(['running', 'cancelling', 'complete', 'cancelled', 'failed']);
+const statuses = new Set(['running', 'cancelling', 'partial', 'complete', 'cancelled', 'failed']);
 
 export function isScanActive(task) {
   return task?.status === 'running' || task?.status === 'cancelling';
@@ -31,8 +31,11 @@ export function scanPresentation(task, requestPending = false) {
     probeLimited: count(task?.probeLimited),
     // A traversal has no known total. Do not turn visited directories into a percentage.
     indeterminate: isScanActive(task) || requestPending,
-    previousLibraryPreserved: task?.status === 'cancelled' || (task?.status === 'failed' && task.saved !== true),
-    savedRefreshFailed: task?.status === 'failed' && task.saved === true,
+    previousLibraryPreserved: ['cancelled', 'failed'].includes(task?.status) && task.saved !== true,
+    savedRefreshFailed: task?.status === 'failed' && task.refreshFailed === true,
+    canResume: task?.status === 'partial' && task.canResume === true && !requestPending,
+    drive: typeof task?.drive === 'string' ? task.drive : '',
+    driveVisited: count(task?.driveVisited), driveLimit: count(task?.driveLimit),
     canCancel: canCancelScan(task, task?.id),
   };
 }

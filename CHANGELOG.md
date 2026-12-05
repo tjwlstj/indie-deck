@@ -5,6 +5,12 @@ Versioning while the project is pre-1.0.
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-05
+
+- 게임 탐색 한도를 드라이브와 네트워크 공유마다 20,000개로 나눴습니다. 같은 드라이브의 여러 등록 폴더는 한도를 공유합니다.
+- 기존 게임, 런처에 설치 기록이 있는 후보, 등록 폴더 바로 아래를 먼저 확인합니다. 빠른 결과를 라이브러리에 반영한 뒤 나머지 폴더를 검사합니다.
+- 한도에 도달하면 확인한 게임을 보존합니다. 같은 런처 세션에서 **이어서 찾기**로 남은 폴더를 검사할 수 있습니다. 폴더 접근 실패와 엔진 판정 한도는 탐색 상세에 표시합니다.
+
 ## [0.1.23] - 2026-12-04
 
 - Read the game's own title from Unity and RPG Maker metadata and keep the folder name searchable.

@@ -186,53 +186,61 @@ function renderOperationChrome() {
   renderScanChrome();
 }
 
-function scanLabel(task = state.scanStatus) {
-  if (task?.status === 'failed' && task.saved === true) {
-    return t('ui.scan.failedSaved', undefined, 'Library saved — display refresh failed');
-  }
-  const status = task?.status ?? 'running';
-  return t(`ui.scan.${status}`, undefined, {
+function scanLabel(task) {
+  let key = task?.status ?? 'running';
+  if (key === 'running' && ['quick', 'full'].includes(task?.phase)) key = task.phase;
+  if (key === 'partial' && !task.canResume) key = 'partialClosed';
+  if (key === 'cancelled' && task.saved) key = 'cancelledSaved';
+  if (key === 'failed' && task.saved) key = task.refreshFailed ? 'failedSaved' : 'stoppedSaved';
+  return t(`ui.scan.${key}`, undefined, {
     running: 'Scanning folders…', cancelling: 'Stopping scan…', complete: 'Scan complete',
     cancelled: 'Scan cancelled — previous library kept', failed: 'Scan stopped — previous library kept',
-  }[status] ?? 'Scanning folders…');
+    quick: 'Checking game installation locations', full: 'Scanning remaining folders',
+    partial: 'Verified games saved. More folders are available to scan.', partialClosed: 'Partial scan saved.',
+    failedSaved: 'Library saved — display refresh failed', cancelledSaved: 'Scan cancelled · verified games saved',
+    stoppedSaved: 'Scan stopped · verified games saved',
+  }[key]);
 }
 
 /** Global progress and cancellation remain accessible even while boot awaits a queued read. */
 function renderScanChrome() {
-  const task = state.scanStatus;
+  const task = state.scanRequestPending && !isScanActive(state.scanStatus) ? null : state.scanStatus;
   const display = scanPresentation(task, state.scanRequestPending);
   const panel = $('scanTask');
   panel.hidden = !display.visible || (!display.active && task?.sequence === state.scanDismissedSequence);
+  $('resumeRootScan').hidden = !display.canResume || !panel.hidden;
+  $('resumeRootScan').disabled = libraryBusy || mutationBlocked();
   if (panel.hidden) return;
   panel.className = `scan-task ${display.status}`;
-  $('scanTaskLabel').textContent = display.status === 'running' && !isScanActive(task)
-    ? t('ui.scan.running', undefined, 'Scanning folders…') : scanLabel(task);
-  $('scanTaskMetrics').textContent = t('ui.scan.metrics', display,
-    'Folders {visited} · candidates {candidates} · games {found} · depth {depth}');
+  const label = scanLabel(task);
+  if ($('scanTaskLabel').textContent !== label) $('scanTaskLabel').textContent = label;
+  $('scanTaskCount').textContent = t('ui.scan.found', display, 'Games found · {found}');
   $('scanTaskProgress').hidden = !display.indeterminate;
   // No value attribute: neither the number of folders nor the final game count is known yet.
   $('scanTaskProgress').removeAttribute('value');
+  $('resumeScan').hidden = !display.canResume;
+  $('resumeScan').disabled = libraryBusy || mutationBlocked();
+  $('cancelScan').hidden = !display.active;
+  $('cancelScan').disabled = !canCancelScan(task, task?.id, state.scanCancelPendingId === task?.id);
+  $('dismissScanTask').hidden = display.active;
+  if (!$('scanTaskDetails').open) return;
+  $('scanTaskMetrics').textContent = t('ui.scan.metrics', display,
+    'Folders {visited} · candidates {candidates} · games {found} · depth {depth}');
   const current = display.active ? String(task?.current ?? '') : '';
   $('scanTaskCurrent').hidden = !current;
   $('scanTaskCurrent').textContent = current;
   $('scanTaskCurrent').title = current;
   const notes = [];
-  if (display.depthLimited > 0) notes.push(t('ui.scan.depthLimited', { count: display.depthLimited },
-    '{count} folder boundary/boundaries reached the selected depth. Increase depth and rescan if games are missing.'));
-  if (display.unreadable > 0) notes.push(t('ui.scan.unreadable', { count: display.unreadable },
-    '{count} folder(s) could not be read. The previous library is kept if the scan stops incomplete.'));
-  if (display.probeLimited > 0) notes.push(t('ui.scan.probeLimited', { count: display.probeLimited },
-    '{count} candidate(s) reached the engine-probe budget. Previous rows were retained; select a narrower game folder if missing.'));
-  if (display.previousLibraryPreserved) notes.push(t('ui.scan.previousKept', undefined,
-    'The previous library has been kept. No game files were changed.'));
-  if (display.savedRefreshFailed) notes.push(t('ui.scan.savedRefreshFailed', undefined,
-    'The library was saved, but its display information could not be refreshed. Reload the launcher to read the saved list.'));
-  if (task?.error) notes.push(task.error);
-  $('scanTaskNotes').textContent = notes.join(' ');
+  if (display.active && display.drive && display.driveLimit) notes.push(t('ui.scan.driveProgress', display));
+  if (task?.limitedDrives?.length) notes.push(t('ui.scan.limitedDrives', { drives: task.limitedDrives.join(', ') }));
+  if (display.canResume) notes.push(t('ui.scan.resumeHint'));
+  for (const counter of ['depthLimited', 'unreadable', 'probeLimited']) {
+    if (display[counter] > 0) notes.push(t(`ui.scan.${counter}`, { count: display[counter] }));
+  }
+  if (display.savedRefreshFailed) notes.push(t('ui.scan.savedRefreshFailed'));
+  if (task?.error && task.status === 'failed' && task.error !== label) notes.push(task.error);
+  $('scanTaskNotes').textContent = notes.join('\n');
   $('scanTaskNotes').hidden = notes.length === 0;
-  $('cancelScan').hidden = !display.active;
-  $('cancelScan').disabled = !canCancelScan(task, task?.id, state.scanCancelPendingId === task?.id);
-  $('dismissScanTask').hidden = display.active;
 }
 
 function render(scope = 'all') {
@@ -567,14 +575,23 @@ function mergeScannedLibrary(payload) {
 function acceptScanStatus(incoming) {
   const previous = state.scanStatus;
   const next = reduceScanStatus(previous, incoming);
-  if (next === previous) return;
+  if (next === previous) {
+    // A progress event may overtake the reload snapshot. Its smaller payload
+    // omits the saved library, so accept that library under normal revision
+    // ordering while keeping the newer status.
+    if (previous?.id === incoming?.id && isScanActive(previous) && isScanActive(incoming) &&
+        incoming?.result && mergeScannedLibrary(incoming.result)) emit('library');
+    return;
+  }
   const wasActive = isScanActive(previous) || state.scanRequestPending;
+  if (previous?.id !== next.id) $('scanTaskDetails').open = false;
   state.scanStatus = next;
   state.scanRequestPending = false;
   if (!isScanActive(next) || next.id !== state.scanCancelPendingId) state.scanCancelPendingId = null;
-  if (next.status === 'complete' && next.result) mergeScannedLibrary(next.result);
-  setStatus(scanLabel(next), next.status === 'complete' ? 'ok' : next.status === 'failed' ? 'err' : undefined);
-  emit(wasActive !== isScanActive(next) || !isScanActive(next) ? 'all' : 'scan');
+  const applied = next.result && mergeScannedLibrary(next.result);
+  if (applied && bootReady) document.body.dataset.libraryState = 'ready';
+  if (wasActive !== isScanActive(next) || !isScanActive(next)) emit('all');
+  else emit(applied ? 'library' : 'scan');
 }
 
 async function recoverScanStatus() {
@@ -603,6 +620,12 @@ function bindScanEvents() {
   api.on.scanStatus(acceptScanStatus);
   // Bind before any queued reads: after reload, cancellation must not wait for scan completion.
   $('cancelScan').addEventListener('click', () => void cancelScan());
+  $('scanTaskDetails').addEventListener('toggle', renderScanChrome);
+  for (const id of ['resumeScan', 'resumeRootScan']) {
+    $(id).addEventListener('click', () => {
+      if (state.scanStatus?.canResume) void refreshLibraryView(true, true);
+    });
+  }
   $('dismissScanTask').addEventListener('click', () => {
     if (isScanActive(state.scanStatus) || state.scanRequestPending) return;
     state.scanDismissedSequence = state.scanStatus?.sequence ?? -1;
@@ -610,25 +633,15 @@ function bindScanEvents() {
   });
 }
 
-function setTransientTask(text) {
-  if (state.operation) return;
-  const node = $('taskStatus');
-  node.hidden = !text;
-  node.textContent = text ?? '';
-}
-
-async function refreshLibraryView(rescan) {
+async function refreshLibraryView(rescan, resume = false) {
   if (rescan && mutationBlocked()) return;
   const token = rescan ? ++scanRequestToken : null;
   if (rescan) state.scanRequestPending = true;
   libraryBusy = true;
   renderOperationChrome();
   try {
-    if (rescan) {
-      setStatus(t('ui.status.scanningShort', undefined, 'Scanning…'));
-      setTransientTask(t('ui.status.scanningShort', undefined, 'Scanning…'));
-    }
-    const payload = rescan ? await api.library.scan({}) : await api.library.load();
+    if (rescan) setStatus('');
+    const payload = rescan ? await api.library.scan(resume ? { resume: true } : {}) : await api.library.load();
     if (rescan) await recoverScanStatus();
     const applied = payload ? mergeScannedLibrary(payload) : false;
     if (applied) {
@@ -645,7 +658,6 @@ async function refreshLibraryView(rescan) {
   } finally {
     if (rescan && token === scanRequestToken) state.scanRequestPending = false;
     libraryBusy = false;
-    setTransientTask(null);
     document.body.dataset.libraryState = 'ready';
     emit('all');
   }
@@ -896,6 +908,12 @@ async function boot() {
   await updateRecovery;
   await scanRecovery;
   bootReady = true;
+  // A reload can recover a verified quick result while library:load is still
+  // queued behind the broad traversal. Render the recovered list at once.
+  if (state.libraryRevision > 0 && isScanActive(state.scanStatus)) {
+    document.body.dataset.libraryState = 'ready';
+    emit('all');
+  }
   await refreshLibraryView(false);
   // Records need the loaded library's opaque game ids. A normal restart also
   // restores version labels, without waiting for the user to open settings.

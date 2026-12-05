@@ -22,7 +22,6 @@ import {
   recoverLauncherConfig,
   normalizeScanDepth,
   ScanCancelledError,
-  ScanLimitError,
   loadLibrary,
   loadRegistry,
   loadCatalogs,
@@ -41,7 +40,7 @@ import {
   readReceipts,
   readReceiptEvidence,
   collectTranslatorEvidence,
-  refreshLibrary,
+  createLibraryDiscovery,
   refreshLibraryGame,
   removeRoot,
   resolvePlans,
@@ -74,6 +73,7 @@ import { installGameArchiveVersion, listGameInstallations, setActiveGameInstalla
 import { createLauncherUpdateController, LAUNCHER_RELEASE_URL } from './launcher-updates.ts';
 import { withinLibraryRoots } from './library-roots.ts';
 import { LibraryScanController } from './library-scan.ts';
+import { findInstalledGameHints } from './scan-install-hints.ts';
 import { getGameThumbnail, searchSteamCovers, fetchSteamCover, searchGogCovers, fetchGogCover, type Thumbnail } from './thumbnails.ts';
 import { createGogSearchAuthority } from './gog-search-authority.ts';
 import { readThumbnailPreferences, saveThumbnailPreference } from './thumbnail-preferences.ts';
@@ -118,6 +118,7 @@ let comparisonHistory: TranslationConfigHistory | undefined;
 let security: ReturnType<typeof createSecurityController>;
 let smokeSecurityVerdict: SecurityScanResult['verdict'] = 'clean';
 let smokeSecurityHold = false;
+let smokeScanLimit: number | undefined;
 let mainWindow: BrowserWindow | undefined;
 const launchDiagnostics = createLaunchDiagnostics((gameId, result) => send('game:launch-diagnostic', { gameId, result }));
 let pendingMutations = 0;
@@ -206,6 +207,14 @@ const libraryScan = new LibraryScanController((task) => {
   // per directory; the controller throttles running snapshots.
   if (task.status === 'running') send('scan:progress', task.current);
 });
+
+// A cursor belongs to one main process and to the exact configuration/index it scanned.
+let pausedScan: { key: string; discovery: ReturnType<typeof createLibraryDiscovery> } | undefined;
+function discardPausedScan(): void {
+  if (!pausedScan) return;
+  pausedScan = undefined;
+  libraryScan.invalidateResume();
+}
 
 function markGameChanged(gameId: string): number {
   const revision = ++stateRevision;
@@ -1486,9 +1495,11 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await evaluate(`document.getElementById('rescanRoots').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.scanStatus?.status === 'running' && state.scanStatus.visited > 20
+    return state.scanStatus?.status === 'running' && state.scanStatus.phase === 'full'
+      && state.scanStatus.visited > 20 && state.libraryRevision > ${scanRevision}
       && !document.getElementById('cancelScan').disabled;
-  })()`, 'cooperative scan progress and cancel action');
+  })()`, 'verified quick results are visible while the remaining folders are being scanned');
+  const quickRevision = await evaluate<number>(`(async () => (await import('./store.js')).state.libraryRevision)()`);
   const scanShot = process.env['INDIEDECK_SCAN_SCREENSHOT'];
   if (scanShot) await writeFile(scanShot, (await window.webContents.capturePage()).toPNG());
   await new Promise<void>((resolve) => {
@@ -1503,16 +1514,25 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
     return document.body.dataset.libraryState === 'ready' && state.scanStatus?.status === 'cancelled'
-      && state.libraryRevision === ${scanRevision} && state.games.length === 5;
-  })()`, 'cancelled scan preserves the exact previous library revision');
+      && state.libraryRevision === ${quickRevision} && state.games.length === 5;
+  })()`, 'cancelling the remaining search preserves the verified quick results');
   (globalThis as typeof globalThis & { __indiedeckScanSmokeSlow?: boolean }).__indiedeckScanSmokeSlow = false;
+  // Exercise the real quota and Continue IPC in the disposable 320-folder fixture.
+  smokeScanLimit = 256;
   await evaluate(`document.getElementById('scan').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.scanStatus?.status === 'complete' && state.libraryRevision > ${scanRevision}
+    return state.scanStatus?.status === 'partial' && state.scanStatus.visited === 256
+      && state.games.length === 5 && !document.getElementById('resumeScan').hidden;
+  })()`, 'per-drive quota pauses with verified results and a Continue button');
+  await evaluate(`document.getElementById('resumeScan').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.scanStatus?.status === 'complete' && state.libraryRevision > ${quickRevision}
       && state.games.length === 5 && state.scanStatus.visited >= 320 && state.scanStatus.depth === 6;
-  })()`, 'complete bounded rescan commits its result after cancellation');
-  console.log('[smoke] bounded scan settings → real progress → renderer reload → cancel/unchanged library revision → complete rescan passed');
+  })()`, 'continued traversal finishes the remaining folders after the drive quota');
+  smokeScanLimit = undefined;
+  console.log('[smoke] quick results → renderer reload → cancel/retained revision → drive quota → continue → complete');
 
   // A store lookup is explicitly clicked, and both the API and image bytes
   // come from the offline disposable harness. The selection persists across a
@@ -2070,6 +2090,7 @@ async function stableGameRead<T>(gameId: string, read: () => Promise<T>): Promis
 async function refreshGameState(gameId: string, report: (update: ProgressUpdate) => void) {
   report({ phase: 'redetect' });
   const { index, profile } = await refreshLibraryGame(registry, requireGamePath(gameId));
+  discardPausedScan();
   stateRevision = Math.max(stateRevision, index.revision);
   const gameRevision = markGameChanged(gameId);
   report({ phase: 'audit' });
@@ -2305,6 +2326,7 @@ async function registerArchiveVersion(record: GameArchiveRecord): Promise<void> 
   const refreshed = await refreshLibraryGame(registry, record.gameRoot);
   if (!refreshed.profile?.executable) throw new Error('ui.archives.reason.noGame');
   const config = await addRoot(record.gameRoot);
+  discardPausedScan();
   libraryRoots = config.roots;
   rememberGames(refreshed.index.games.filter((game) => withinLibraryRoot(game.path)));
   markGameChanged(idFor(record.gameRoot));
@@ -2680,10 +2702,11 @@ function register(): void {
     // a config round-trip cannot quietly add a scan root.
     const current = await loadConfig();
     const locale = typeof config?.locale === 'string' ? config.locale : current.locale;
+    const scanDepth = config?.scanDepth === undefined ? current.scanDepth : normalizeScanDepth(config.scanDepth);
     await saveConfig({
       ...current,
       locale,
-      scanDepth: config?.scanDepth === undefined ? current.scanDepth : normalizeScanDepth(config.scanDepth),
+      scanDepth,
       defaults: {
         targetLanguage: String(config?.defaults?.targetLanguage ?? current.defaults.targetLanguage),
         sourceLanguage: String(config?.defaults?.sourceLanguage ?? current.defaults.sourceLanguage),
@@ -2692,12 +2715,14 @@ function register(): void {
     });
     // Core renders its messages at creation time, so the active locale has to
     // change here before the renderer re-fetches the library.
+    if (scanDepth !== current.scanDepth) discardPausedScan();
     setLocale(locale);
     return loadConfig();
   });
 
   handleMutation('root:remove', async (root: string) => {
     const config = await removeRoot(String(root));
+    discardPausedScan();
     libraryRoots = config.roots;
     rememberGames((await loadLibrary()).games.filter((game) => withinLibraryRoot(game.path)));
     return config;
@@ -2709,6 +2734,7 @@ function register(): void {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory'], title: 'Add a library root' });
     if (result.canceled || result.filePaths.length === 0) return undefined;
     libraryRoots = (await addRoot(result.filePaths[0]!)).roots;
+    discardPausedScan();
     return result.filePaths[0];
   });
 
@@ -2729,28 +2755,48 @@ function register(): void {
   handle('library:scanCurrent', () => libraryScan.snapshot());
   handle('library:cancelScan', (id: unknown) => libraryScan.cancel(id));
 
-  handleMutation('library:scan', async (options: { depth?: number; deep?: boolean }) => {
+  handleMutation('library:scan', async (options: { depth?: number; deep?: boolean; resume?: boolean }) => {
     const config = await loadConfig();
     const depth = normalizeScanDepth(options?.depth ?? config.scanDepth);
+    const deep = options?.deep === true;
+    const key = JSON.stringify([config.roots, depth, deep]);
+    const previous = await loadLibrary();
+    const resume = options?.resume === true;
+    if (resume && (!pausedScan || pausedScan.key !== key || previous.revision !== pausedScan.discovery.revision)) {
+      discardPausedScan();
+      throw new Error(t('ui.scan.restartRequired'));
+    }
+    let discovery = resume ? pausedScan!.discovery : undefined;
+    pausedScan = undefined;
     const signal = libraryScan.start(depth);
-    const scanOptions: Parameters<typeof refreshLibrary>[1] = {
-      depth, signal,
-      onStatus: (progress) => libraryScan.progress(progress),
-      onBeforeSave: () => libraryScan.commit(),
-    };
-    if (typeof options?.deep === 'boolean') scanOptions.deep = options.deep;
-    let saved = false;
+    let saved = resume;
+    let refreshFailed = false;
     try {
-      const index = await refreshLibrary(registry, scanOptions);
-      saved = true;
-      const result = libraryPayload(index, safeResolveOptions(config.defaults));
-      libraryScan.finish('complete', { result, saved });
-      return result;
+      if (!discovery) {
+        const hints = process.env.INDIEDECK_SMOKE ? [] : await findInstalledGameHints(config.roots, { signal });
+        discovery = createLibraryDiscovery(registry, config.roots, previous, { depth, deep, priorityPaths: hints,
+          maxDirectories: smokeScanLimit });
+      }
+      for (;;) {
+        const page = await discovery.nextPage({
+          signal, onStatus: progress => libraryScan.progress(progress), onBeforeSave: () => libraryScan.commit(),
+        });
+        saved = true;
+        refreshFailed = true;
+        const result = libraryPayload(page.index, safeResolveOptions(config.defaults));
+        refreshFailed = false;
+        if (page.phase === 'quick') {
+          libraryScan.checkpoint(result);
+          continue;
+        }
+        if (!page.complete) pausedScan = { key, discovery };
+        libraryScan.finish(page.complete ? 'complete' : 'partial', { result, saved, limitedDrives: page.limitedDrives });
+        return result;
+      }
     } catch (error) {
-      const cancelled = error instanceof ScanCancelledError || (error instanceof Error && error.message === 'ui.scan.cancelled');
-      const message = cancelled ? t('ui.scan.cancelled') : error instanceof ScanLimitError
-        ? t('ui.scan.error.limit') : localiseTaskError(error);
-      libraryScan.finish(cancelled ? 'cancelled' : 'failed', { error: message, saved });
+      const cancelled = signal.aborted || error instanceof ScanCancelledError || (error instanceof Error && error.message === 'ui.scan.cancelled');
+      const message = cancelled ? t('ui.scan.cancelled') : localiseTaskError(error);
+      libraryScan.finish(cancelled ? 'cancelled' : 'failed', { error: message, saved, refreshFailed });
       throw new Error(message);
     }
   });

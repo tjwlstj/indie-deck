@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { GameProfile, Registry } from '../types.ts';
-import { scanLibraryAsync, detectGame, throwIfScanCancelled, type ScanOptions } from '../detect/index.ts';
+import { scanLibraryAsync, detectGame, directoryKey, throwIfScanCancelled, type ScanOptions } from '../detect/index.ts';
 import { metadataTitle } from '../detect/probes.ts';
 import { defaultDataDir } from '../install/download.ts';
 import { t } from '../i18n/index.ts';
@@ -21,6 +21,18 @@ export interface LibraryIndex {
 }
 
 type LibrarySaveInput = Omit<LibraryIndex, 'revision'> & { revision?: number };
+
+/** An unchecked parent can hide the game; an unchecked child can hide its engine markers. */
+export function hasUnverifiedPath(gamePath: string, unverified: Iterable<string>): boolean {
+  const inside = (parent: string, child: string) => {
+    const relative = path.relative(directoryKey(parent), directoryKey(child));
+    return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+  };
+  for (const directory of unverified) {
+    if (inside(directory, gamePath) || inside(gamePath, directory)) return true;
+  }
+  return false;
+}
 
 export function libraryPath(dataDir = defaultDataDir()): string {
   return path.join(dataDir, 'library.json');
@@ -75,10 +87,11 @@ export async function loadLibrary(dataDir = defaultDataDir()): Promise<LibraryIn
  * stale caller advance rather than rewind the revision. The optional revision
  * in the input keeps callers that construct the pre-revision shape compatible.
  */
-export async function saveLibrary(index: LibrarySaveInput, dataDir = defaultDataDir()): Promise<LibraryIndex> {
+export async function saveLibrary(index: LibrarySaveInput, dataDir = defaultDataDir(), expectedRevision?: number): Promise<LibraryIndex> {
   await ensureDir(dataDir);
   const file = libraryPath(dataDir);
   const current = await loadLibrary(dataDir);
+  if (expectedRevision !== undefined && expectedRevision !== current.revision) throw new Error(t('ui.scan.restartRequired'));
   const requested =
     typeof index.revision === 'number' && Number.isSafeInteger(index.revision) && index.revision >= 0 ? index.revision : 0;
   const persisted: LibraryIndex = {
@@ -153,20 +166,16 @@ export async function refreshLibrary(reg: Registry, options: RefreshOptions = {}
 
   if (options.merge || unreadablePaths.length > 0) {
     const previous = await loadLibrary(dataDir);
-    const byPath = new Map(found.map((g) => [g.path.toLowerCase(), g]));
-    const within = (root: string, candidate: string): boolean => {
-      const relative = path.relative(path.resolve(root).toLowerCase(), path.resolve(candidate).toLowerCase());
-      return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-    };
+    const byPath = new Map(found.map((g) => [directoryKey(g.path), g]));
     for (const old of previous.games) {
       throwIfScanCancelled(options.signal);
-      if (byPath.has(old.path.toLowerCase())) continue;
+      if (byPath.has(directoryKey(old.path))) continue;
       // Access failure is not evidence of deletion. Also retain an old game
       // when an unreadable payload subtree could have hidden its engine rules.
       // Missing registered roots are also retained (drive/share disconnect is
       // not deletion). Missing children of an available root still disappear.
-      const affected = unreadablePaths.some((directory) => within(directory, old.path) || within(old.path, directory));
-      if (affected || (options.merge && await pathExists(old.path))) byPath.set(old.path.toLowerCase(), old);
+      const affected = hasUnverifiedPath(old.path, unreadablePaths);
+      if (affected || (options.merge && await pathExists(old.path))) byPath.set(directoryKey(old.path), old);
     }
     games = [...byPath.values()].sort((a, b) => a.name.localeCompare(b.name));
   }

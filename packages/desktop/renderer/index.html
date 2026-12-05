@@ -227,6 +227,7 @@
           <div class="settings-row actions-inline">
             <button id="addRoot" class="ghost" data-i18n="ui.app.addFolder">Add folder</button>
             <button id="rescanRoots" class="ghost" data-i18n="ui.settings.rescan">Full rescan</button>
+            <button id="resumeRootScan" class="ghost" hidden data-i18n="ui.scan.resume">Continue scan</button>
           </div>
         </section>
 
@@ -250,16 +251,21 @@
     </main>
 
     <!-- Main-owned scan state remains reachable in either view, including reloads. -->
-    <aside id="scanTask" class="scan-task" role="status" aria-live="polite" hidden>
+    <aside id="scanTask" class="scan-task" aria-labelledby="scanTaskLabel" hidden>
       <div class="scan-task-head">
-        <strong id="scanTaskLabel"></strong>
-        <span id="scanTaskMetrics" class="scan-task-metrics"></span>
+        <strong id="scanTaskLabel" role="status" aria-live="polite"></strong>
+        <span id="scanTaskCount" class="scan-task-metrics"></span>
+        <button id="resumeScan" class="primary" hidden data-i18n="ui.scan.resume">Continue scan</button>
         <button id="cancelScan" class="ghost" data-i18n="ui.scan.cancel">Cancel scan</button>
         <button id="dismissScanTask" class="ghost" hidden data-i18n="ui.scan.dismiss">Dismiss</button>
       </div>
       <progress id="scanTaskProgress" data-i18n-attr="aria-label:ui.scan.running" aria-label="Scanning folders"></progress>
-      <p id="scanTaskCurrent" class="scan-task-current"></p>
-      <p id="scanTaskNotes" class="scan-task-notes"></p>
+      <details id="scanTaskDetails">
+        <summary data-i18n="ui.scan.details">Details</summary>
+        <p id="scanTaskMetrics" class="scan-task-metrics"></p>
+        <p id="scanTaskCurrent" class="scan-task-current" dir="auto"></p>
+        <p id="scanTaskNotes" class="scan-task-notes"></p>
+      </details>
     </aside>
 
     <footer class="statusbar">

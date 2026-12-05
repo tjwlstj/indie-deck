@@ -21,7 +21,7 @@ test('scan snapshots require main-global monotonic sequences and known statuses'
 });
 
 test('terminal scan snapshots cannot reopen the same task but a newer task may start', () => {
-  for (const status of ['complete', 'cancelled', 'failed']) {
+  for (const status of ['partial', 'complete', 'cancelled', 'failed']) {
     const terminal = snapshot({ status, sequence: 10 });
     assert.equal(isScanActive(terminal), false);
     assert.equal(reduceScanStatus(terminal, snapshot({ sequence: 11 })), terminal);
@@ -74,12 +74,28 @@ test('cancelled and failed scans explicitly retain the prior library while compl
 });
 
 test('a failed display refresh after a successful save does not claim the previous library was preserved', () => {
-  const display = scanPresentation(snapshot({ status: 'failed', saved: true }));
+  const display = scanPresentation(snapshot({ status: 'failed', saved: true, refreshFailed: true }));
   assert.equal(display.previousLibraryPreserved, false);
   assert.equal(display.savedRefreshFailed, true);
   assert.equal(display.indeterminate, false);
   assert.equal(scanPresentation(snapshot({ status: 'failed', saved: false })).previousLibraryPreserved, true);
   assert.equal(scanPresentation(snapshot({ status: 'complete', saved: true })).savedRefreshFailed, false);
+  for (const status of ['cancelled', 'failed']) {
+    const stoppedAfterSave = scanPresentation(snapshot({ status, saved: true }));
+    assert.equal(stoppedAfterSave.previousLibraryPreserved, false);
+    assert.equal(stoppedAfterSave.savedRefreshFailed, false);
+  }
+});
+
+test('each paused drive page can continue before dismissal or from settings until its session expires', () => {
+  const paused = snapshot({ status: 'partial', canResume: true, drive: 'X:', driveVisited: 20, driveLimit: 20 });
+  const display = scanPresentation(paused);
+  assert.equal(display.canResume, true);
+  assert.equal(display.indeterminate, false);
+  assert.equal(display.driveVisited, 20);
+  assert.equal(scanPresentation(paused, true).canResume, false);
+  assert.equal(scanPresentation({ ...paused, canResume: false }).canResume, false);
+  assert.equal(scanPresentation({ ...paused, status: 'complete' }).canResume, false);
 });
 
 test('all saved scan depths 0 through 12 round-trip without replacing an existing two-level choice', () => {
@@ -98,9 +114,11 @@ test('scan subscription and cancellation binding precede queued boot reads and n
   assert.ok(bindScan >= 0 && bindScan < boot.indexOf('void refreshMToolStatus()'));
   assert.doesNotMatch(boot, /await refreshMToolStatus\(/);
   assert.ok(boot.indexOf('recoverScanStatus()') < boot.indexOf('await refreshLibraryView(false);'));
-  const bind = app.slice(app.indexOf('function bindScanEvents()'), app.indexOf('function setTransientTask'));
+  const bind = app.slice(app.indexOf('function bindScanEvents()'), app.indexOf('async function refreshLibraryView'));
   assert.match(bind, /api\.on\.scanStatus\(acceptScanStatus\)/);
   assert.match(bind, /\$\('cancelScan'\)\.addEventListener/);
+  assert.match(bind, /'resumeScan', 'resumeRootScan'/);
+  assert.match(app, /api\.library\.scan\(resume \? \{ resume: true \} : \{\}\)/);
   assert.doesNotMatch(app, /api\.on\.scanProgress\(/);
   const cancel = app.slice(app.indexOf('async function cancelScan()'), app.indexOf('function bindScanEvents()'));
   assert.match(cancel, /canCancelScan\(state\.scanStatus, capturedId/);
@@ -115,6 +133,7 @@ test('global scan controls are outside both scrollable views and every new UI ke
   assert.ok(html.indexOf('id="scanTask"') > html.lastIndexOf('</main>'));
   assert.ok(html.indexOf('id="scanTask"') < html.indexOf('<footer'));
   assert.match(html, /id="scanTaskProgress"[^>]*><\/progress>/);
+  assert.match(html, /<details id="scanTaskDetails">[\s\S]*?id="scanTaskNotes"[\s\S]*?<\/details>/);
   const en = JSON.parse(fs.readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'));
   const ko = JSON.parse(fs.readFileSync(new URL('../../../locales/ko.json', import.meta.url), 'utf8'));
   assert.deepEqual(Object.keys(ko.ui.scan), Object.keys(en.ui.scan));

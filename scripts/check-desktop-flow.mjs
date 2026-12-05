@@ -194,7 +194,7 @@ try {
     '[smoke] rendered 3 game rows', '[smoke] exact-file confirmation',
     '[smoke] font opt-out', '[smoke] RPG Maker', '[smoke] ZIP → explicit product/edition grouping',
     '[smoke] launcher update mock flow',
-    '[smoke] bounded scan settings',
+    '[smoke] quick results',
     '[smoke] offline Steam artwork search',
     '[smoke] manual cover picker and native File drop',
     '[smoke] product artwork metadata → explicit preview',

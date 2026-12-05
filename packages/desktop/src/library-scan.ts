@@ -5,11 +5,14 @@ export interface LibraryScanTask extends ScanProgress {
   id: string;
   /** Monotonic across tasks as well as within one task, for reload recovery. */
   sequence: number;
-  status: 'running' | 'cancelling' | 'complete' | 'cancelled' | 'failed';
+  status: 'running' | 'cancelling' | 'partial' | 'complete' | 'cancelled' | 'failed';
   canCancel: boolean;
+  canResume?: boolean;
+  limitedDrives?: string[];
   error?: string;
-  /** A post-save display/audit failure must not claim the old index was kept. */
+  /** At least one verified result from this scan has been saved. */
   saved?: boolean;
+  refreshFailed?: boolean;
   result?: unknown;
 }
 
@@ -25,13 +28,16 @@ export class LibraryScanController {
 
   snapshot(): LibraryScanTask | null { return this.state ? structuredClone(this.state) : null; }
 
-  private send(force = false): void {
+  private send(force = false, includeResult = false): void {
     if (!this.state) return;
     this.state.sequence = ++this.sequence;
     const now = Date.now();
     if (!force && now - this.lastSentAt < 100) return;
     this.lastSentAt = now;
-    this.publish(this.snapshot()!);
+    // Retain the saved payload for reload recovery, but avoid cloning and
+    // sending the entire library on each directory progress update.
+    const { result, ...progress } = this.state;
+    this.publish(structuredClone(includeResult ? this.state : progress));
   }
 
   start(depth: number): AbortSignal {
@@ -69,10 +75,30 @@ export class LibraryScanController {
     this.send(true);
   }
 
-  finish(status: 'complete' | 'cancelled' | 'failed', options: { result?: unknown; error?: string; saved?: boolean } = {}): void {
-    if (!this.state || (this.state.status !== 'running' && this.state.status !== 'cancelling')) return;
-    Object.assign(this.state, options, { status, canCancel: false });
+  /** Directory traversal can be cancelled again once the quick save finishes. */
+  checkpoint(result: unknown): void {
+    if (!this.state || this.state.status !== 'running') return;
+    this.state.result = result;
+    this.state.saved = true;
+    this.state.canCancel = true;
+    this.send(true, true);
+  }
+
+  invalidateResume(): void {
+    if (!this.state?.canResume) return;
+    this.state.canResume = false;
+    delete this.state.result;
     this.send(true);
+  }
+
+  finish(status: 'complete' | 'partial' | 'cancelled' | 'failed', options: {
+    result?: unknown; error?: string; saved?: boolean; limitedDrives?: string[]; refreshFailed?: boolean;
+  } = {}): void {
+    if (!this.state || (this.state.status !== 'running' && this.state.status !== 'cancelling')) return;
+    const saved = this.state.saved === true || options.saved === true;
+    Object.assign(this.state, options, { status, canCancel: false, canResume: status === 'partial', saved });
+    if (options.refreshFailed) delete this.state.result;
+    this.send(true, options.result !== undefined);
     this.abort = null;
   }
 }

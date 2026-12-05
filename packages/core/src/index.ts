@@ -67,6 +67,7 @@ export {
 } from './detect/index.ts';
 
 export { evaluateRule, scoreEngine, rankEngines } from './detect/rules.ts';
+export { createLibraryDiscovery } from './library/discovery.ts';
 export { runProbes, type ProbeContext, type ProbeResult } from './detect/probes.ts';
 
 export {
