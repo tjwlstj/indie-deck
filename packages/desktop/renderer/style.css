@@ -883,6 +883,9 @@ body.gaming-mode { font-size: 16px; }
 .launch-choice { margin: 12px 0; }
 .launch-choice summary { width: fit-content; cursor: pointer; }
 .launch-choice .plan-sub { overflow-wrap: anywhere; }
+dialog.translation-files-dialog { width: min(560px, calc(100vw - 32px)); line-height: 1.5; }
+.translation-files-dialog .file-location { overflow-wrap: anywhere; color: var(--text-dim); }
+.translation-files-dialog .file-status { color: var(--warn); }
 
 .detail-sticky-inner h1 {
   margin-bottom: 2px;

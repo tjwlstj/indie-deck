@@ -26,6 +26,7 @@ electron.app.getAppPath = () => path.resolve('.');
 globalThis.__indiedeckStoreSmokeCalls = [];
 electron.shell.openExternal = async (url) => { globalThis.__indiedeckStoreSmokeCalls.push({ kind: 'external', url }); };
 electron.shell.openPath = async (folder) => { globalThis.__indiedeckStoreSmokeCalls.push({ kind: 'folder', folder }); return ''; };
+electron.shell.showItemInFolder = (file) => { globalThis.__indiedeckStoreSmokeCalls.push({ kind: 'translation-file', file }); };
 electron.app.getApplicationNameForProtocol = (url) => /^(steam|itch|com\.epicgames\.launcher):/.test(url) ? 'Offline official-client fixture' : '';
 Object.defineProperty(process, 'resourcesPath', { value: fakeResources });
 delete process.env.INDIEDECK_DISABLE_UPDATES;

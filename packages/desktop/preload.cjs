@@ -110,6 +110,8 @@ contextBridge.exposeInMainWorld('indiedeck', {
     pickExecutable: (gameId) => call('game:pickExecutable', gameId),
     resetExecutable: (gameId) => call('game:resetExecutable', gameId),
     openFolder: (gameId) => call('shell:openGameFolder', gameId),
+    translationFiles: (gameId) => call('game:translationFiles', gameId),
+    openTranslationFiles: (gameId, target) => call('shell:openTranslationFiles', gameId, target),
   },
 
   mtool: {

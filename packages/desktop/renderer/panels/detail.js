@@ -12,6 +12,7 @@ import { api, mutationBlocked, state } from '../store.js';
 import { fontChoiceKey, selectedFontPlan } from '../font-options.js';
 import { thumbnailElement } from '../thumbnail.js';
 import { appendThumbnailControls } from '../thumbnail-controls.js';
+import { appendTranslationFilesButton } from '../translation-files.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
 import { freshInstallControls, openOptionComparisonDialog } from './maintenance.js';
@@ -253,7 +254,7 @@ export function operationCard(operation, context, onInstall) {
 /* --------------------------------------------------------------- header */
 
 /**
- * Title, path and the two safe frequent actions live in a position:sticky
+ * Title, path and frequently used actions live in a position:sticky
  * wrapper, so Play / Open folder stay visible at any scroll depth (§9). The
  * uninstall action is deliberately NOT here: the fixed bar carries only safe,
  * frequently used controls.
@@ -302,6 +303,7 @@ export function renderHeader(panel, ctx, _refresh, onInstall) {
     }
   });
   actions.append(openFolder);
+  appendTranslationFilesButton(actions, ctx);
 
   inner.append(actions);
   if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation, ctx, onInstall));

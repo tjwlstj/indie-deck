@@ -727,6 +727,23 @@
       "noRoots": "none configured",
       "stopScanning": "Stop scanning {root}"
     },
+    "translationFiles": {
+      "title": "Translation files",
+      "refresh": "Check location again",
+      "reading": "Checking translation file location…",
+      "generated": "Show generated file in Explorer",
+      "folder": "Open translation folder",
+      "languages": "Browse language folders",
+      "parent": "Open existing parent folder",
+      "location": "Generated file · {file}",
+      "parentLocation": "Existing folder · {folder}",
+      "missing": "No file was found at this location. Run the game until text is translated, then close the game and check again.",
+      "recover": "To translate again, close the game and correct the source and target language settings. Move only the generated file to a backup folder outside the game. Keep your manual translation files. Restart the game and display the text again.",
+      "customOutput": "XUnity uses a custom output filename. Close the game and check the source language, target language and output path. Before changing the file, confirm in a text editor that it contains this game's generated translations.",
+      "unsafe": "The launcher could not verify one or more translation paths inside this game. Check the folder and generated file paths in the XUnity configuration.",
+      "ambiguous": "More than one XUnity location was found. Check which installation the game uses.",
+      "unavailable": "This translation location could not be opened. Check the game's translation settings and try again."
+    },
     "detail": {
       "emptyTitle": "Pick a game",
       "emptyBody": "IndieDeck reads its engine, backend and version, then works out which translator build actually fits it.",

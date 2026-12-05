@@ -53,6 +53,14 @@ every key IndieDeck does not describe, and the file's line endings; credentials
 are redacted everywhere but the file itself. See
 [docs/config-manager.md](docs/config-manager.md).
 
+**Find a game's translation files.** In a Unity game's detail view, select
+**Translation files** to open the XUnity text folder or highlight the configured
+automatic output file in Explorer. If you changed the target language, you can
+also browse the existing language folders. To redo a bad translation, close
+the game, correct its translation settings, and move the generated translation
+text file to a backup outside the game folder. Leave your manual translations in place.
+XUnity translates text again as it appears in the game.
+
 **Reinstall option comparison (v0.1.8 source).** Before replacing a Unity
 translator, review current values beside the compatible replacement's registered
 schema defaults. Existing configuration is kept; the reference column is not a
