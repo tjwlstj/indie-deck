@@ -139,13 +139,11 @@ test('payloads from two loader families are duplicate-variants', () => {
   );
 });
 
-test('two DLL versions on disk report multiple-versions', () => {
+test('different versions of the XUnity host and core report multiple-versions', () => {
   const root = makeGame('health-multi-version', {
     ...xunityFiles('5.6.1'),
-    // XUnity.Common shipping an older line than the plugin is a classic
-    // half-updated folder.
+    'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll': dllWithVersion('5.4.0'),
   });
-  fs.writeFileSync(path.join(root, COMMON_DLL), dllWithVersion('5.4.0'));
 
   const ev = evidence(root);
   assert.equal(ev.primaryStatus, 'multiple-versions');

@@ -15,7 +15,7 @@ import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
 import { freshInstallControls, openOptionComparisonDialog } from './maintenance.js';
-import { canReviewCompletedCleanup, freshConflictReviewId } from '../maintenance-model.js';
+import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
 // choice by game/build identity instead, so progress renders do not reset it.
@@ -29,6 +29,8 @@ function operationText(operation) {
 function terminalText(operation) {
   const outcome = operation.outcome;
   if (!outcome) return operationText(operation);
+  const fontStatus = freshFontOutcomeKey(outcome);
+  if (fontStatus) return t(fontStatus);
   if (outcome.status === 'failed' && outcome.mutationStatus === 'committed') {
     return t(
       'ui.operation.failedCommitted',
@@ -111,7 +113,7 @@ export function updateOperationProgress(card, operation) {
 }
 
 /** State-derived card: it survives detail re-renders, view switches and reload. */
-export function operationCard(operation, context) {
+export function operationCard(operation, context, onInstall) {
   const outcome = operation.outcome;
   const tone = !outcome
     ? 'active'
@@ -180,6 +182,7 @@ export function operationCard(operation, context) {
   }
 
   if (outcome?.error) card.append(el('div', 'operation-error', outcome.error));
+  if (outcome?.result?.fontError) card.append(el('p', 'operation-error', outcome.result.fontError));
   if (operation.kind === 'force-remove-translator' && Array.isArray(outcome?.result?.warnings)) {
     for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   }
@@ -215,7 +218,16 @@ export function operationCard(operation, context) {
     const actions = el('div', 'operation-terminal-actions');
     if (canReviewCompletedCleanup(context, operation)) actions.append(...freshInstallControls(context));
     const conflictReviewId = freshConflictReviewId(context, operation);
-    if (conflictReviewId) actions.append(...freshInstallControls(context, { conflictReviewId }));
+    if (conflictReviewId) actions.append(...freshInstallControls(context, { conflictReviewId, previousIncludeFont: outcome.includeFont }));
+    if (['failed', 'needs-user-action'].includes(outcome.result?.fontStatus) && outcome.refreshStatus === 'complete' &&
+        context?.fontPlan && context.fontRecommendation?.installable && onInstall) {
+      const retry = el('button', 'primary operation-retry-font', t('ui.font.retry'));
+      retry.disabled = mutationBlocked();
+      retry.addEventListener('click', () => {
+        if (!mutationBlocked() && state.detail === context) onInstall(context.profile.id, context.fontPlan);
+      });
+      actions.append(retry);
+    }
     if (outcome.refreshStatus === 'failed') {
       const retry = el(
         'button',
@@ -246,7 +258,7 @@ export function operationCard(operation, context) {
  * uninstall action is deliberately NOT here: the fixed bar carries only safe,
  * frequently used controls.
  */
-export function renderHeader(panel, ctx) {
+export function renderHeader(panel, ctx, _refresh, onInstall) {
   const { profile } = ctx;
 
   const sticky = el('div', 'detail-sticky');
@@ -292,7 +304,7 @@ export function renderHeader(panel, ctx) {
   actions.append(openFolder);
 
   inner.append(actions);
-  if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation, ctx));
+  if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation, ctx, onInstall));
   sticky.append(inner);
   panel.append(sticky);
 

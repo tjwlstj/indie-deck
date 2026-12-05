@@ -11,6 +11,7 @@ import { renderGameList as drawGameList, renderSidebar } from './panels/library.
 import { SECTIONS } from './panels/index.js';
 import { hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
 import { operationCard, updateOperationProgress } from './panels/detail.js';
+import { freshFontOutcomeKey } from './maintenance-model.js';
 import { refreshMToolStatus, syncMToolIntegrationControls } from './panels/mtool.js';
 import { archiveProgressLabel, bindArchiveEvents, recoverArchiveProgress, refreshArchiveRecords } from './panels/archives.js';
 import { releaseThumbnails } from './thumbnail.js';
@@ -327,10 +328,12 @@ function showOperationState() {
   emit('operation');
 }
 
-async function startMaintenance(kind, gameId, planId) {
+async function startMaintenance(kind, gameId, planId, includeFont) {
   if (mutationBlocked()) return;
   const id = requestId();
-  state.operation = createProvisionalOperation({ requestId: id, gameId, kind, planId });
+  const request = { requestId: id, gameId, kind, ...(planId ? { planId } : {}),
+    ...(typeof includeFont === 'boolean' ? { includeFont } : {}) };
+  state.operation = createProvisionalOperation(request);
   setStatus(
     kind === 'force-remove-translator' ? t('ui.maintenance.forceRemoving', undefined, 'Cleaning up manual translator files…') :
     kind === 'remove-translator'
@@ -347,7 +350,7 @@ async function startMaintenance(kind, gameId, planId) {
   showOperationState();
 
   try {
-    const handshake = await api.maintenance.start({ kind, gameId, ...(planId ? { planId } : {}), requestId: id });
+    const handshake = await api.maintenance.start(request);
     state.operation = applyOperationHandshake(state.operation, handshake);
     showOperationState();
   } catch (err) {
@@ -368,6 +371,8 @@ function uninstallGame(gameId) {
 }
 
 function outcomeStatus(outcome) {
+  const fontStatus = freshFontOutcomeKey(outcome);
+  if (fontStatus) return t(fontStatus);
   if (outcome.status === 'failed' && outcome.mutationStatus === 'committed') {
     return t(
       'ui.operation.failedCommitted',
@@ -886,9 +891,10 @@ async function boot() {
     void selectGame(gameId);
   });
   window.addEventListener('indiedeck:translator-maintenance', (event) => {
-    const { gameId, kind, planId } = event.detail ?? {};
+    const { gameId, kind, planId, includeFont } = event.detail ?? {};
     if (state.selected !== gameId || !['remove-translator', 'reinstall-translator', 'force-remove-translator', 'install-after-cleanup', 'force-install-after-cleanup'].includes(kind)) return;
-    void startMaintenance(kind, gameId, planId);
+    void startMaintenance(kind, gameId, planId,
+      kind === 'install-after-cleanup' || kind === 'force-install-after-cleanup' ? includeFont : undefined);
   });
   window.addEventListener('indiedeck:refresh-detail', () => void refreshDetail());
   window.addEventListener('indiedeck:dismiss-operation', () => {

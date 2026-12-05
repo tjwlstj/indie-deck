@@ -4,6 +4,7 @@ import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import { readGameConfig, type ConfigSchema, type GameConfig } from '../src/config/index.ts';
 import { collectTranslatorEvidence, readReceiptEvidence } from '../src/health/index.ts';
+import { detectGame } from '../src/detect/index.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import { resolveFontPlan, resolvePlans, summarisePlans } from '../src/resolve/index.ts';
 import type { GameProfile, TranslatorPlan } from '../src/types.ts';
@@ -82,6 +83,61 @@ test('a compatible installed translator with a confirmed existing config permits
   assert.deepEqual(plan.steps.map((step) => step.action), ['download', 'copy', 'config']);
   assert.equal(await block(profile, plan, config), undefined);
   assert.equal(fs.readFileSync(path.join(profile.path, CONFIG), 'utf8'), ORIGINAL_CONFIG, 'the guard never writes settings');
+});
+
+test('a previously installed BepInEx translator can add a font despite independently versioned package libraries', async () => {
+  const profile = game('fresh-dependencies');
+  const dir = path.dirname(PLUGIN);
+  fs.writeFileSync(path.join(profile.path, COMMON), dllWithVersion('1.0.4'));
+  fs.writeFileSync(path.join(profile.path, dir, 'ExIni.dll'), dllWithVersion('1.0.2.1'));
+  fs.writeFileSync(path.join(profile.path, dir, 'XUnity.AutoTranslator.Plugin.ExtProtocol.dll'), dllWithVersion('1.0.1'));
+  fs.writeFileSync(path.join(profile.path, dir, 'XUnity.AutoTranslator.Plugin.BepInEx.dll'), dllWithVersion('5.6.1.0'));
+  ownTranslator(profile, [PLUGIN, COMMON]); // The pre-existing user INI was preserved by fresh install.
+  const { plan, config } = await context(profile);
+  assert.deepEqual(collectTranslatorEvidence(reg, profile)[0]!.healthIssues, []);
+  assert.equal(await block(profile, plan, config), undefined);
+});
+
+test('MelonLoader with retained BepInEx and shared IPA settings uses the installed Melon payload and config', async () => {
+  const profile = game('fresh-melon');
+  fs.unlinkSync(path.join(profile.path, PLUGIN)); // Prior cleanup leaves the BepInEx directory, Common, and INI.
+  const root = profile.path;
+  const melonPlugin = 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll';
+  const melonConfig = 'UserData/AutoTranslatorConfig.ini';
+  for (const [rel, contents] of Object.entries({
+    [melonPlugin]: dllWithVersion('5.6.1'), 'UserLibs/XUnity.AutoTranslator.Plugin.Core.dll': dllWithVersion('5.6.1'),
+    'UserLibs/XUnity.Common.dll': dllWithVersion('1.0.4'), 'MelonLoader/MelonLoader.dll': 'loader',
+    [melonConfig]: ORIGINAL_CONFIG, 'Game_Data/globalgamemanagers': '2021.3.16f1', 'Game_Data/Managed/Unity.TextMeshPro.dll': 'TMP',
+  })) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), contents);
+  }
+  writeReceiptFile(root, { version: '5.6.1', variantId: 'melonmod',
+    entries: [{ path: melonPlugin, operation: 'create', sha256: sha256(dllWithVersion('5.6.1')) }] });
+  const detected = detectGame(reg, root, { deep: true })!;
+  assert.equal(detected.installedTranslators[0]?.variantId, 'melonmod');
+  const { plan, config } = await context(detected);
+  assert.equal(config.location.path, melonConfig);
+  assert.deepEqual(collectTranslatorEvidence(reg, detected)[0]!.healthIssues, []);
+  assert.equal(await block(detected, plan, config), undefined);
+});
+
+test('another component that owns the font destination, config, or config directory blocks font writes', async () => {
+  const profile = game('foreign-owner');
+  const { plan, config } = await context(profile);
+  for (const rel of [FONT, CONFIG, path.posix.dirname(CONFIG)]) {
+    writeReceiptFile(profile.path, { kind: 'mod', componentId: 'other', entries: [{ path: rel, operation: 'create', sha256: '0'.repeat(64) }] });
+    assert.equal(await block(profile, plan, config), 'ownedPath', rel);
+  }
+});
+
+test('a hard-linked translator config cannot be used as a font write target', async () => {
+  const profile = game('hardlinked-config');
+  const { plan, config } = await context(profile);
+  const file = path.join(profile.path, CONFIG), other = path.join(profile.path, 'unrelated.ini');
+  fs.linkSync(file, other);
+  assert.equal(await block(profile, plan, config), 'linkedPath');
+  assert.equal(fs.readFileSync(other, 'utf8'), ORIGINAL_CONFIG);
 });
 
 test('a same-name external atlas blocks bundled copying but permits standalone fallback linking without overwriting it', async () => {

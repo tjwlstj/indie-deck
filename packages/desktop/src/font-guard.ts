@@ -1,10 +1,11 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { compareVersions } from '@indiedeck/core';
-import type { GameConfig, GameProfile, ReceiptEvidence, TranslatorInstallEvidence, TranslatorPlan } from '@indiedeck/core';
+import type { GameConfig, GameProfile, InstallReceipt, ReceiptEvidence, TranslatorInstallEvidence, TranslatorPlan } from '@indiedeck/core';
+import { inspectLaunchDirectory } from './launch-target-guard.ts';
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
 
-export type FontBlockKey = 'receipt' | 'payload' | 'config' | 'linkedPath' | 'existingFont' | 'managedFont';
+export type FontBlockKey = 'receipt' | 'payload' | 'config' | 'linkedPath' | 'existingFont' | 'managedFont' | 'ownedPath';
 
 /** Do not follow a junction, even when its lexical path is inside the game. */
 async function safeFile(root: string, relative: string): Promise<'missing' | 'file' | 'unsafe'> {
@@ -18,7 +19,7 @@ async function safeFile(root: string, relative: string): Promise<'missing' | 'fi
       current = path.join(current, parts[index]!);
       const stat = await fsp.lstat(current);
       if (stat.isSymbolicLink()) return 'unsafe';
-      if (index === parts.length - 1) return stat.isFile() ? 'file' : 'unsafe';
+      if (index === parts.length - 1) return stat.isFile() && stat.nlink === 1 ? 'file' : 'unsafe';
       if (!stat.isDirectory()) return 'unsafe';
     }
   } catch (error) {
@@ -26,6 +27,32 @@ async function safeFile(root: string, relative: string): Promise<'missing' | 'fi
     return 'unsafe';
   }
   return 'unsafe';
+}
+
+/** Both fresh and standalone plans use the same path/ownership checks. Before
+ * installation there is no translator receipt that can own the new INI. */
+export async function prospectiveFontBlockKey(
+  profile: GameProfile, bundleFile: string, configPath: string, owners: InstallReceipt[],
+  plan?: TranslatorPlan,
+): Promise<FontBlockKey | undefined> {
+  try { await inspectLaunchDirectory(profile.path); } catch { return 'linkedPath'; }
+  const atlas = await safeFile(profile.path, bundleFile);
+  if (atlas === 'unsafe' || await safeFile(profile.path, configPath) === 'unsafe') return 'linkedPath';
+  const copy = plan ? plan.steps.some((step) => step.action === 'copy') : atlas === 'missing';
+  if (copy && atlas === 'file') return 'existingFont';
+  if ((!plan || plan.purpose === 'font') && owners.some((record) => record.kind === 'font')) return 'managedFont';
+  const key = (rel: string) => rel.replace(/\\/g, '/').toLowerCase();
+  const config = key(configPath), font = key(bundleFile);
+  for (const receipt of owners) {
+    const ownConfig = plan && receipt.kind === 'translator' && receipt.componentId === plan.translatorId &&
+      (!receipt.variantId || receipt.variantId === plan.variantId);
+    for (const entry of receipt.entries) {
+      const claimed = key(entry.path);
+      if (config.startsWith(claimed + '/') || (config === claimed && (!ownConfig || entry.operation === 'snapshot')) ||
+          (copy && (font === claimed || font.startsWith(claimed + '/')))) return 'ownedPath';
+    }
+  }
+  return undefined;
 }
 
 /** Font writes use stricter gates than a recommendation. Existing atlas files
@@ -39,10 +66,11 @@ export async function fontWriteBlockKey(
   config?: GameConfig,
 ): Promise<FontBlockKey | undefined> {
   if (!plan.fontBundle) return undefined;
+  let owners: InstallReceipt[];
   try {
     // Validate the exact objects and every backup/target ancestor, not just the
     // evidence summary. This also rejects a linked metadata directory.
-    await readSafeRemovalReceipts(profile.path, profile.executable ? [profile.executable] : []);
+    owners = await readSafeRemovalReceipts(profile.path, profile.executable ? [profile.executable] : []);
     const backupDirectory = await fsp.lstat(path.join(profile.path, '.indiedeck', 'backups')).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
@@ -50,15 +78,11 @@ export async function fontWriteBlockKey(
     if (backupDirectory && (!backupDirectory.isDirectory() || backupDirectory.isSymbolicLink())) return 'linkedPath';
   } catch { return 'receipt'; }
   if (receipts.issues.length) return 'receipt';
-  const fontState = await safeFile(profile.path, plan.fontBundle.file);
-  if (fontState === 'unsafe') return 'linkedPath';
-  if (plan.steps.some((step) => step.action === 'copy') && fontState === 'file') return 'existingFont';
-  for (const step of plan.steps.filter((entry) => entry.action === 'config')) {
-    if (!step.dest || await safeFile(profile.path, step.dest) === 'unsafe') return 'linkedPath';
-  }
-  if (plan.purpose !== 'font') return undefined;
-  if (receipts.records.some((record) => record.kind === 'font')) return 'managedFont';
   const configStep = plan.steps.find((step) => step.action === 'config');
+  if (!configStep?.dest) return 'config';
+  const blocked = await prospectiveFontBlockKey(profile, plan.fontBundle.file, configStep.dest, owners, plan);
+  if (blocked) return blocked;
+  if (plan.purpose !== 'font') return undefined;
   const fallback = config?.values.find((value) => value.id === 'xunity.fallbackFontTextMeshPro');
   if (!config?.location.exists || config.translatorId !== plan.translatorId ||
       config.location.variant !== plan.variantId || configStep?.dest !== config.location.path ||

@@ -4,10 +4,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
-  applyIni, detectGame, downloadAsset, readZipEntries, resolvePlans, type ApplyProgress, type DownloadOptions, type GameProfile,
+  applyIni, detectGame, downloadAsset, parseIni, readZipEntries, recommendGameFont, resolvePlans, type ApplyProgress, type DownloadOptions, type GameProfile,
+  type FontRecommendation,
   type InstallReceipt, type ReceiptEntry, type Registry, type ResolveOptions, type TranslatorPlan,
 } from '@indiedeck/core';
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
+import { prospectiveFontBlockKey } from './font-guard.ts';
 import { freshLoaderEntries } from './fresh-loader-package.ts';
 import { legacyFreshReplacements } from './legacy-fresh-replacements.ts';
 
@@ -30,6 +32,7 @@ export interface TranslatorMaintenancePreview {
   removeEligible: boolean;
   reinstallEligible: boolean;
   freshInstallEligible: boolean;
+  fontRecommendation?: FontRecommendation;
   freshBlockReasonKey?: string;
   blockReasonKey?: string;
   reinstallBlockReasonKey?: string;
@@ -443,6 +446,23 @@ async function previewFreshInstall(root: string, preview: TranslatorMaintenanceP
   preview.context.plan = plan;
   preview.variantId = plan.variantId;
   preview.version = plan.version;
+  // Fresh installs preserve the game's INI; recommend against the language it
+  // will actually use, even when it differs from the launcher default.
+  const ini = config ? parseIni(config.toString('utf8')) : plan.config;
+  const font = recommendGameFont(registry, profile, {
+    targetLanguage: ini.General?.Language ?? 'en',
+    currentFallbackFontTextMeshPro: ini.Behaviour?.FallbackFontTextMeshPro ?? '',
+  });
+  if (font.status === 'recommended' && font.bundle) {
+    // The translator and loader will have their own committed receipts before
+    // the font-only writer checks the detected installation again.
+    delete font.blockReason;
+    delete font.blockReasonKey;
+    const block = await prospectiveFontBlockKey(profile, font.bundle.file, configPath, receipts);
+    font.installable = !block;
+    if (block) font.blockReasonKey = `ui.font.block.${block}`;
+  }
+  preview.fontRecommendation = font;
   preview.fingerprint = digest(JSON.stringify([preview.scope, root, await gameIdentity(root, profile), receipts,
     plan.variantId, plan.version, plan.steps, plan.config, config ? digest(config) : null, witness, preview.replacements]));
   preview.eligible = preview.freshInstallEligible = true;

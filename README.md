@@ -282,8 +282,12 @@ back to the same relative paths from the backup for that operation.
 
 After force cleanup, choose **Install a new translator…** in the game detail.
 The confirmation shows the selected XUnity build and whether it also installs a
-compatible BepInEx loader. It preserves existing translator settings and saved
-translations. When a file matches a known older official XUnity package at the
+compatible BepInEx loader. A matching TMP fallback font is selected by default.
+You can turn it off, including when reviewing conflicting files. The font step
+updates the fallback setting and has its own install record. If it fails, retry
+the font from the result or game detail. Games with an existing compatible
+translator can use the same standalone font action. Other translator settings
+and saved translations are preserved. When a file matches a known older official XUnity package at the
 same path, the preview lists it for backup and replacement. Uninstall restores
 each replaced file from that backup. Matching shared files stay outside the
 new install receipt. If a different, unowned file occupies a package destination,

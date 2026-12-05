@@ -5,12 +5,16 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, test, type TestContext } from 'node:test';
 import { detectGame } from '../src/detect/index.ts';
-import { uninstallReceipt } from '../src/install/apply.ts';
+import { readGameConfig, type ConfigSchema } from '../src/config/index.ts';
+import { collectTranslatorEvidence, readReceiptEvidence } from '../src/health/index.ts';
+import { applyPlan, uninstallReceipt } from '../src/install/apply.ts';
 import { extractZip, readZipEntries } from '../src/install/unzip.ts';
 import { loadRegistry } from '../src/registry/index.ts';
-import type { InstallReceipt } from '../src/types.ts';
+import { resolveFontPlan, recommendGameFont } from '../src/resolve/index.ts';
+import type { InstallReceipt, TranslatorPlan } from '../src/types.ts';
+import { fontWriteBlockKey } from '../../desktop/src/font-guard.ts';
 import { legacyFreshReplacements } from '../../desktop/src/legacy-fresh-replacements.ts';
-import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from '../../desktop/src/translator-maintenance.ts';
+import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance } from '../../desktop/src/translator-maintenance.ts';
 import { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
 
 const reg = loadRegistry();
@@ -87,7 +91,7 @@ function zip(files: Record<string, string | Buffer>, deflate = false, declaredSi
   return Buffer.concat([...locals, cd, end]);
 }
 
-async function withDownload<T>(preview: TranslatorMaintenancePreview, payload: Buffer | { translator: Buffer; loader: Buffer }, action: () => Promise<T>, duringDownload?: () => void): Promise<T> {
+async function withDownload<T>(preview: { context: { plan?: TranslatorPlan } }, payload: Buffer | Blob | { translator: Buffer; loader: Buffer }, action: () => Promise<T>, duringDownload?: () => void): Promise<T> {
   const original = globalThis.fetch;
   const downloads = preview.context.plan?.steps.filter((step) => step.action === 'download');
   assert.ok(downloads?.length, 'the fixture resolves standard registered release assets');
@@ -95,14 +99,15 @@ async function withDownload<T>(preview: TranslatorMaintenancePreview, payload: B
     const url = String(input);
     for (const { source } of downloads) {
       assert.ok(source?.repo && source.tag && source.asset);
-      const body = Buffer.isBuffer(payload) ? payload : source.repo === 'BepInEx/BepInEx' ? payload.loader : payload.translator;
+      const body = Buffer.isBuffer(payload) || payload instanceof Blob ? payload : source.repo === 'BepInEx/BepInEx' ? payload.loader : payload.translator;
+      const size = body instanceof Blob ? body.size : body.length;
       const archiveUrl = `https://github.com/${source.repo}/releases/download/${source.tag}/${source.asset}`;
       if (url === `https://api.github.com/repos/${source.repo}/releases/tags/${source.tag}`) {
-        return new Response(JSON.stringify({ tag_name: source.tag, assets: [{ name: source.asset, browser_download_url: archiveUrl, size: body.length }] }));
+        return new Response(JSON.stringify({ tag_name: source.tag, assets: [{ name: source.asset, browser_download_url: archiveUrl, size }] }));
       }
       if (url === archiveUrl) {
         duringDownload?.();
-        return new Response(body, { headers: { 'content-length': String(body.length) } });
+        return new Response(body, { headers: { 'content-length': String(size) } });
       }
     }
     throw new Error(`Unexpected fixture download ${url}`);
@@ -849,6 +854,21 @@ function freshPreview(root: string) {
   }, 'fresh');
 }
 
+test('fresh font choice follows the active preserved INI before falling back to launcher defaults', async () => {
+  const profile = game('fresh-font-language', { 'Game_Data/Managed/Unity.TextMeshPro.dll': 'TMP fixture',
+    [CONFIG]: '[General]\nLanguage=en\n', 'UserData/AutoTranslatorConfig.ini': '[General]\nLanguage=ko\n' });
+  const root = profile.path;
+  fs.unlinkSync(path.join(root, FONT));
+  await forceCleanup(profile);
+  assert.equal((await freshPreview(root)).fontRecommendation?.status, 'not-needed');
+  fs.unlinkSync(path.join(root, CONFIG));
+  const preview = await freshPreview(root);
+  assert.equal(preview.fontRecommendation?.bundle?.file, FONT);
+  assert.equal(preview.fontRecommendation?.installable, true);
+  assert.equal(fs.existsSync(path.join(root, FONT)), false);
+  assert.equal(fs.existsSync(path.join(root, CONFIG)), false);
+});
+
 const BEPINEX_ENTRY = 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll';
 const FRESH_ENDPOINT = 'BepInEx/plugins/XUnity.AutoTranslator/Translators/GoogleTranslate.dll';
 const FRESH_LOADER_FILES = { [LOADER]: dllWithVersion('5.4.23.5'), 'BepInEx/core/BepInEx.Preloader.dll': 'preloader',
@@ -1387,4 +1407,56 @@ test('fresh force install restores a customized DLL alongside six official resid
   assert.equal(bytes(root, CONFIG).toString(), USER_CONFIG);
   assert.equal(bytes(root, TRANSLATION).toString(), 'hello=안녕');
   for (const rel of [PLUGIN, RECEIPT]) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
+});
+
+test('a real forced XUnity install can add and remove the official TMP atlas without reinstalling the translator', {
+  skip: !process.env.INDIEDECK_XUNITY_FIXTURE_DIR || !process.env.INDIEDECK_FONT_FIXTURE ?
+    'Set INDIEDECK_XUNITY_FIXTURE_DIR and INDIEDECK_FONT_FIXTURE to the cached official ZIP directory and font 7z.' : false,
+}, async () => {
+  const target = officialBepinexArchive('5.6.1');
+  const originalConfig = USER_CONFIG.replace('FallbackFontTextMeshPro=' + FONT, 'FallbackFontTextMeshPro=old-local-atlas');
+  const customLibrary = 'previous manually installed library';
+  const profile = game('official-force-font', {
+    'Game_Data/Managed/Unity.TextMeshPro.dll': 'TMP detection fixture',
+    [CONFIG]: originalConfig, [COMMON]: customLibrary,
+  });
+  const root = profile.path;
+  fs.unlinkSync(path.join(root, FONT));
+  await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  const options = cache('official-force-font');
+  const review = await withDownload(normal, target.buffer, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, options));
+  const { receipts: [translator] } = await withDownload(normal, target.buffer, () => runTranslatorMaintenance(review, 'force-fresh-install', options));
+  assert.equal(translator?.kind, 'translator');
+  const installed = detectGame(reg, root, { deep: true })!;
+  const config = await readGameConfig(reg, reg.configSchemas as Map<string, ConfigSchema>, installed, 'xunity-autotranslator');
+  const fontOptions = { targetLanguage: 'ko', currentFallbackFontTextMeshPro: config.values.find(row => row.id === 'xunity.fallbackFontTextMeshPro')?.value };
+  const recommendation = recommendGameFont(reg, installed, fontOptions);
+  assert.equal(recommendation.status, 'recommended');
+  const plan = resolveFontPlan(reg, installed, fontOptions);
+  assert.ok(plan, recommendation.blockReason ?? 'the registered installed translator should permit a font-only plan');
+  const evidence = collectTranslatorEvidence(reg, installed);
+  const blocked = await fontWriteBlockKey(installed, plan, readReceiptEvidence(root), evidence, config);
+  assert.equal(blocked, undefined, JSON.stringify(evidence.map(entry => ({ issues: entry.healthIssues, versions: entry.assemblyVersions }))));
+  const archive = await fs.openAsBlob(process.env.INDIEDECK_FONT_FIXTURE!);
+  assert.equal(archive.size, 134844329);
+  const result = await withDownload({ context: { plan } }, archive, () => applyPlan(plan, {
+    ...options, beforeUseAsset: async (asset) => { assert.equal(asset.sha256, '889e963fb9dbd4b64927e0adf5d9060e1d0fb9d6bceb0c407d0597643e2b54ec'); },
+  }));
+  assert.deepEqual(result.pendingUserActions, []);
+  assert.equal(result.receipts.length, 1);
+  assert.equal(result.receipts[0]!.kind, 'font');
+  assert.equal(sha256(bytes(root, FONT)), '63a5cbf2b9c7351c6ff8f7f592be03d2cc79668fad48f3cfe8e0e547af43aa3c');
+  const withAtlas = detectGame(reg, root, { deep: true })!;
+  const updated = await readGameConfig(reg, reg.configSchemas as Map<string, ConfigSchema>, withAtlas, 'xunity-autotranslator');
+  const fallback = updated.values.find(row => row.id === 'xunity.fallbackFontTextMeshPro')?.value;
+  assert.equal(fallback, FONT);
+  assert.equal(recommendGameFont(reg, withAtlas, { ...fontOptions, currentFallbackFontTextMeshPro: fallback }).status, 'installed');
+  await uninstallReceipt(result.receipts[0]!, { root });
+  assert.equal(fs.existsSync(path.join(root, FONT)), false);
+  assert.equal(bytes(root, CONFIG).toString(), originalConfig);
+  assert.equal(sha256(bytes(root, PLUGIN)), translator!.entries.find(entry => entry.path === PLUGIN)!.sha256);
+  await uninstallReceipt(translator!, { root });
+  assert.equal(bytes(root, COMMON).toString(), customLibrary);
+  assert.equal(bytes(root, TRANSLATION).toString(), 'hello=안녕');
 });

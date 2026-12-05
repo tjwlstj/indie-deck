@@ -52,6 +52,20 @@ async function hashFile(file: string): Promise<string> {
   return hash(await fsp.readFile(file));
 }
 
+/** Publish verified bytes as a new directory entry, never through an existing
+ * file's hard link or a changed symlink. */
+export async function restoreVerifiedPreimage(target: string, bytes: Buffer): Promise<void> {
+  const temporary = path.join(path.dirname(target), `.indiedeck-restore-${crypto.randomUUID()}.tmp`);
+  const handle = await fsp.open(temporary, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(bytes); } finally { await handle.close(); }
+    await fsp.rename(temporary, target);
+  } catch (error) {
+    await fsp.rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 async function lstatIfExists(file: string): Promise<Awaited<ReturnType<typeof fsp.lstat>> | undefined> {
   try {
     return await fsp.lstat(file);
@@ -99,6 +113,7 @@ export class FileTransaction {
   private readonly log: Logger;
   private readonly dryRun: boolean;
   private readonly journal: ReceiptEntry[] = [];
+  private readonly exclusiveWrites = new Map<ReceiptEntry, { dev: number; ino: number; complete: boolean }>();
   /**
    * One backup per path per transaction. A second write to the same file must
    * not overwrite the pristine copy with the installer's own intermediate
@@ -243,8 +258,30 @@ export class FileTransaction {
     return written;
   }
 
+  /** Journal only after the exclusive open succeeds, so a conflict is never
+   * mistaken for a file this operation should remove on rollback. */
+  async create(rel: string, bytes: Buffer): Promise<ReceiptEntry> {
+    const normalised = rel.replace(/\\/g, '/');
+    const entry: ReceiptEntry = { path: normalised, operation: 'create', sha256: hash(bytes) };
+    if (this.dryRun) return entry;
+    const target = this.abs(normalised);
+    await ordinaryParents(target);
+    await ensureDir(path.dirname(target));
+    await ordinaryParents(target);
+    const handle = await fsp.open(target, 'wx');
+    try {
+      const { dev, ino } = await handle.stat();
+      const identity = { dev, ino, complete: false };
+      this.exclusiveWrites.set(entry, identity);
+      this.journal.push(entry);
+      await handle.writeFile(bytes);
+      identity.complete = true;
+    } finally { await handle.close(); }
+    return entry;
+  }
+
   /** Copies one regular file from outside the game folder into it. */
-  async copyIn(sourceAbs: string, destRel: string, expectedSha256?: string): Promise<ReceiptEntry> {
+  async copyIn(sourceAbs: string, destRel: string, expectedSha256?: string, createOnly = false): Promise<ReceiptEntry> {
     const normalised = destRel.replace(/\\/g, '/');
     const target = this.abs(normalised);
     const sourceStat = await fsp.lstat(sourceAbs);
@@ -255,9 +292,11 @@ export class FileTransaction {
     if (targetStat && (!targetStat.isFile() || targetStat.isSymbolicLink() || targetStat.nlink !== 1)) {
       throw new Error(`copyIn destination is not a regular file: ${normalised}`);
     }
+    if (createOnly && !expectedSha256) throw new Error('An exclusive copy requires a verified source.');
     if (expectedSha256) {
       await ordinaryParents(sourceAbs); await ordinaryParents(target);
       const bytes = await checkedCopyBytes(sourceAbs, expectedSha256);
+      if (createOnly) return this.create(normalised, bytes);
       return this.write(normalised, bytes);
     }
     const entry: ReceiptEntry = {
@@ -305,7 +344,27 @@ export class FileTransaction {
     const attempted = this.journal.length;
     for (const entry of [...this.journal].reverse()) {
       try {
-        if (entry.operation === 'create') {
+        const exclusive = this.exclusiveWrites.get(entry);
+        if (exclusive) {
+          const dest = this.abs(entry.path);
+          await ordinaryParents(dest);
+          const stat = await lstatIfExists(dest);
+          if (stat) {
+            if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== exclusive.dev || stat.ino !== exclusive.ino ||
+                (exclusive.complete && await hashFile(dest) !== entry.sha256)) throw new Error('Installed file has changed.');
+            await fsp.unlink(dest);
+          }
+        } else if (entry.backupSha256 && entry.backup) {
+          const target = this.abs(entry.path), backup = this.abs(entry.backup);
+          await ordinaryParents(target);
+          await ordinaryParents(backup);
+          const source = await checkedCopyBytes(backup, entry.backupSha256);
+          const current = await lstatIfExists(target);
+          if (!current?.isFile() || current.nlink !== 1 || await hashFile(target) !== entry.sha256) {
+            throw new Error('Configuration changed after the font was applied; backup retained.');
+          }
+          await restoreVerifiedPreimage(target, source);
+        } else if (entry.operation === 'create') {
           await fsp.rm(this.abs(entry.path), { recursive: true, force: true });
         } else if (!entry.backup) {
           throw new Error('No backup was recorded for this journal entry.');
@@ -324,6 +383,7 @@ export class FileTransaction {
     }
     this.journal.length = 0;
     this.backups.clear();
+    this.exclusiveWrites.clear();
     return {
       status: failures.length === 0 ? 'complete' : 'partial',
       attempted,

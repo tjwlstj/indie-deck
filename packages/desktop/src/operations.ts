@@ -10,6 +10,7 @@ export interface OperationRequest {
   gameId: string;
   kind: OperationKind;
   planId?: string;
+  includeFont?: boolean;
 }
 
 export interface OperationProgress extends OperationRequest {

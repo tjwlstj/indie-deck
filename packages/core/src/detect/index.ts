@@ -110,10 +110,11 @@ export function detectInstalledLoaders(reg: Registry, probe: FsProbe, dataDir?: 
 export function detectInstalledTranslators(reg: Registry, probe: FsProbe, backend?: string): InstalledTranslator[] {
   const found: InstalledTranslator[] = [];
   for (const translator of reg.translators) {
+    const xunity = translator.id === 'xunity-autotranslator';
     // Cleanup intentionally preserves user configuration/translations. Those
     // traces (or an empty plugin folder/shared Common DLL) are not an active
     // XUnity translator payload and must not keep the installed badge alive.
-    if (translator.id === 'xunity-autotranslator') {
+    if (xunity) {
       const activePayloads = [
         'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll',
         'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.dll',
@@ -145,14 +146,17 @@ export function detectInstalledTranslators(reg: Registry, probe: FsProbe, backen
       return fit(a) - fit(b);
     });
     for (const variant of variants) {
-      const payloadHit = (variant.payloadPaths ?? []).find((p) => probe.has(p));
+      const payloadHit = (variant.payloadPaths ?? []).find((p) => xunity ? probe.hasFile(p) : probe.has(p));
       const configHit = (variant.configCandidates ?? []).find((p) => probe.hasFile(p));
+      // Force cleanup preserves configs from other loader families. Only the
+      // active XUnity payload selects the variant and its corresponding config.
+      if (xunity && !payloadHit) continue;
       if (payloadHit || configHit) {
         variantId ??= variant.id;
         if (payloadHit) markerHits.push(payloadHit);
         if (configHit) {
           markerHits.push(configHit);
-          configPath ??= configHit;
+          if (!xunity || variantId === variant.id) configPath ??= configHit;
         }
       }
     }
@@ -163,15 +167,10 @@ export function detectInstalledTranslators(reg: Registry, probe: FsProbe, backen
     if (variantId) entry.variantId = variantId;
     if (configPath) entry.configPath = configPath;
 
-    if (translator.id === 'xunity-autotranslator') {
-      const dllCandidates = [
-        'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll',
-        'BepInEx/plugins/XUnity.AutoTranslator.Plugin.Core.dll',
-        'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll',
-        'AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll',
-      ];
-      for (const dll of dllCandidates) {
-        if (!probe.hasFile(dll)) continue;
+    if (xunity) {
+      const selected = variants.find((variant) => variant.id === variantId);
+      for (const dll of selected?.payloadPaths ?? []) {
+        if (!dll.toLowerCase().endsWith('.dll') || !probe.hasFile(dll)) continue;
         const version = peVersionString(probe, dll, 3 * 1024 * 1024);
         if (version) {
           entry.version = version;

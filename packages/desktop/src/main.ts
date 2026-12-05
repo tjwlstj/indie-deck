@@ -118,6 +118,7 @@ let comparisonHistory: TranslationConfigHistory | undefined;
 let security: ReturnType<typeof createSecurityController>;
 let smokeSecurityVerdict: SecurityScanResult['verdict'] = 'clean';
 let smokeSecurityHold = false;
+let smokeFontScanUnavailable = false;
 let smokeScanLimit: number | undefined;
 let mainWindow: BrowserWindow | undefined;
 const launchDiagnostics = createLaunchDiagnostics((gameId, result) => send('game:launch-diagnostic', { gameId, result }));
@@ -351,6 +352,7 @@ async function cacheTranslatorMaintenance(gameId: string, profile: GameProfile, 
     previewId, scope: preview.scope, supported: preview.supported, eligible: preview.eligible,
     canRemove: preview.removeEligible, canReinstall: preview.reinstallEligible,
     canInstallFresh: preview.freshInstallEligible === true, freshBlockedReason: preview.freshBlockReasonKey ? t(preview.freshBlockReasonKey) : undefined,
+    fontRecommendation: preview.fontRecommendation,
     replacements: preview.replacements ?? [],
     loaderName: preview.context.plan?.loader?.name, installsLoader: preview.context.plan?.loader?.alreadyInstalled === false,
     blockedReason: preview.blockReasonKey ? t(preview.blockReasonKey) : undefined,
@@ -385,8 +387,9 @@ function appSecurityScanner(): ReturnType<typeof createSecurityScanner> {
       if (!ready || options.signal?.aborted) return { provider: 'microsoft-defender', verdict: 'not-checked',
         reason: options.signal?.aborted ? 'cancelled' : 'engine-missing', startedAt, completedAt: new Date().toISOString() };
       const fingerprint = await fingerprintSecurityTarget(target, { signal: options.signal });
-      return { provider: 'microsoft-defender', verdict: smokeSecurityVerdict,
-        ...(smokeSecurityVerdict === 'attention' ? { reason: 'engine-attention' as const } : smokeSecurityVerdict === 'not-checked' ? { reason: 'engine-error' as const } : {}),
+      const verdict = smokeFontScanUnavailable && target.toLowerCase().endsWith('.7z') ? 'not-checked' : smokeSecurityVerdict;
+      return { provider: 'microsoft-defender', verdict,
+        ...(verdict === 'attention' ? { reason: 'engine-attention' as const } : verdict === 'not-checked' ? { reason: 'engine-error' as const } : {}),
         startedAt, completedAt: new Date().toISOString(), fingerprint, engineVersion: '1.0.0', signatureVersion: '1.0.0' };
     },
     updateSignatures: async () => ({ provider: 'microsoft-defender', state: ready ? 'updated' : 'not-updated', status: await status(), changed: false }),
@@ -1167,17 +1170,29 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   })()`, 'fresh install available after reload');
   await evaluate(`document.querySelector('#detail .translator-fresh-install').click()`);
   await waitFor(`!!document.querySelector('#translatorFreshInstallConfirm[open] .translator-fresh-confirm:not(:disabled)')`, 'fresh install confirmation');
+  if (!await evaluate<boolean>(`document.querySelector('#translatorFreshInstallConfirm .fresh-include-font')?.checked`)) throw new Error('Fresh install did not offer the compatible Korean font by default.');
   if (existsSync(dllPath)) throw new Error('Preview installed the translator without confirmation.');
+  smokeFontScanUnavailable = true;
   await evaluate(`document.querySelector('#translatorFreshInstallConfirm .translator-fresh-confirm').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.operation?.kind === 'install-after-cleanup' && state.operation.outcome?.status === 'success'
+    return state.operation?.kind === 'install-after-cleanup' && state.operation.outcome?.status === 'needs-user-action'
+      && state.operation.outcome.result.fontStatus === 'failed' && !!document.querySelector('#detail .install-font:not(:disabled)')
       && state.detail.profile.installedTranslators.some(item => item.translatorId === 'xunity-autotranslator');
-  })()`, 'fresh managed translator installed');
+  })()`, 'translator committed; unavailable font scan leaves a separate enabled font action');
+  smokeFontScanUnavailable = false;
   if (!existsSync(dllPath) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
       await readFile(otherMod, 'utf8') !== 'independent mod' || !(await readFile(path.join(forceBackup, 'files', customPlugin))).equals(pluginBytes)) {
     throw new Error('Fresh install did not preserve the manual settings, other mod, or force-cleanup backup.');
   }
+  const freshDllMtime = (await stat(dllPath)).mtimeMs;
+  await evaluate(`document.querySelector('#detail .operation-retry-font').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.operation?.kind === 'install-font' && state.operation.outcome?.status === 'success'
+      && state.detail.fontRecommendation?.status === 'installed';
+  })()`, 'retry the font without reinstalling the translator');
+  if ((await stat(dllPath)).mtimeMs !== freshDllMtime) throw new Error('Retrying the font rewrote the translator.');
   await evaluate(`document.querySelector('#detail .uninstall').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
@@ -1193,11 +1208,14 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await writeFile(conflictPath, customProvider);
   await evaluate(`document.querySelector('#detail .translator-fresh-install').click()`);
   await waitFor(`!!document.querySelector('#translatorFreshInstallConfirm[open] .translator-fresh-confirm')`, 'normal fresh confirmation for conflicting provider');
+  await evaluate(`document.querySelector('#translatorFreshInstallConfirm .fresh-include-font').click()`);
   await evaluate(`document.querySelector('.translator-fresh-confirm').click()`);
   await waitFor(`!!document.querySelector('#detail .translator-review-conflicts:not(:disabled)')`, 'recoverable file conflict offers review');
   for (const action of ['cancel', 'install']) {
     await evaluate(`document.querySelector('#detail .translator-review-conflicts').click()`);
     await waitFor(`document.querySelector('#translatorFreshInstallConfirm[open] .fresh-replacements')?.textContent.includes(${JSON.stringify(conflictRel)})`, 'verified replacement list');
+    if (!await evaluate<boolean>(`document.querySelector('#translatorFreshInstallConfirm .fresh-include-font')?.checked === false`)) throw new Error('Force review lost the font opt-out.');
+    if (action === 'install') await evaluate(`document.querySelector('#translatorFreshInstallConfirm .fresh-include-font').click()`);
     if (!(await readFile(conflictPath)).equals(customProvider) || existsSync(dllPath)) throw new Error('Review modified the game before confirmation.');
     await evaluate(action === 'cancel'
       ? `document.querySelector('#translatorFreshInstallConfirm .ghost').click()`
@@ -1206,19 +1224,24 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
     return state.operation?.kind === 'force-install-after-cleanup' && state.operation.outcome?.status === 'success'
+      && state.operation.outcome.result.fontStatus === 'installed' && state.detail.fontRecommendation?.status === 'installed'
+      && state.detail.receipts.some(item => item.kind === 'font')
       && state.detail.profile.installedTranslators.some(item => item.translatorId === 'xunity-autotranslator');
   })()`, 'confirmed force install after backup');
   const conflictBackup = await evaluate<string>(`(async () => (await import('./store.js')).state.operation.outcome.result.backupDirectory)()`);
-  if (!(await readFile(path.join(conflictBackup, 'files', conflictRel))).equals(customProvider) ||
+  const atlas = path.join(gamePath, 'arialuni_sdf_u2019');
+  if (!existsSync(atlas) || !(await readFile(manualConfig, 'utf8')).includes('FallbackFontTextMeshPro=arialuni_sdf_u2019') ||
+      !(await readFile(path.join(conflictBackup, 'files', conflictRel))).equals(customProvider) ||
       (await readFile(conflictPath)).equals(customProvider)) throw new Error('Forced install has incorrect backup or destination.');
   await evaluate(`document.querySelector('#detail .uninstall').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
     return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success' && state.stats.withTranslator === 0;
   })()`, 'forced installation can be removed');
-  if (!(await readFile(conflictPath)).equals(customProvider) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
+  if (existsSync(atlas) || !(await readFile(conflictPath)).equals(customProvider) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
       await readFile(otherMod, 'utf8') !== 'independent mod') throw new Error('Removing forced installation did not restore the reviewed baseline.');
   console.log('[smoke] fresh install conflict → review/cancel → verified backup and force install → original provider restored');
+  console.log('[smoke] fresh font scan failure → font-only retry; force confirmation → TMP atlas and fallback → original INI restored');
 
   // A different game keeps the default opt-in and exercises the integrated
   // translator + font plan rather than reusing the standalone path above.
@@ -2073,18 +2096,7 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
   const managedTranslator = receiptsEvidence.records.some((record) => record.kind === 'translator' && record.componentId === 'xunity-autotranslator');
   const installEvidence = collectTranslatorEvidence(registry, profile, options);
   const translatorConfig = configTranslator ? await translatorConfigPayload(profile, configTranslator.translatorId) : null;
-  const fontOptions = installedFontOptions(options, translatorConfig?.config);
-  const fontRecommendation = recommendGameFont(registry, profile, fontOptions);
-  const standalone = resolveFontPlan(registry, profile, fontOptions);
-  let fontPlan;
-  if (standalone) {
-    const key = await fontWriteBlockKey(profile, standalone, receiptsEvidence, installEvidence, translatorConfig?.config);
-    if (key) {
-      fontRecommendation.installable = false;
-      fontRecommendation.blockReasonKey = `ui.font.block.${key}`;
-      fontRecommendation.blockReason = t(fontRecommendation.blockReasonKey);
-    } else fontPlan = cachePlans(gameId, [standalone], fontOptions)[0];
-  }
+  const font = await installedFontState(profile, options, receiptsEvidence, installEvidence, translatorConfig?.config);
   const withoutFontOptions = { ...options, includeFont: false };
   const withoutFonts = cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, withoutFontOptions)), withoutFontOptions);
   const plans = await Promise.all(cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, options)), options)
@@ -2105,8 +2117,8 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
     launchDiagnostic: launchDiagnostics.get(gameId),
     gameRevision: gameRevisions.get(gameId) ?? 0,
     plans,
-    fontRecommendation,
-    fontPlan,
+    fontRecommendation: font.recommendation,
+    fontPlan: font.plan ? cachePlans(gameId, [font.plan], font.options)[0] : undefined,
     comparisonHistory: { state: history.state, ...(historyRecord ? { record: { ...historyRecord, persistent: !fallback } } : {}) },
     securityResult: securityResultsByGame.get(gameId),
     securityEngine: security.current().engine,
@@ -2131,6 +2143,43 @@ function installedFontOptions(options: ResolveOptions, config?: Awaited<ReturnTy
     targetLanguage: config.values.find((value) => value.id === 'xunity.targetLanguage')?.value ?? options.targetLanguage,
     currentFallbackFontTextMeshPro: config.values.find((value) => value.id === 'xunity.fallbackFontTextMeshPro')?.value ?? '',
   };
+}
+
+async function installedFontState(profile: GameProfile, options: ResolveOptions, receipts: ReceiptEvidence,
+  evidence: TranslatorInstallEvidence[], config?: Awaited<ReturnType<typeof translatorConfigPayload>>['config']) {
+  const effective = installedFontOptions(options, config);
+  const recommendation = recommendGameFont(registry, profile, effective);
+  const plan = resolveFontPlan(registry, profile, effective);
+  const block = plan && await fontWriteBlockKey(profile, plan, receipts, evidence, config);
+  if (block) {
+    recommendation.installable = false;
+    recommendation.blockReasonKey = `ui.font.block.${block}`;
+    recommendation.blockReason = t(recommendation.blockReasonKey);
+  }
+  return { recommendation, options: effective, plan: block ? undefined : plan };
+}
+
+/** The translator transaction is already committed. The font-only transaction
+ * can be retried separately and must never discard that translator or its backup. */
+async function applyReviewedFreshFont(gameId: string, preview: TranslatorMaintenancePreview,
+  applyFont: (plan: TranslatorPlan) => Promise<ApplyResult>): Promise<{
+    fontStatus: 'installed' | 'needs-user-action' | 'failed'; fontError?: string; fontResult?: ApplyResult;
+  }> {
+  try {
+    const installed = requireDetectedGame(gameId);
+    const config = (await translatorConfigPayload(installed, 'xunity-autotranslator')).config;
+    const options = preview.context.options;
+    const { recommendation, plan } = await installedFontState(installed, options, readReceiptEvidence(installed.path),
+      collectTranslatorEvidence(registry, installed, options), config);
+    const expected = preview.fontRecommendation?.bundle;
+    if (!expected || recommendation.bundle?.id !== expected.id) throw new Error(t('ui.font.changedAfterInstall'));
+    if (recommendation.status === 'installed') return { fontStatus: 'installed' };
+    if (!plan || plan.variantId !== preview.variantId) throw new Error(recommendation.blockReason ?? t('ui.font.changedAfterInstall'));
+    const applied = await applyFont(plan);
+    return { fontStatus: applied.pendingUserActions.length ? 'needs-user-action' : 'installed', fontResult: applied };
+  } catch (error) {
+    return { fontStatus: 'failed', fontError: localiseTaskError(error), fontResult: (error as { applyResult?: ApplyResult }).applyResult };
+  }
 }
 
 async function currentMToolStatus(): Promise<MToolStatus> {
@@ -2273,6 +2322,15 @@ async function runMaintenance(
     }
     publish(update);
   };
+  const applyWithProgress = (selected: TranslatorPlan) => applyPlan(selected, {
+    beforeUseAsset: (asset) => security.scanBeforeUse(asset.path, undefined, asset.sha256).then(() => {}),
+    onEvent: (event) => report(event),
+    logger: {
+      level: 'info', debug: () => {},
+      info: (log) => report({ log }), warn: (log) => report({ log }), error: (log) => report({ log }),
+      child() { return this; },
+    },
+  });
   let result: OperationResult = {
     status: 'failed', mutationStatus: 'rolled-back', rollbackStatus: 'not-run',
     rollbackFailures: [], refreshStatus: 'failed',
@@ -2305,6 +2363,13 @@ async function runMaintenance(
           ...maintained, ...(request.kind === 'force-remove-translator' ? { warnings: (translatorMaintenance.warningKeys ?? []).map((message) => t(message)) } : {}),
           ...(request.kind === 'reinstall-translator' ? { optionComparison: optionComparisonsByPreview.get(translatorMaintenance) } : {}),
         } };
+      if (request.includeFont && maintained.mutationStatus === 'committed') {
+        report({ phase: 'preflight', log: t('ui.operation.installingFont') });
+        const font = await applyReviewedFreshFont(request.gameId, translatorMaintenance, applyWithProgress);
+        if (font.fontStatus !== 'installed') result.status = 'needs-user-action';
+        result.rollbackFailures = [...maintained.rollbackFailures, ...(font.fontResult?.rollbackFailures ?? [])];
+        result.result = { ...maintained, ...font, pendingUserActions: [...maintained.pendingUserActions, ...(font.fontResult?.pendingUserActions ?? [])] };
+      }
     } else if (request.kind === 'install' || request.kind === 'install-font') {
       if (!plan?.viable) throw new Error('That plan cannot be installed.');
       if (request.kind === 'install' && supportsFreshInstall(plan) && await hasCommittedForceCleanup(profile.path)) {
@@ -2321,15 +2386,7 @@ async function runMaintenance(
       const key = await fontWriteBlockKey(profile, fresh, receiptsEvidence, installations, fontConfig);
       const blocked = (request.kind === 'install' ? installBlockReason(fresh, receiptsEvidence, installations) : undefined) ?? (key ? t(`ui.font.block.${key}`) : undefined);
       if (blocked) throw new Error(blocked);
-      const applied = await applyPlan(fresh, {
-        beforeUseAsset: (asset) => security.scanBeforeUse(asset.path, undefined, asset.sha256).then(() => {}),
-        onEvent: (event) => report(event),
-        logger: {
-          level: 'info', debug: () => {},
-          info: (log) => report({ log }), warn: (log) => report({ log }), error: (log) => report({ log }),
-          child() { return this; },
-        },
-      });
+      const applied = await applyWithProgress(fresh);
       result = {
         ...result, status: applied.pendingUserActions.length ? 'needs-user-action' : 'success',
         mutationStatus: 'committed', result: applied,
@@ -3098,6 +3155,7 @@ function register(): void {
     const translatorKind = isTranslatorOperation(input.kind);
     const request: OperationRequest = {
       requestId: input.requestId, gameId: input.gameId, kind: input.kind,
+      ...(input.kind === 'install-after-cleanup' || input.kind === 'force-install-after-cleanup' ? { includeFont: input.includeFont === true } : {}),
       ...(input.kind === 'install' || input.kind === 'install-font' || translatorKind ? { planId: input.planId } : {}),
     };
     const plan = request.kind === 'install' || request.kind === 'install-font' ? requirePlan(request.gameId, request.planId) : undefined;
@@ -3110,6 +3168,7 @@ function register(): void {
         : reinstall ? [translatorMaintenance.reinstallEligible, translatorMaintenance.reinstallBlockReasonKey]
         : [translatorMaintenance.removeEligible, translatorMaintenance.blockReasonKey];
       if (!eligible) throw new Error(t(reason ?? 'ui.maintenance.reason.stale'));
+      if (request.includeFont && !translatorMaintenance.fontRecommendation?.installable) throw new Error(t('ui.font.changedAfterInstall'));
     }
     if (plan && (request.kind === 'install-font') !== (plan.purpose === 'font')) throw new Error('The operation kind does not match the selected plan.');
     const options = planOptionsById.get(request.planId ?? '') ?? {};

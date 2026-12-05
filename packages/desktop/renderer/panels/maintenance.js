@@ -330,6 +330,7 @@ function showMaintenanceConfirmation(dialog, captured, confirm, opener) {
     dialog.close();
     window.dispatchEvent(new CustomEvent('indiedeck:translator-maintenance', { detail: {
       gameId: captured.gameId, kind: captured.kind, planId: captured.planId,
+      ...(typeof captured.includeFont === 'boolean' ? { includeFont: captured.includeFont } : {}),
     } }));
   });
   actions.append(cancel, confirm);
@@ -345,7 +346,7 @@ function showMaintenanceConfirmation(dialog, captured, confirm, opener) {
 
 let lastFreshPreviewRequest = 0;
 
-export function freshInstallControls(context, { plan: requestedPlan, conflictReviewId } = {}) {
+export function freshInstallControls(context, { plan: requestedPlan, conflictReviewId, previousIncludeFont } = {}) {
   const force = Boolean(conflictReviewId);
   const button = force
     ? el('button', 'primary translator-review-conflicts', t('ui.maintenance.freshReviewConflicts'))
@@ -398,9 +399,26 @@ export function freshInstallControls(context, { plan: requestedPlan, conflictRev
         if (force) replacements.append(el('p', 'maintenance-help', t('ui.maintenance.forceBackup')));
         dialog.append(replacements);
       }
-      dialog.append(el('p', 'maintenance-help', t('ui.maintenance.freshPreserve')),
-        el('p', 'maintenance-help', t('ui.maintenance.freshFont')),
-        el('p', 'maintenance-safety', t('ui.maintenance.closeGame')));
+      dialog.append(el('p', 'maintenance-help', t('ui.maintenance.freshPreserve')));
+      const font = preview.fontRecommendation;
+      if (captured.includeFont) {
+        const label = el('label', 'font-choice');
+        const checkbox = el('input', 'include-font fresh-include-font');
+        checkbox.type = 'checkbox';
+        captured.includeFont = previousIncludeFont !== false;
+        checkbox.checked = captured.includeFont;
+        checkbox.addEventListener('change', () => { captured.includeFont = checkbox.checked; });
+        const help = el('p', 'font-choice-help', t('ui.font.choiceHelp', { file: font.bundle.file }));
+        help.id = 'freshFontChoiceHelp';
+        checkbox.setAttribute('aria-describedby', help.id);
+        label.append(checkbox, el('span', null, t('ui.font.include')));
+        dialog.append(label, help);
+      } else if (font) {
+        const reason = font.blockReasonKey ? t(font.blockReasonKey, undefined, font.blockReason)
+          : font.blockReason || t(font.reasonKey, font.reasonParams, font.reason);
+        dialog.append(el('p', 'maintenance-help fresh-font-reason', reason));
+      }
+      dialog.append(el('p', 'maintenance-safety', t('ui.maintenance.closeGame')));
       const confirm = force ? el('button', 'primary translator-force-install-confirm', t('ui.maintenance.freshForceConfirm', { count }))
         : el('button', 'primary translator-fresh-confirm', count
         ? t('ui.maintenance.freshReplaceConfirm', { count })

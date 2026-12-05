@@ -170,6 +170,7 @@ test('adding an existing bundle only changes fallback, records a font receipt an
   assert.match(changedText, /retain user comments/);
   const receipts = await readReceipts(game.path);
   assert.equal(receipts[0]?.entries[0]?.sha256, crypto.createHash('sha256').update(changedText).digest('hex'));
+  assert.equal(receipts[0]?.entries[0]?.backupSha256, crypto.createHash('sha256').update(ORIGINAL_CONFIG).digest('hex'));
   await uninstallReceipt(receipts[0]!);
   assert.equal(await fsp.readFile(path.join(game.path, plan.steps[0]!.dest!), 'utf8'), ORIGINAL_CONFIG);
   assert.equal(await fsp.readFile(path.join(game.path, 'arialuni_sdf_u2021'), 'utf8'), 'original external font', 'reused external bundles are not owned or removed');
@@ -219,6 +220,32 @@ test('a copied font has a hash-bearing font receipt, while translator payloads s
     const removed = await uninstallReceipt(result.receipts[0]!);
     assert.ok(removed.keptModified.includes('arialuni_sdf_u2021'));
     assert.equal(await fsp.readFile(path.join(game.path, 'arialuni_sdf_u2021'), 'utf8'), 'user-modified atlas');
+    // A plan with a copy step approved before this external file appeared
+    // cannot take it over, including after the previous receipt was resolved.
+    const other = await gameRoot('late-external-atlas');
+    const latePlan = resolveFontPlan(fixtureReg, other, { targetLanguage: 'ko' })!;
+    const atlasPath = path.join(other.path, 'arialuni_sdf_u2021');
+    await fsp.writeFile(atlasPath, 'late external atlas');
+    await assert.rejects(applyPlan(latePlan, { cacheDir }), /EEXIST/);
+    assert.equal(await fsp.readFile(atlasPath, 'utf8'), 'late external atlas');
+    assert.equal(await fsp.readFile(path.join(other.path, 'BepInEx/config/AutoTranslatorConfig.ini'), 'utf8'), ORIGINAL_CONFIG);
+
+    const failed = await gameRoot('font-receipt-failure');
+    const failedPlan = resolveFontPlan(fixtureReg, failed, { targetLanguage: 'ko' })!;
+    const receiptFile = path.join(failed.path, '.indiedeck/receipts/font-arialuni_sdf_u2021.json');
+    await fsp.mkdir(path.dirname(receiptFile), { recursive: true });
+    await fsp.writeFile(receiptFile, 'concurrent install record');
+    await assert.rejects(applyPlan(failedPlan, { cacheDir }), (error: any) =>
+      error.code === 'EEXIST' && error.applyResult.receiptStatus === 'failed' &&
+      error.applyResult.mutationStatus === 'rolled-back' && error.applyResult.filesWritten.length === 0);
+    assert.equal(await fsp.readFile(receiptFile, 'utf8'), 'concurrent install record');
+    assert.equal(fs.existsSync(path.join(failed.path, 'arialuni_sdf_u2021')), false);
+    assert.equal(await fsp.readFile(path.join(failed.path, 'BepInEx/config/AutoTranslatorConfig.ini'), 'utf8'), ORIGINAL_CONFIG);
+    await fsp.unlink(receiptFile);
+    const retried = await applyPlan(failedPlan, { cacheDir });
+    assert.equal(retried.receiptStatus, 'complete');
+    await uninstallReceipt(retried.receipts[0]!);
+    assert.equal(fs.existsSync(path.join(failed.path, 'arialuni_sdf_u2021')), false);
   } finally {
     globalThis.fetch = originalFetch;
     spawnMock.mock.restore(); statMock.mock.restore();

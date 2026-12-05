@@ -18,6 +18,14 @@ export function freshConflictReviewId(context, operation) {
     typeof id === 'string' && id.length > 0 ? id : null;
 }
 
+export function freshFontOutcomeKey(outcome) {
+  if (!['install-after-cleanup', 'force-install-after-cleanup'].includes(outcome?.kind) ||
+      outcome.mutationStatus !== 'committed' || outcome.refreshStatus === 'failed') return null;
+  if (outcome.result?.fontStatus === 'installed' && outcome.status === 'success') return 'ui.font.translatorAndFontComplete';
+  if (['failed', 'needs-user-action'].includes(outcome.result?.fontStatus)) return 'ui.font.translatorInstalledFontPending';
+  return null;
+}
+
 export function captureFreshInstall(context, preview, requestedPlan, scope = 'fresh') {
   if (!hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
       !['fresh', 'fresh-conflicts'].includes(scope) || preview?.scope !== scope || !preview.supported || !preview.canInstallFresh ||
@@ -27,8 +35,10 @@ export function captureFreshInstall(context, preview, requestedPlan, scope = 'fr
       !file.path || !Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f\d]{64}$/i.test(file.sha256))) return null;
   const force = scope === 'fresh-conflicts';
   if (force && !preview.replacements.length) return null;
+  const font = preview.fontRecommendation;
   return {
     gameId: context.profile.id, kind: force ? 'force-install-after-cleanup' : 'install-after-cleanup', planId: preview.previewId,
+    includeFont: font?.installable === true && font.status === 'recommended' && Boolean(font.bundle?.file) && !font.blockReasonKey && !font.blockReason,
     detailPreviewId: context.translatorMaintenance.previewId,
     targetVersion: preview.targetVersion, variantId: preview.variantId,
     replacesLoaderFiles: force && preview.replacements.some((file) => file.component === 'loader'),

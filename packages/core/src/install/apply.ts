@@ -17,7 +17,7 @@ import {
   type DownloadResult,
 } from './download.ts';
 import { extract7z, findExtractedEntry } from './sevenzip.ts';
-import { FileTransaction, type RollbackFailure } from './transaction.ts';
+import { FileTransaction, restoreVerifiedPreimage, type RollbackFailure } from './transaction.ts';
 
 export const RECEIPT_DIR = '.indiedeck/receipts';
 export const BACKUP_DIR = '.indiedeck/backups';
@@ -117,8 +117,8 @@ function resolveDest(gameRoot: string, dest: string | undefined, toolsDir: strin
  *
  * Nothing in the game folder is written without first recording whether it
  * displaced an existing file. Pre-commit failures attempt journal rollback and
- * report any gaps; a later receipt failure is reported as committed/unmanaged
- * instead of pretending the installed files were reverted. Downloads are
+ * report any gaps. Standalone font installs publish their receipt within the
+ * transaction. Other plans report a post-commit receipt failure as unmanaged. Downloads are
  * cached and content-hashed; third-party executables require `allowRun`.
  */
 export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}): Promise<ApplyResult> {
@@ -375,7 +375,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           // Once the source has been resolved, a copy failure is a transaction
           // failure. Do not turn it into a manual-success path: copyIn journals
           // before mutation so the outer catch can roll it back truthfully.
-          const entry = await tx.copyIn(prepared.source, copyDest, prepared.extracted.sha256);
+          const entry = await tx.copyIn(prepared.source, copyDest, prepared.extracted.sha256, plan.purpose === 'font');
           collect(step, [entry]);
           record(
             step,
@@ -438,8 +438,14 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
             break;
           }
           const configPath = path.join(gameRoot, step.dest);
-          const existing = (await pathExists(configPath)) ? await fsp.readFile(configPath, 'utf8') : '';
-          const entry = await tx.write(step.dest, applyIni(existing, changes));
+          const original = plan.purpose === 'font' ? await readRegularPreimage(configPath)
+            : (await pathExists(configPath)) ? await fsp.readFile(configPath) : undefined;
+          if (plan.purpose === 'font' && !original) throw new Error('The installed translator configuration is missing.');
+          const entry = await tx.write(step.dest, applyIni(original?.toString('utf8') ?? '', changes),
+            plan.purpose === 'font' && original ? { expectedOriginal: original, conflictMessage: 'The translator configuration changed before the font could be applied.' } : undefined);
+          if (plan.purpose === 'font' && original && entry.backup) {
+            entry.backupSha256 = crypto.createHash('sha256').update(original).digest('hex');
+          }
           collect(step, [entry]);
           record(step, 'done', Object.keys(changes).join(', '));
           break;
@@ -465,11 +471,15 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
         detail: (err as Error).message,
       });
     }
+    return rollback(err, failed, currentStepIndex);
+  }
+
+  async function rollback(err: unknown, failed: string, stepIndex: number): Promise<never> {
     log.error(`Install failed during "${failed}" - rolling back`);
     emit({
       phase: 'rollback',
       status: 'started',
-      stepIndex: currentStepIndex,
+      stepIndex,
       stepCount,
       description: 'Restore game folder after the failed install',
       descriptionKey: 'core.progress.rollback',
@@ -482,7 +492,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
     emit({
       phase: 'rollback',
       status: result.rollbackStatus === 'complete' ? 'completed' : result.rollbackStatus === 'not-run' ? 'skipped' : 'failed',
-      stepIndex: currentStepIndex,
+      stepIndex,
       stepCount,
       description: 'Restore game folder after the failed install',
       descriptionKey: 'core.progress.rollback',
@@ -496,8 +506,10 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
     throw Object.assign(err as Error, { applyResult: result });
   }
 
-  tx.commit();
-  result.mutationStatus = 'committed';
+  if (plan.purpose !== 'font') {
+    tx.commit();
+    result.mutationStatus = 'committed';
+  }
 
   const receiptStepIndex = stepCount;
   const receiptDescription = 'Record install receipts';
@@ -516,6 +528,10 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
       (translatorEntries.length > 0 ? 1 : 0));
 
   if (!receiptsExpected) {
+    if (plan.purpose === 'font') {
+      tx.commit();
+      result.mutationStatus = 'committed';
+    }
     result.receiptStatus = options.dryRun ? 'not-run' : 'not-needed';
     emit({
       phase: 'receipt',
@@ -549,8 +565,12 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           version: plan.version,
           entries: translatorEntries,
           planFindings: plan.findings,
-        }),
+        }, plan.purpose === 'font' ? tx : undefined),
       );
+    }
+    if (plan.purpose === 'font') {
+      tx.commit();
+      result.mutationStatus = 'committed';
     }
     result.receiptStatus = 'complete';
     emit({
@@ -566,9 +586,6 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
     result.failedStep = receiptDescription;
     result.receiptError = (err as Error).message;
     result.receiptStatus = result.receipts.length > 0 ? 'partial' : 'failed';
-    // The game transaction has already committed. Do not claim rollback or
-    // erase filesWritten: callers must surface "installed but unmanaged".
-    result.rollbackStatus = 'not-run';
     emit({
       phase: 'receipt',
       status: 'failed',
@@ -578,6 +595,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
       descriptionKey: 'core.progress.receipt',
       detail: result.receiptError,
     });
+    if (plan.purpose === 'font') return rollback(err, receiptDescription, receiptStepIndex);
     throw Object.assign(err as Error, { applyResult: result });
   }
 
@@ -595,6 +613,7 @@ function runProcess(exe: string, cwd: string): Promise<number> {
 export async function writeReceipt(
   gameRoot: string,
   data: Omit<InstallReceipt, 'id' | 'gamePath' | 'installedAt' | 'schemaVersion'>,
+  transaction?: FileTransaction,
 ): Promise<InstallReceipt> {
   const receipt: InstallReceipt = {
     id: crypto.randomUUID(),
@@ -605,12 +624,13 @@ export async function writeReceipt(
   };
   const dir = path.join(gameRoot, RECEIPT_DIR);
   const storagePath = receiptStoragePath(gameRoot, receipt);
-  await ensureDir(dir);
-  await fsp.writeFile(
-    storagePath,
-    JSON.stringify(receipt, null, 2),
-    'utf8',
-  );
+  const content = JSON.stringify(receipt, null, 2);
+  if (transaction) {
+    await transaction.create(path.relative(gameRoot, storagePath), Buffer.from(content, 'utf8'));
+  } else {
+    await ensureDir(dir);
+    await fsp.writeFile(storagePath, content, 'utf8');
+  }
   return receipt;
 }
 
@@ -714,7 +734,7 @@ export interface UninstallOptions {
 
 /** The XUnity replacement writer admits individual files up to 32 MiB. Read the
  * exact checked bytes once so a later pathname change cannot select a different backup. */
-async function readVerifiedPreimage(file: string, sha256: string): Promise<Buffer | undefined> {
+async function readRegularPreimage(file: string, sha256?: string): Promise<Buffer | undefined> {
   const maxBytes = 32 * 1024 * 1024;
   try {
     const before = await fsp.lstat(file);
@@ -732,23 +752,9 @@ async function readVerifiedPreimage(file: string, sha256: string): Promise<Buffe
         offset += next.bytesRead;
       }
       if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead) return undefined;
-      return crypto.createHash('sha256').update(bytes).digest('hex') === sha256.toLowerCase() ? bytes : undefined;
+      return !sha256 || crypto.createHash('sha256').update(bytes).digest('hex') === sha256.toLowerCase() ? bytes : undefined;
     } finally { await handle.close(); }
   } catch { return undefined; }
-}
-
-async function restoreVerifiedPreimage(target: string, bytes: Buffer): Promise<void> {
-  // Replacing the directory entry avoids writing through a target that became
-  // a symbolic link or another file's hard link after the initial checks.
-  const temporary = path.join(path.dirname(target), `.indiedeck-restore-${crypto.randomUUID()}.tmp`);
-  const handle = await fsp.open(temporary, 'wx', 0o600);
-  try {
-    try { await handle.writeFile(bytes); } finally { await handle.close(); }
-    await fsp.rename(temporary, target);
-  } catch (error) {
-    await fsp.rm(temporary, { force: true });
-    throw error;
-  }
 }
 
 /**
@@ -807,7 +813,7 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
       unresolved.unshift(entry);
       continue;
     }
-    const preimage = entry.backupSha256 ? await readVerifiedPreimage(from, entry.backupSha256) : undefined;
+    const preimage = entry.backupSha256 ? await readRegularPreimage(from, entry.backupSha256) : undefined;
     if (entry.backupSha256 && !preimage) {
       result.keptModified.push(entry.path);
       unresolved.unshift(entry);
@@ -817,7 +823,7 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
     if (!options.force && (await pathExists(target))) {
       if (entry.operation === 'modify' && entry.sha256) {
         const matches = entry.backupSha256
-          ? Boolean(await readVerifiedPreimage(target, entry.sha256))
+          ? Boolean(await readRegularPreimage(target, entry.sha256))
           : crypto.createHash('sha256').update(await fsp.readFile(target)).digest('hex') === entry.sha256;
         if (!matches) {
           result.keptModified.push(entry.path);

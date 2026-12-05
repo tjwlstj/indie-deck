@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   canConfirmTranslatorMaintenance, canReviewCompletedCleanup, captureFreshInstall, captureTranslatorMaintenance,
-  freshConflictReviewId, hasTranslatorMaintenance, translatorMaintenancePresentation,
+  freshConflictReviewId, freshFontOutcomeKey, hasTranslatorMaintenance, translatorMaintenancePresentation,
 } from '../../desktop/renderer/maintenance-model.js';
 import {
   archiveCandidatePresentation, archiveRecordForGame, isArchiveActive,
@@ -132,6 +132,38 @@ test('only a stopped fresh install with a main-issued retry id offers conflict r
   for (const changes of [{ status: 'success' }, { mutationStatus: 'partial' }, { refreshStatus: 'failed' },
     { result: { error: 'ui.maintenance.reason.freshConflict' } }, { result: { conflictReviewId: '' } }]) {
     assert.equal(freshConflictReviewId(detail, { ...op, outcome: { ...outcome, ...changes } }), null);
+  }
+});
+
+test('fresh and force confirmation offer only the font authorized by the current preview', () => {
+  const file = { path: 'BepInEx/core/XUnity.Common.dll', size: 32, sha256: 'a'.repeat(64) };
+  const font = { status: 'recommended', installable: true, bundle: { file: 'arialuni_sdf_u2019' } };
+  for (const scope of ['fresh', 'fresh-conflicts']) {
+    const preview = { supported: true, scope, canInstallFresh: true, previewId: 'opaque-install',
+      variantId: 'bepinex', targetVersion: '5.6.1', replacements: [file] };
+    const current = { ...context(), fontRecommendation: font };
+    assert.equal(captureFreshInstall(current, preview, undefined, scope).includeFont, false);
+    const capture = (fontRecommendation) => captureFreshInstall(current, { ...preview, fontRecommendation }, undefined, scope);
+    assert.equal(capture(font).includeFont, true);
+    for (const change of [{ installable: false }, { status: 'installed' }, { bundle: undefined },
+      { blockReasonKey: 'ui.font.block.ownership' }, { blockReason: 'Configuration is read-only' }]) {
+      assert.equal(capture({ ...font, ...change }).includeFont, false);
+    }
+  }
+});
+
+test('fresh terminal status distinguishes committed translator plus font from a font-only failure', () => {
+  for (const kind of ['install-after-cleanup', 'force-install-after-cleanup']) {
+    const result = { kind, status: 'success', mutationStatus: 'committed', refreshStatus: 'complete' };
+    assert.equal(freshFontOutcomeKey(result), null);
+    assert.equal(freshFontOutcomeKey({ ...result, result: { fontStatus: 'installed' } }), 'ui.font.translatorAndFontComplete');
+    for (const fontStatus of ['failed', 'needs-user-action']) {
+      const partial = { ...result, status: 'needs-user-action', result: { fontStatus } };
+      assert.equal(freshFontOutcomeKey(partial), 'ui.font.translatorInstalledFontPending');
+      assert.equal(freshFontOutcomeKey({ ...partial, mutationStatus: 'rolled-back' }), null);
+    }
+    assert.equal(freshFontOutcomeKey({ ...result, refreshStatus: 'failed', result: { fontStatus: 'installed' } }), null);
+    assert.equal(freshFontOutcomeKey({ ...result, kind: 'install-font', result: { fontStatus: 'installed' } }), null);
   }
 });
 

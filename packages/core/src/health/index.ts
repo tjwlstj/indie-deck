@@ -361,7 +361,7 @@ export function collectTranslatorEvidence(
     const variantHits: VariantHit[] = [];
     for (const variant of def.variants) {
       if (!variantFitsGame(variant, profile)) continue;
-      const paths = (variant.payloadPaths ?? []).filter((p) => probe.has(p));
+      const paths = (variant.payloadPaths ?? []).filter((p) => def.id === 'xunity-autotranslator' ? probe.hasFile(p) : probe.has(p));
       let configPath: string | undefined;
       for (const c of variant.configCandidates ?? []) {
         if (probe.hasFile(c)) { configPath = c; break; }
@@ -376,7 +376,10 @@ export function collectTranslatorEvidence(
 
     /* ---- assembly version evidence ---- */
     const assemblies = collectAssemblyVersions(probe, variantHits);
-    const distinctVersions = [...new Set(assemblies.map((a) => a.version).filter((v): v is string => !!v))];
+    const distinctVersions: string[] = [];
+    for (const { version } of assemblies) {
+      if (version && !distinctVersions.some((existing) => compareVersions(existing, version) === 0)) distinctVersions.push(version);
+    }
     const authoritative = distinctVersions.length === 1 ? distinctVersions[0] : undefined;
 
     /* ---- ownership hashes from active receipts ---- */
@@ -444,7 +447,7 @@ export function collectTranslatorEvidence(
     }
     if (modifiedOwnedPaths.length > 0) issues.add('managed-drift');
 
-    for (const hit of variantHits) {
+    for (const hit of def.id === 'xunity-autotranslator' ? hitsWithPayload : variantHits) {
       const variant = def.variants.find((v) => v.id === hit.variantId);
       const capability = variant?.requiresLoader?.capability;
       if (!capability || variant?.requiresLoader?.bundled) continue;
@@ -474,7 +477,7 @@ export function collectTranslatorEvidence(
             .map((p) => p.version)
             .sort(compareVersions)
             .at(-1);
-          installedIsViable = plans.some((p) => p.viable && p.version === authoritative);
+          installedIsViable = plans.some((p) => p.viable && compareVersions(p.version, authoritative) === 0);
           if (bestViable && compareVersions(bestViable, authoritative) > 0) issues.add('update-available');
           else if (bestViable && !installedIsViable) issues.add('version-conflict');
         } catch {

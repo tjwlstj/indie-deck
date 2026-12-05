@@ -1,7 +1,7 @@
 {
   "$schema": "./schema/translators.schema.json",
   "schemaVersion": 1,
-  "updated": "2026-08-21",
+  "updated": "2026-12-05",
   "notes": "A translator has `variants` (which build of it) and `versions` (which release). A resolver picks one (variant, version, loader version) triple that satisfies the detected game profile. `assetTemplate` is expanded with {version}; `tag` is the GitHub release tag, which does not always equal the asset version (e.g. tag v5.6 ships assets named 5.6.0).",
   "translators": [
     {
@@ -108,8 +108,10 @@
             "kind": "extract-root"
           },
           "payloadPaths": [
-            "BepInEx/core/XUnity.Common.dll",
-            "BepInEx/plugins/XUnity.AutoTranslator"
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
             "BepInEx/config/AutoTranslatorConfig.ini"
@@ -149,8 +151,11 @@
             "kind": "extract-root"
           },
           "payloadPaths": [
-            "BepInEx/core/XUnity.Common.dll",
-            "BepInEx/plugins/XUnity.AutoTranslator"
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx-IL2CPP.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx_IL2CPP.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.dll",
+            "BepInEx/plugins/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
             "BepInEx/config/AutoTranslatorConfig.ini"
@@ -182,7 +187,7 @@
           },
           "payloadPaths": [
             "Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll",
-            "UserLibs/XUnity.Common.dll"
+            "UserLibs/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
             "UserData/AutoTranslatorConfig.ini"
@@ -221,7 +226,7 @@
           },
           "payloadPaths": [
             "Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll",
-            "UserLibs/XUnity.Common.dll"
+            "UserLibs/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
             "UserData/AutoTranslatorConfig.ini"
@@ -262,6 +267,7 @@
             "launchShortcut": "{exeName} (Patch and Run).lnk"
           },
           "payloadPaths": [
+            "AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll",
             "ReiPatcher/ReiPatcher.exe",
             "SetupReiPatcherAndAutoTranslator.exe"
           ],
