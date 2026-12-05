@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { closeSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,58 @@ import test from 'node:test';
 const require = createRequire(import.meta.url);
 const { FileMatcher } = require('app-builder-lib/out/fileMatcher');
 const { hasMagic } = require('app-builder-lib/out/util/filter');
+
+test('electron-builder packs files which its checker, Universal and Squirrel can read', async (t) => {
+  const { AsarPackager } = require('app-builder-lib/out/asar/asarUtil');
+  const { checkFileInArchive } = require('app-builder-lib/out/asar/asarFileChecker');
+  const universal = createRequire(require.resolve('@electron/universal'));
+  const { generateAsarIntegrity } = universal('./asar-utils.js');
+  const squirrel = createRequire(require.resolve('electron-winstaller'));
+  const asar = squirrel('@electron/asar');
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'indiedeck-asar-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const src = path.join(root, 'src');
+  const assets = path.join(src, 'assets');
+  await fs.mkdir(assets, { recursive: true });
+  const pkg = path.join(src, 'package.json');
+  const content = '{"name":"archive-fixture"}';
+  const resource = path.join(assets, 'sample.txt');
+  await fs.writeFile(pkg, content);
+  await fs.writeFile(resource, 'unpacked text');
+  const packager = new AsarPackager({ info: { getWorkspaceRoot: () => root } }, {
+    defaultDestination: src, resourcePath: root, options: { smartUnpack: false },
+    unpackPattern: (file: string) => file === resource,
+  });
+  await packager.pack([{ src, destination: src, files: [pkg, resource],
+    metadata: new Map([[pkg, await fs.stat(pkg)], [resource, await fs.stat(resource)]]) }]);
+  const archive = path.join(root, 'app.asar');
+  assert.equal((await checkFileInArchive(archive, 'package.json', 'fixture')).size, content.length);
+  assert.equal(asar.extractFile(archive, 'package.json').toString(), content);
+  assert.equal(await fs.readFile(path.join(archive + '.unpacked', 'assets', 'sample.txt'), 'utf8'), 'unpacked text');
+  assert.match(generateAsarIntegrity(archive).hash, /^[a-f0-9]{64}$/);
+});
+
+test('Squirrel temp cleanup removes only its tracked files and directories in both modes', async (t) => {
+  const squirrel = createRequire(require.resolve('electron-winstaller'));
+  const temp = squirrel('temp').track();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'indiedeck-temp-cleanup-'));
+  t.after(async () => {
+    temp.track(false);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const sibling = path.join(root, 'keep.txt');
+  await fs.writeFile(sibling, 'preserve');
+  for (const mode of ['sync', 'async']) {
+    const directory = temp.mkdirSync({ dir: root, prefix: 'tracked-dir-' });
+    const file = temp.openSync({ dir: root, prefix: 'tracked-file-' });
+    closeSync(file.fd);
+    await fs.writeFile(path.join(directory, 'nested.txt'), 'temporary');
+    const counts = mode === 'sync' ? temp.cleanupSync() : await temp.cleanup();
+    assert.deepEqual(counts, { files: 1, dirs: 1 });
+    assert.deepEqual(await fs.readdir(root), ['keep.txt']);
+  }
+});
 
 test('electron-builder file filtering preserves inclusion, exclusion and partial directory matching', () => {
   const root = path.join(os.tmpdir(), 'indiedeck-builder-pattern-fixture');

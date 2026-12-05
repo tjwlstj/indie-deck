@@ -1,0 +1,8 @@
+{
+  "name": "@indiedeck/temp-cleanup",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Literal-path cleanup for the tracked files and directories of temp 0.9.4",
+  "main": "index.cjs"
+}
