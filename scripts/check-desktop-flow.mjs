@@ -113,6 +113,7 @@ try {
   await fs.writeFile(path.join(mtoolRoot, 'Tool', 'package.json'), JSON.stringify({ name: 'MToolClient_smoke', main: 'www/index.html' }));
   await fs.writeFile(path.join(mtoolRoot, 'Tool', 'www', 'index.html'), '<!doctype html><title>Offline MTool fixture</title>');
   await fs.writeFile(archive, zip([
+    ['BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll', Buffer.from('offline BepInEx entry point')],
     ['BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll', Buffer.from(`ProductVersion${version}\0`, 'utf16le')],
     ['BepInEx/plugins/XUnity.AutoTranslator/Translators/GoogleTranslate.dll', crypto.randomBytes(4 * 1024 * 1024)],
   ]));
@@ -204,6 +205,7 @@ try {
     '[smoke] library keyboard focus and settings navigation',
     '[smoke] old/current options',
     '[smoke] nested manual plugin',
+    '[smoke] fresh translator install after forced cleanup',
     '[smoke] targeted translation settings repair',
     '[smoke] live installation log retained',
     '[smoke] mocked security gates',

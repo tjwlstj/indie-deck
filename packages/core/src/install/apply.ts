@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { constants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { InstallReceipt, PlanStep, ReceiptEntry, TranslatorPlan } from '../types.ts';
@@ -711,6 +712,45 @@ export interface UninstallOptions {
   logger?: Logger;
 }
 
+/** The XUnity replacement writer admits individual files up to 32 MiB. Read the
+ * exact checked bytes once so a later pathname change cannot select a different backup. */
+async function readVerifiedPreimage(file: string, sha256: string): Promise<Buffer | undefined> {
+  const maxBytes = 32 * 1024 * 1024;
+  try {
+    const before = await fsp.lstat(file);
+    if (!before.isFile() || before.nlink !== 1 || before.size > maxBytes) return undefined;
+    const handle = await fsp.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.nlink !== 1 || opened.size !== before.size ||
+          opened.dev !== before.dev || opened.ino !== before.ino) return undefined;
+      const bytes = Buffer.alloc(opened.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const next = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!next.bytesRead) return undefined;
+        offset += next.bytesRead;
+      }
+      if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead) return undefined;
+      return crypto.createHash('sha256').update(bytes).digest('hex') === sha256.toLowerCase() ? bytes : undefined;
+    } finally { await handle.close(); }
+  } catch { return undefined; }
+}
+
+async function restoreVerifiedPreimage(target: string, bytes: Buffer): Promise<void> {
+  // Replacing the directory entry avoids writing through a target that became
+  // a symbolic link or another file's hard link after the initial checks.
+  const temporary = path.join(path.dirname(target), `.indiedeck-restore-${crypto.randomUUID()}.tmp`);
+  const handle = await fsp.open(temporary, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(bytes); } finally { await handle.close(); }
+    await fsp.rename(temporary, target);
+  } catch (error) {
+    await fsp.rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 /**
  * Reverses one receipt: files IndieDeck created are removed, files it merely
  * displaced are restored from their backup. A file that was hand-edited after
@@ -724,6 +764,12 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
   // Validate the untrusted receipt identity before touching any managed file.
   const receiptFile = receiptStoragePath(root, receipt);
   const normalised = normaliseReceipt(receipt);
+  for (const entry of normalised.entries) {
+    if (entry.backupSha256 !== undefined && (entry.operation !== 'modify' || !entry.backup ||
+        typeof entry.backupSha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(entry.backupSha256))) {
+      throw new Error('Invalid backupSha256 on install receipt.');
+    }
+  }
   const unresolved: ReceiptEntry[] = [];
 
   for (const entry of [...normalised.entries].reverse()) {
@@ -761,10 +807,19 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
       unresolved.unshift(entry);
       continue;
     }
+    const preimage = entry.backupSha256 ? await readVerifiedPreimage(from, entry.backupSha256) : undefined;
+    if (entry.backupSha256 && !preimage) {
+      result.keptModified.push(entry.path);
+      unresolved.unshift(entry);
+      log.warn(`kept ${entry.path}: unable to verify its recorded backup`);
+      continue;
+    }
     if (!options.force && (await pathExists(target))) {
       if (entry.operation === 'modify' && entry.sha256) {
-        const current = crypto.createHash('sha256').update(await fsp.readFile(target)).digest('hex');
-        if (current !== entry.sha256) {
+        const matches = entry.backupSha256
+          ? Boolean(await readVerifiedPreimage(target, entry.sha256))
+          : crypto.createHash('sha256').update(await fsp.readFile(target)).digest('hex') === entry.sha256;
+        if (!matches) {
           result.keptModified.push(entry.path);
           unresolved.unshift(entry);
           log.warn(`kept ${entry.path}: changed since IndieDeck wrote it`);
@@ -785,7 +840,8 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
     }
     if (!options.dryRun) {
       await ensureDir(path.dirname(target));
-      await fsp.cp(from, target, { recursive: true });
+      if (preimage) await restoreVerifiedPreimage(target, preimage);
+      else await fsp.cp(from, target, { recursive: true });
     }
     result.restored.push(entry.path);
   }

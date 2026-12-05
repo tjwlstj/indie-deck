@@ -280,6 +280,16 @@ stores the original files under `.indiedeck/backups/maintenance-<id>/files/`
 in the game folder. To undo the cleanup, close the game and copy those files
 back to the same relative paths from the backup for that operation.
 
+After force cleanup, choose **Install a new translator…** in the game detail.
+The confirmation shows the selected XUnity build and whether it also installs a
+compatible BepInEx loader. It preserves existing translator settings and saved
+translations. When a file matches a known older official XUnity package at the
+same path, the preview lists it for backup and replacement. Uninstall restores
+each replaced file from that backup. Matching shared files stay outside the
+new install receipt. Other conflicting files are reported with their paths.
+Games cleaned with v0.1.25 also show this action
+when their completed cleanup backup is present.
+
 **Game archives and versions.** Choose a game archive in Settings or use the
 archive-import entry point. Classic ZIP games can be validated and imported
 into new side-by-side folders under the launcher data directory. The original

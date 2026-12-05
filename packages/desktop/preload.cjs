@@ -146,6 +146,7 @@ contextBridge.exposeInMainWorld('indiedeck', {
   },
 
   maintenance: {
+    previewFresh: (gameId, planId) => call('maintenance:previewFresh', gameId, planId),
     previewForce: (gameId) => call('maintenance:previewForce', gameId),
     start: (request) => call('maintenance:start', request),
     current: () => call('maintenance:current'),

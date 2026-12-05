@@ -146,6 +146,23 @@ test('rejects traversal and entries without an explicit operation', async () => 
   await assert.rejects(() => readSafeRemovalReceipts(operationRoot, []), /operation is missing or unsupported/);
 });
 
+test('backup hashes are optional for old receipts and must describe a modified file', async () => {
+  const gameRoot = root('preimage-hash');
+  const entry = { path: 'plugin.dll', operation: 'modify', sha256: HASH, backup: '.indiedeck/backups/old/plugin.dll' };
+  await writeRaw(gameRoot, 'translator-demo.json', rawReceipt('demo', [entry]));
+  assert.equal((await readSafeRemovalReceipts(gameRoot, []))[0]!.entries[0]!.backupSha256, undefined);
+  await writeRaw(gameRoot, 'translator-demo.json', rawReceipt('demo', [{ ...entry, backupSha256: 'AB'.repeat(32) }]));
+  assert.equal((await readSafeRemovalReceipts(gameRoot, []))[0]!.entries[0]!.backupSha256, 'ab'.repeat(32));
+  for (const invalid of [
+    { ...entry, backupSha256: 'bad' },
+    { ...entry, operation: 'create', backup: undefined, backupSha256: HASH },
+    { ...entry, operation: 'snapshot', backupSha256: HASH },
+  ]) {
+    await writeRaw(gameRoot, 'translator-demo.json', rawReceipt('demo', [invalid]));
+    await assert.rejects(readSafeRemovalReceipts(gameRoot, []), /backupSha256/);
+  }
+});
+
 test('requires modify and snapshot backups to stay under the dedicated backup directory', async () => {
   const gameRoot = root('backup-scope');
   await writeRaw(

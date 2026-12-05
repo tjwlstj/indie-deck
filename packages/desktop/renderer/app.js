@@ -383,6 +383,7 @@ function outcomeStatus(outcome) {
       return t('ui.operation.refreshFailed', undefined, 'The file operation finished, but the latest state could not be loaded.');
     }
     if (outcome.kind === 'force-remove-translator') return t('ui.maintenance.forceComplete', undefined, 'Manual translator cleanup complete');
+    if (outcome.kind === 'install-after-cleanup') return t('ui.maintenance.freshComplete');
     return outcome.kind === 'remove-translator'
       ? t('ui.maintenance.removeComplete', undefined, 'Existing translator cleanup complete')
       : outcome.kind === 'reinstall-translator'
@@ -886,7 +887,7 @@ async function boot() {
   });
   window.addEventListener('indiedeck:translator-maintenance', (event) => {
     const { gameId, kind, planId } = event.detail ?? {};
-    if (state.selected !== gameId || !['remove-translator', 'reinstall-translator', 'force-remove-translator'].includes(kind)) return;
+    if (state.selected !== gameId || !['remove-translator', 'reinstall-translator', 'force-remove-translator', 'install-after-cleanup'].includes(kind)) return;
     void startMaintenance(kind, gameId, planId);
   });
   window.addEventListener('indiedeck:refresh-detail', () => void refreshDetail());

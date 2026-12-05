@@ -396,6 +396,8 @@ export interface ReceiptEntry {
   operation: 'create' | 'modify' | 'snapshot';
   /** Relative path of the displaced original, for modify/snapshot. */
   backup?: string;
+  /** SHA-256 of the displaced file in a verified modify backup. */
+  backupSha256?: string;
   /** Hash of what we wrote, so uninstall can spot later hand edits. */
   sha256?: string;
 }

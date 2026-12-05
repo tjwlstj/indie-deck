@@ -152,6 +152,13 @@ async function validateEntry(
 
   const entry: ReceiptEntry = { path: target, operation };
   if (typeof sha256 === 'string') entry.sha256 = sha256.toLowerCase();
+  const backupSha256 = raw['backupSha256'];
+  if (backupSha256 !== undefined) {
+    if (operation !== 'modify' || typeof backupSha256 !== 'string' || !SHA256.test(backupSha256)) {
+      fail(receiptName, `${field}.backupSha256 must be a 64-digit hash on a modified file.`);
+    }
+    entry.backupSha256 = backupSha256.toLowerCase();
+  }
 
   if (operation === 'create') {
     if (raw['backup'] !== undefined) fail(receiptName, `${field}.backup is not valid for a created file.`);

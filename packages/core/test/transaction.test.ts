@@ -399,6 +399,36 @@ test('uninstall does not restore over a hand-edited modified file', async () => 
   assert.equal((await readReceipts(root)).some((item) => item.componentId === 'Shared'), true);
 });
 
+test('uninstall verifies the backed-up bytes on dry run and force, retaining a corrupt backup entry for retry', async () => {
+  const root = makeGame('tx-backup-digest', { 'shared.dll': 'original' });
+  const { entries } = await withTransaction({ root, backupDir: '.indiedeck/backups' }, async (tx) => {
+    await tx.write('shared.dll', 'new version');
+  });
+  const entry = entries.find((item) => item.path === 'shared.dll')!;
+  entry.backupSha256 = crypto.createHash('sha256').update('original').digest('hex');
+  const receipt = await writeReceipt(root, { kind: 'translator', componentId: 'Verified', version: '1.0', entries });
+  const backup = path.join(root, entry.backup!);
+  await fsp.writeFile(backup, 'altered!');
+  for (const dryRun of [true, false]) {
+    const result = await uninstallReceipt(receipt, { force: true, dryRun });
+    assert.deepEqual(result.keptModified, ['shared.dll']);
+    assert.deepEqual(result.restored, []);
+    if (!dryRun) assert.ok(result.receiptRetained);
+    assert.equal(await fsp.readFile(path.join(root, 'shared.dll'), 'utf8'), 'new version');
+    const records = await readReceipts(root);
+    assert.deepEqual(records.find((r) => r.id === receipt.id)?.entries, entries);
+  }
+  await fsp.writeFile(backup, 'original');
+  const sibling = path.join(root, 'other-mod.dll');
+  await fsp.link(path.join(root, 'shared.dll'), sibling);
+  assert.deepEqual((await uninstallReceipt(receipt)).keptModified, ['shared.dll']);
+  const retry = await uninstallReceipt(receipt, { force: true });
+  assert.deepEqual(retry.restored, ['shared.dll']);
+  assert.equal(await fsp.readFile(sibling, 'utf8'), 'new version');
+  assert.equal(await fsp.readFile(path.join(root, 'shared.dll'), 'utf8'), 'original');
+  assert.equal((await readReceipts(root)).length, 0);
+});
+
 test('uninstall conservatively retains a changed snapshot without a post-write hash', async () => {
   const root = makeGame('tx-handedit-snapshot', { 'Managed/Game.dll': 'baseline' });
   const { entries } = await withTransaction({ root, backupDir: '.indiedeck/backups' }, async (tx) => {

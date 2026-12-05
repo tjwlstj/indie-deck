@@ -67,7 +67,7 @@ import { OperationManager, type OperationRequest, type OperationResult, type Pro
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
 import { fontWriteBlockKey } from './font-guard.ts';
 import { getMToolStatus, isMToolGame, mtoolLaunchSpec, getMToolGameExecutable, type MToolStatus } from './mtool.ts';
-import { previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
+import { hasCommittedForceCleanup, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
 import { inspectGameArchive, listGameArchives, type GameArchiveInspection, type GameArchiveRecord } from './game-archives.ts';
 import { installGameArchiveVersion, listGameInstallations, setActiveGameInstallation, recoverGameInstallations } from './game-installations.ts';
 import { createLauncherUpdateController, LAUNCHER_RELEASE_URL } from './launcher-updates.ts';
@@ -339,6 +339,9 @@ async function cacheTranslatorMaintenance(gameId: string, profile: GameProfile, 
   return {
     previewId, scope: preview.scope, supported: preview.supported, eligible: preview.eligible,
     canRemove: preview.removeEligible, canReinstall: preview.reinstallEligible,
+    canInstallFresh: preview.freshInstallEligible === true, freshBlockedReason: preview.freshBlockReasonKey ? t(preview.freshBlockReasonKey) : undefined,
+    replacements: preview.replacements ?? [],
+    loaderName: preview.context.plan?.loader?.name, installsLoader: preview.context.plan?.loader?.alreadyInstalled === false,
     blockedReason: preview.blockReasonKey ? t(preview.blockReasonKey) : undefined,
     reinstallBlockedReason: preview.reinstallBlockReasonKey ? t(preview.reinstallBlockReasonKey) : undefined,
     warnings: (preview.warningKeys ?? []).map((message) => t(message)),
@@ -1144,6 +1147,33 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     throw new Error('Forced cleanup did not retain exactly the confirmed file and preserve its neighbours.');
   }
   console.log('[smoke] nested manual plugin → cancel → confirm → recoverable backup and refresh passed');
+
+  // Reopen detail using the committed v0.1.25-compatible manifest on disk.
+  await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'))`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.detail?.hasForceCleanup && !!document.querySelector('#detail .translator-fresh-install:not(:disabled)');
+  })()`, 'fresh install available after reload');
+  await evaluate(`document.querySelector('#detail .translator-fresh-install').click()`);
+  await waitFor(`!!document.querySelector('#translatorFreshInstallConfirm[open] .translator-fresh-confirm:not(:disabled)')`, 'fresh install confirmation');
+  if (existsSync(dllPath)) throw new Error('Preview installed the translator without confirmation.');
+  await evaluate(`document.querySelector('#translatorFreshInstallConfirm .translator-fresh-confirm').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.operation?.kind === 'install-after-cleanup' && state.operation.outcome?.status === 'success'
+      && state.detail.profile.installedTranslators.some(item => item.translatorId === 'xunity-autotranslator');
+  })()`, 'fresh managed translator installed');
+  if (!existsSync(dllPath) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
+      await readFile(otherMod, 'utf8') !== 'independent mod' || !(await readFile(path.join(forceBackup, 'files', customPlugin))).equals(pluginBytes)) {
+    throw new Error('Fresh install did not preserve the manual settings, other mod, or force-cleanup backup.');
+  }
+  await evaluate(`document.querySelector('#detail .uninstall').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success' && state.stats.withTranslator === 0;
+  })()`, 'fresh installation can be removed');
+  if (existsSync(dllPath) || !(await readFile(manualConfig)).equals(manualConfigBytes)) throw new Error('Uninstall discarded preserved configuration.');
+  console.log('[smoke] fresh translator install after forced cleanup → redetect → uninstall; original config, mod and quarantine preserved');
 
   // A different game keeps the default opt-in and exercises the integrated
   // translator + font plan rather than reusing the standalone path above.
@@ -1977,6 +2007,11 @@ async function translatorConfigPayload(profile: GameProfile, requested?: string)
   };
 }
 
+function supportsFreshInstall(plan: TranslatorPlan): boolean {
+  return plan.translatorId === 'xunity-autotranslator' && plan.purpose !== 'font' &&
+    ['bepinex', 'bepinex-il2cpp', 'melonmod', 'melonmod-il2cpp'].includes(plan.variantId);
+}
+
 async function gameDetailPayload(gameId: string, options: ResolveOptions, detected?: GameProfile) {
   const profile = localiseProfile(registry, detected ?? requireDetectedGame(gameId));
   let launchChoice: string | null = null;
@@ -1989,6 +2024,8 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
   const configTranslator = profile.installedTranslators.find((entry) => entry.translatorId === 'xunity-autotranslator')
     ?? profile.installedTranslators.find((entry) => registry.configSchemas.has(entry.translatorId));
   const receiptsEvidence = readReceiptEvidence(profile.path);
+  const cleaned = profile.engineId === 'unity' && await hasCommittedForceCleanup(profile.path);
+  const managedTranslator = receiptsEvidence.records.some((record) => record.kind === 'translator' && record.componentId === 'xunity-autotranslator');
   const installEvidence = collectTranslatorEvidence(registry, profile, options);
   const translatorConfig = configTranslator ? await translatorConfigPayload(profile, configTranslator.translatorId) : null;
   const fontOptions = installedFontOptions(options, translatorConfig?.config);
@@ -2011,12 +2048,14 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
       const without = plan.fontBundle ? withoutFonts.find((candidate) => candidate.translatorId === plan.translatorId && candidate.variantId === plan.variantId && candidate.version === plan.version) : undefined;
       return {
         ...plan,
+        afterForceCleanup: cleaned && !managedTranslator && supportsFreshInstall(plan),
         installBlockReason: installBlockReason(plan, receiptsEvidence, installEvidence) ?? (key ? t(`ui.font.block.${key}`) : undefined),
         ...(without ? { withoutFontPlanId: without.id, withoutFontInstallBlockReason: installBlockReason(without, receiptsEvidence, installEvidence) } : {}),
       };
     }));
   return {
     profile: withId(profile),
+    hasForceCleanup: cleaned,
     launchChoice, launchChoiceUnreadable,
     launchDiagnostic: launchDiagnostics.get(gameId),
     gameRevision: gameRevisions.get(gameId) ?? 0,
@@ -2198,10 +2237,11 @@ async function runMaintenance(
     report({ phase: 'preflight' });
     const profile = requireDetectedGame(request.gameId);
     validateManagedReceipts(profile.path);
-    if (request.kind === 'remove-translator' || request.kind === 'reinstall-translator' || request.kind === 'force-remove-translator') {
+    if (request.kind === 'remove-translator' || request.kind === 'reinstall-translator' || request.kind === 'force-remove-translator' || request.kind === 'install-after-cleanup') {
       if (!translatorMaintenance) throw new Error(t('ui.maintenance.reason.stale'));
-      const mode = request.kind === 'force-remove-translator' ? 'force-remove' : request.kind === 'remove-translator' ? 'remove' : 'reinstall';
-      const maintained = await runTranslatorMaintenance(translatorMaintenance, mode, { onEvent: (event) => report(event),
+      const mode = { 'force-remove-translator': 'force-remove', 'remove-translator': 'remove',
+        'reinstall-translator': 'reinstall', 'install-after-cleanup': 'fresh-install' } as const;
+      const maintained = await runTranslatorMaintenance(translatorMaintenance, mode[request.kind], { onEvent: (event) => report(event),
           beforeUseAsset: (asset) => security.scanBeforeUse(asset.path, undefined, asset.sha256).then(() => {}) });
       if (request.kind === 'reinstall-translator' && maintained.mutationStatus === 'committed') {
         const comparison = optionComparisonsByPreview.get(translatorMaintenance);
@@ -2224,6 +2264,9 @@ async function runMaintenance(
         } };
     } else if (request.kind === 'install' || request.kind === 'install-font') {
       if (!plan?.viable) throw new Error('That plan cannot be installed.');
+      if (request.kind === 'install' && supportsFreshInstall(plan) && await hasCommittedForceCleanup(profile.path)) {
+        throw new Error(t('ui.maintenance.reason.freshPreview'));
+      }
       const fontConfig = request.kind === 'install-font' ? (await translatorConfigPayload(profile, 'xunity-autotranslator')).config : undefined;
       const fresh = request.kind === 'install-font'
         ? resolveFontPlan(registry, profile, installedFontOptions(options, fontConfig))
@@ -2306,6 +2349,10 @@ function handle<T>(channel: string, fn: (...args: never[]) => Promise<T> | T): v
 
 function localiseTaskError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
+  if (message === 'ui.maintenance.reason.freshConflict') {
+    const rel = (error as { params?: { path?: unknown } })?.params?.path;
+    return t(message, { path: typeof rel === 'string' ? rel : '?' });
+  }
   return /^ui\.(maintenance|archives|update|stores|security|gaming)\.[a-zA-Z0-9.-]+$/.test(message) ? t(message) : message;
 }
 
@@ -2968,12 +3015,21 @@ function register(): void {
     return cacheTranslatorMaintenance(gameId, profile, preview);
   }));
 
+  handle('maintenance:previewFresh', (gameId: string, planId?: string) => stableGameRead(gameId, async () => {
+    const profile = requireDetectedGame(gameId);
+    const plan = planId === undefined ? undefined : requirePlan(gameId, planId);
+    if (plan && (!plan.viable || !supportsFreshInstall(plan))) throw new Error('ui.maintenance.reason.stale');
+    const defaults = safeResolveOptions((await loadConfig()).defaults);
+    const options = { ...defaults, includeFont: false, ...(plan ? { variantId: plan.variantId, version: plan.version } : {}) };
+    return cacheTranslatorMaintenance(gameId, profile, await previewTranslatorMaintenance(registry, profile, options, 'fresh'));
+  }));
+
   handle('maintenance:start', (input: OperationRequest) => {
     if (!input || typeof input !== 'object') throw new Error('Malformed operation request.');
     if (pendingMutations > 0 || operations.isActive()) throw new Error(t('ui.operation.busy'));
     requireGamePath(input.gameId);
     if (ownedGames.has(input.gameId)) throw new Error('ui.gaming.error.gameRunning');
-    const translatorKind = input.kind === 'remove-translator' || input.kind === 'reinstall-translator' || input.kind === 'force-remove-translator';
+    const translatorKind = input.kind === 'remove-translator' || input.kind === 'reinstall-translator' || input.kind === 'force-remove-translator' || input.kind === 'install-after-cleanup';
     const request: OperationRequest = {
       requestId: input.requestId, gameId: input.gameId, kind: input.kind,
       ...(input.kind === 'install' || input.kind === 'install-font' || translatorKind ? { planId: input.planId } : {}),
@@ -2981,11 +3037,13 @@ function register(): void {
     const plan = request.kind === 'install' || request.kind === 'install-font' ? requirePlan(request.gameId, request.planId) : undefined;
     const translatorMaintenance = translatorKind ? requireTranslatorMaintenance(request.gameId, request.planId) : undefined;
     if (translatorMaintenance) {
-      if ((request.kind === 'force-remove-translator') !== (translatorMaintenance.scope === 'force')) throw new Error(t('ui.maintenance.reason.stale'));
+      const scope = request.kind === 'install-after-cleanup' ? 'fresh' : request.kind === 'force-remove-translator' ? 'force' : 'standard';
+      if (translatorMaintenance.scope !== scope) throw new Error(t('ui.maintenance.reason.stale'));
       const reinstall = request.kind === 'reinstall-translator';
-      if (!(reinstall ? translatorMaintenance.reinstallEligible : translatorMaintenance.removeEligible)) {
-        throw new Error(t((reinstall ? translatorMaintenance.reinstallBlockReasonKey : translatorMaintenance.blockReasonKey) ?? 'ui.maintenance.reason.stale'));
-      }
+      const [eligible, reason] = scope === 'fresh' ? [translatorMaintenance.freshInstallEligible, translatorMaintenance.freshBlockReasonKey]
+        : reinstall ? [translatorMaintenance.reinstallEligible, translatorMaintenance.reinstallBlockReasonKey]
+        : [translatorMaintenance.removeEligible, translatorMaintenance.blockReasonKey];
+      if (!eligible) throw new Error(t(reason ?? 'ui.maintenance.reason.stale'));
     }
     if (plan && (request.kind === 'install-font') !== (plan.purpose === 'font')) throw new Error('The operation kind does not match the selected plan.');
     const options = planOptionsById.get(request.planId ?? '') ?? {};

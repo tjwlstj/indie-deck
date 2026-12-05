@@ -14,7 +14,8 @@ import { thumbnailElement } from '../thumbnail.js';
 import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
-import { openOptionComparisonDialog } from './maintenance.js';
+import { freshInstallControls, openOptionComparisonDialog } from './maintenance.js';
+import { canReviewCompletedCleanup } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
 // choice by game/build identity instead, so progress renders do not reset it.
@@ -43,6 +44,7 @@ function terminalText(operation) {
       return t('ui.operation.refreshFailed', undefined, 'The file operation finished, but the latest state could not be loaded.');
     }
     if (operation.kind === 'force-remove-translator') return t('ui.maintenance.forceComplete', undefined, 'Manual translator cleanup complete');
+    if (operation.kind === 'install-after-cleanup') return t('ui.maintenance.freshComplete');
     return operation.kind === 'remove-translator'
       ? t('ui.maintenance.removeComplete', undefined, 'Existing translator cleanup complete')
       : operation.kind === 'reinstall-translator'
@@ -109,7 +111,7 @@ export function updateOperationProgress(card, operation) {
 }
 
 /** State-derived card: it survives detail re-renders, view switches and reload. */
-export function operationCard(operation) {
+export function operationCard(operation, context) {
   const outcome = operation.outcome;
   const tone = !outcome
     ? 'active'
@@ -182,7 +184,7 @@ export function operationCard(operation) {
     for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   }
   const backup = outcome?.result?.backupDirectory ?? outcome?.result?.quarantine ?? outcome?.result?.backupPath ?? outcome?.result?.backup;
-  if (typeof backup === 'string') card.append(el('p', 'operation-backup', t('ui.maintenance.backupLocation', { path: backup }, 'Cleanup backup: {path}')));
+  if (typeof backup === 'string' && backup) card.append(el('p', 'operation-backup', t('ui.maintenance.backupLocation', { path: backup }, 'Cleanup backup: {path}')));
   if (operation.kind === 'force-remove-translator' && typeof backup === 'string' && outcome.status === 'success') {
     card.append(el('p', 'maintenance-help operation-restore-note', t('ui.maintenance.forceRestore', undefined, 'To restore, close the game and copy the files from the backup’s files folder to the same paths in the game folder.')));
   }
@@ -207,6 +209,7 @@ export function operationCard(operation) {
 
   if (outcome) {
     const actions = el('div', 'operation-terminal-actions');
+    if (canReviewCompletedCleanup(context, operation)) actions.append(...freshInstallControls(context));
     if (outcome.refreshStatus === 'failed') {
       const retry = el(
         'button',
@@ -283,7 +286,7 @@ export function renderHeader(panel, ctx) {
   actions.append(openFolder);
 
   inner.append(actions);
-  if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation));
+  if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation, ctx));
   sticky.append(inner);
   panel.append(sticky);
 
@@ -535,7 +538,8 @@ function finding(node, item) {
   node.append(row);
 }
 
-function planCard(plan, gameId, onInstall) {
+function planCard(plan, context, onInstall) {
+  const gameId = context.profile.id;
   const card = el('div', `plan${plan.viable ? '' : ' blocked'}`);
   const head = el('div', 'plan-head');
   head.append(el('span', 'plan-title', `${plan.translatorName} ${plan.version}`));
@@ -558,7 +562,9 @@ function planCard(plan, gameId, onInstall) {
     reason.hidden = !selected.installBlockReason;
   };
 
-  if (plan.viable) {
+  if (plan.afterForceCleanup && plan.viable) {
+    head.append(...freshInstallControls(context, plan));
+  } else if (plan.viable) {
     install = el('button', 'primary install', t('ui.plan.install', undefined, 'Install'));
     install.addEventListener('click', () => {
       if (mutationBlocked() || selected.installBlockReason) return;
@@ -568,8 +574,10 @@ function planCard(plan, gameId, onInstall) {
   } else {
     head.append(el('span', 'pill err install', t('ui.plan.blocked', undefined, 'blocked')));
   }
-  head.append(reason);
-  updateSelection();
+  if (!plan.afterForceCleanup) {
+    head.append(reason);
+    updateSelection();
+  }
   card.append(head);
 
   const details = [];
@@ -583,7 +591,7 @@ function planCard(plan, gameId, onInstall) {
   }
   card.append(el('div', 'plan-sub', details.join('  ·  ')));
 
-  if (plan.fontBundle) {
+  if (plan.fontBundle && !plan.afterForceCleanup) {
     const label = el('label', 'font-choice');
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
@@ -622,7 +630,7 @@ export function renderPlans(panel, ctx, refresh, onInstall, onUninstall) {
   } else {
     for (const plan of ctx.plans) {
       const gameId = ctx.profile.id;
-      panel.append(planCard(plan, gameId, (selectedPlan) => onInstall(gameId, selectedPlan)));
+      panel.append(planCard(plan, ctx, (selectedPlan) => onInstall(gameId, selectedPlan)));
     }
   }
 

@@ -3,6 +3,27 @@ export function hasTranslatorMaintenance(context) {
   return context?.profile?.engineId === 'unity' && context?.translatorMaintenance?.supported === true;
 }
 
+export function canReviewCompletedCleanup(context, operation) {
+  return hasTranslatorMaintenance(context) && operation?.gameId === context.profile.id &&
+    operation.kind === 'force-remove-translator' && operation.outcome?.status === 'success' &&
+    operation.outcome.mutationStatus === 'committed' && operation.outcome.refreshStatus === 'complete';
+}
+
+export function captureFreshInstall(context, preview, requestedPlan) {
+  if (!hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
+      preview?.scope !== 'fresh' || !preview.supported || !preview.canInstallFresh ||
+      !preview.previewId || !preview.targetVersion || !preview.variantId) return null;
+  if (requestedPlan && (requestedPlan.variantId !== preview.variantId || requestedPlan.version !== preview.targetVersion)) return null;
+  if (!Array.isArray(preview.replacements) || preview.replacements.some((file) => !file || typeof file.path !== 'string' ||
+      !file.path || !Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f\d]{64}$/i.test(file.sha256))) return null;
+  return {
+    gameId: context.profile.id, kind: 'install-after-cleanup', planId: preview.previewId,
+    detailPreviewId: context.translatorMaintenance.previewId,
+    targetVersion: preview.targetVersion, variantId: preview.variantId,
+    replacements: preview.replacements.map(({ path, size, sha256 }) => ({ path, size, sha256 })),
+  };
+}
+
 export function translatorMaintenancePresentation(context, blocked = false) {
   const preview = context?.translatorMaintenance;
   const supported = hasTranslatorMaintenance(context);
