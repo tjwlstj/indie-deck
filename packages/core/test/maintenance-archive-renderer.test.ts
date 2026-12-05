@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   canConfirmTranslatorMaintenance, canReviewCompletedCleanup, captureFreshInstall, captureTranslatorMaintenance,
-  hasTranslatorMaintenance, translatorMaintenancePresentation,
+  freshConflictReviewId, hasTranslatorMaintenance, translatorMaintenancePresentation,
 } from '../../desktop/renderer/maintenance-model.js';
 import {
   archiveCandidatePresentation, archiveRecordForGame, isArchiveActive,
@@ -122,8 +122,45 @@ test('fresh installation uses its own reviewed build and rejects a stale detail 
   assert.notEqual(reviewed?.replacements[0].path, old.path);
 });
 
+test('only a stopped fresh install with a main-issued retry id offers conflict review for the same game', () => {
+  const detail = context();
+  const outcome = { status: 'failed', mutationStatus: 'rolled-back', refreshStatus: 'complete', result: { conflictReviewId: 'opaque-attempt' } };
+  const op = { gameId: detail.profile.id, kind: 'install-after-cleanup', outcome };
+  assert.equal(freshConflictReviewId(detail, op), 'opaque-attempt');
+  assert.equal(freshConflictReviewId(detail, { ...op, gameId: 'game-b' }), null);
+  assert.equal(freshConflictReviewId(detail, { ...op, kind: 'force-install-after-cleanup' }), null);
+  for (const changes of [{ status: 'success' }, { mutationStatus: 'partial' }, { refreshStatus: 'failed' },
+    { result: { error: 'ui.maintenance.reason.freshConflict' } }, { result: { conflictReviewId: '' } }]) {
+    assert.equal(freshConflictReviewId(detail, { ...op, outcome: { ...outcome, ...changes } }), null);
+  }
+});
+
+test('force install requires a separate reviewed capability with the exact files shown in the confirmation', () => {
+  const detail = context();
+  const original = { path: 'BepInEx/plugins/XUnity.Common/MonoMod.Utils.dll', size: 42, sha256: 'a'.repeat(64) };
+  const review = { scope: 'fresh-conflicts', previewId: 'opaque-conflicts', supported: true, canInstallFresh: true,
+    targetVersion: '5.6.1', variantId: 'bepinex', replacements: [original] };
+  assert.equal(captureFreshInstall(detail, review), null);
+  for (const changes of [{ scope: 'fresh' }, { previewId: '' }, { canInstallFresh: false }, { replacements: [] },
+    { replacements: [{ ...original, sha256: '' }] }]) {
+    assert.equal(captureFreshInstall(detail, { ...review, ...changes }, undefined, 'fresh-conflicts'), null);
+  }
+  const approved = captureFreshInstall(detail, review, undefined, 'fresh-conflicts');
+  assert.equal(approved.kind, 'force-install-after-cleanup');
+  assert.equal(approved.replacesLoaderFiles, false);
+  const withLoader = captureFreshInstall(detail, { ...review, replacements: [original,
+    { path: 'doorstop_config.ini', size: 12, sha256: 'b'.repeat(64), component: 'loader' }] }, undefined, 'fresh-conflicts');
+  assert.equal(withLoader.replacesLoaderFiles, true);
+  assert.equal(approved.planId, review.previewId);
+  assert.deepEqual(approved.replacements, [original]);
+  original.path = 'different.dll';
+  assert.notEqual(approved.replacements[0].path, original.path);
+  assert.equal(canConfirmTranslatorMaintenance({ selected: detail.profile.id, detail }, approved), true);
+  assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-b', detail }, approved), false);
+});
+
 test('translator cleanup kinds use existing operation correlation and keep terminal post-state on reload', () => {
-  for (const kind of ['remove-translator', 'reinstall-translator', 'force-remove-translator', 'install-after-cleanup']) {
+  for (const kind of ['remove-translator', 'reinstall-translator', 'force-remove-translator', 'install-after-cleanup', 'force-install-after-cleanup']) {
     const operation = createProvisionalOperation({ requestId: 'request', gameId: 'game-a', kind, planId: 'opaque' });
     const progress = reduceOperationProgress(operation, { requestId: 'request', operationId: 'job', gameId: 'game-a', kind, sequence: 1, phase: 'backup' });
     assert.equal(progress.kind, kind);

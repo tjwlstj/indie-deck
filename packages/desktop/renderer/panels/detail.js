@@ -15,7 +15,7 @@ import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
 import { freshInstallControls, openOptionComparisonDialog } from './maintenance.js';
-import { canReviewCompletedCleanup } from '../maintenance-model.js';
+import { canReviewCompletedCleanup, freshConflictReviewId } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
 // choice by game/build identity instead, so progress renders do not reset it.
@@ -44,7 +44,7 @@ function terminalText(operation) {
       return t('ui.operation.refreshFailed', undefined, 'The file operation finished, but the latest state could not be loaded.');
     }
     if (operation.kind === 'force-remove-translator') return t('ui.maintenance.forceComplete', undefined, 'Manual translator cleanup complete');
-    if (operation.kind === 'install-after-cleanup') return t('ui.maintenance.freshComplete');
+    if (operation.kind === 'install-after-cleanup' || operation.kind === 'force-install-after-cleanup') return t('ui.maintenance.freshComplete');
     return operation.kind === 'remove-translator'
       ? t('ui.maintenance.removeComplete', undefined, 'Existing translator cleanup complete')
       : operation.kind === 'reinstall-translator'
@@ -184,7 +184,11 @@ export function operationCard(operation, context) {
     for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   }
   const backup = outcome?.result?.backupDirectory ?? outcome?.result?.quarantine ?? outcome?.result?.backupPath ?? outcome?.result?.backup;
-  if (typeof backup === 'string' && backup) card.append(el('p', 'operation-backup', t('ui.maintenance.backupLocation', { path: backup }, 'Cleanup backup: {path}')));
+  if (typeof backup === 'string' && backup) {
+    const label = operation.kind === 'force-install-after-cleanup' || operation.kind === 'install-after-cleanup'
+      ? 'ui.maintenance.replacementBackup' : 'ui.maintenance.backupLocation';
+    card.append(el('p', 'operation-backup', t(label, { path: backup })));
+  }
   if (operation.kind === 'force-remove-translator' && typeof backup === 'string' && outcome.status === 'success') {
     card.append(el('p', 'maintenance-help operation-restore-note', t('ui.maintenance.forceRestore', undefined, 'To restore, close the game and copy the files from the backup’s files folder to the same paths in the game folder.')));
   }
@@ -210,6 +214,8 @@ export function operationCard(operation, context) {
   if (outcome) {
     const actions = el('div', 'operation-terminal-actions');
     if (canReviewCompletedCleanup(context, operation)) actions.append(...freshInstallControls(context));
+    const conflictReviewId = freshConflictReviewId(context, operation);
+    if (conflictReviewId) actions.append(...freshInstallControls(context, { conflictReviewId }));
     if (outcome.refreshStatus === 'failed') {
       const retry = el(
         'button',
@@ -563,7 +569,7 @@ function planCard(plan, context, onInstall) {
   };
 
   if (plan.afterForceCleanup && plan.viable) {
-    head.append(...freshInstallControls(context, plan));
+    head.append(...freshInstallControls(context, { plan }));
   } else if (plan.viable) {
     install = el('button', 'primary install', t('ui.plan.install', undefined, 'Install'));
     install.addEventListener('click', () => {

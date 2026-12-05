@@ -206,6 +206,7 @@ try {
     '[smoke] old/current options',
     '[smoke] nested manual plugin',
     '[smoke] fresh translator install after forced cleanup',
+    '[smoke] fresh install conflict → review/cancel',
     '[smoke] targeted translation settings repair',
     '[smoke] live installation log retained',
     '[smoke] mocked security gates',

@@ -214,16 +214,26 @@ test('Unity cleanup uses opaque cached previews and never promotes ordinary inst
   assert.match(main, /requireTranslatorMaintenance\(request\.gameId, request\.planId\)/);
   assert.match(main, /previewTranslatorMaintenance\(registry, profile, options\)/);
   assert.match(main, /runTranslatorMaintenance\(translatorMaintenance/);
-  assert.match(main, /input\.kind === 'remove-translator' \|\| input\.kind === 'reinstall-translator'/);
+  assert.match(main, /const translatorKind = isTranslatorOperation\(input\.kind\)/);
   assert.match(preload, /previewForce: \(gameId\) => call\('maintenance:previewForce', gameId\)/);
   const forceHandler = main.slice(main.indexOf("handle('maintenance:previewForce'"), main.indexOf("handle('maintenance:start'"));
   assert.match(forceHandler, /requireDetectedGame\(gameId\)/);
   assert.match(forceHandler, /previewTranslatorMaintenance\(registry, profile, \{\}, 'force'\)/);
-  assert.match(main, /request\.kind === 'install-after-cleanup' \? 'fresh' : request\.kind === 'force-remove-translator' \? 'force' : 'standard'/);
+  assert.match(main, /'install-after-cleanup': \{ scope: 'fresh', mode: 'fresh-install' \}/);
+  assert.match(main, /'force-install-after-cleanup': \{ scope: 'fresh-conflicts', mode: 'force-fresh-install' \}/);
   assert.match(main, /translatorMaintenance\.scope !== scope/);
   const publicPreview = main.slice(main.indexOf('function cacheTranslatorMaintenance'), main.indexOf('function requireTranslatorMaintenance'));
   assert.doesNotMatch(publicPreview, /\.\.\.preview|context:|plan: preview/);
   assert.match(main, /request\.kind === 'install' \? installBlockReason/);
+});
+
+test('force-install review is bound to the conflicting plan and scans the package before showing any paths', () => {
+  const handler = main.slice(main.indexOf("handle('maintenance:previewFreshConflicts'"), main.indexOf("handle('maintenance:start'"));
+  assert.match(handler, /requireTranslatorMaintenance\(gameId, conflictReviewId\)/);
+  assert.match(handler, /previous\.scope !== 'fresh' \|\| !reviewableFreshConflicts\.has\(previous\)/);
+  assert.match(handler, /const \{ variantId, version \} = previous\.context\.plan/);
+  assert.match(handler, /security\.scanBeforeUse\(asset\.path, undefined, asset\.sha256\)/);
+  assert.match(preload, /previewFreshConflicts: \(gameId, conflictReviewId\) => call\('maintenance:previewFreshConflicts', gameId, conflictReviewId\)/);
 });
 
 test('game archive import can select paths only through the OS picker and cannot name destinations', () => {

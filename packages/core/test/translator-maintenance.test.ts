@@ -10,7 +10,7 @@ import { extractZip, readZipEntries } from '../src/install/unzip.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import type { InstallReceipt } from '../src/types.ts';
 import { legacyFreshReplacements } from '../../desktop/src/legacy-fresh-replacements.ts';
-import { hasCommittedForceCleanup, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from '../../desktop/src/translator-maintenance.ts';
+import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from '../../desktop/src/translator-maintenance.ts';
 import { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
 
 const reg = loadRegistry();
@@ -935,7 +935,7 @@ test('fresh install rejects an incompatible shared DLL without changing or claim
   const preview = await freshPreview(profile.path);
   assert.equal(preview.freshInstallEligible, true, 'compatibility with existing shared DLL bytes requires the chosen archive');
   await assert.rejects(withDownload(preview, freshPackage(), () => runTranslatorMaintenance(preview, 'fresh-install', cache('fresh-conflict'))),
-    { message: 'ui.maintenance.reason.freshConflict', params: { path: COMMON } });
+    { message: 'ui.maintenance.reason.freshConflict', params: { path: COMMON }, canReviewConflicts: true });
   assert.deepEqual(bytes(profile.path, COMMON), before);
   assert.equal(bytes(profile.path, CONFIG).toString(), USER_CONFIG);
   for (const rel of [PLUGIN, RECEIPT]) assert.equal(fs.existsSync(path.join(profile.path, rel)), false);
@@ -1021,7 +1021,7 @@ test('fresh install with a missing loader preserves a conflicting game-local pro
   fs.writeFileSync(path.join(profile.path, 'winhttp.dll'), 'proxy used by another tool');
   await assert.rejects(withDownload(preview, { translator: freshPackage(), loader },
     () => runTranslatorMaintenance(preview, 'fresh-install', cache('fresh-host-conflict'))),
-    { message: 'ui.maintenance.reason.freshConflict', params: { path: 'winhttp.dll' } });
+    { message: 'ui.maintenance.reason.freshConflict', params: { path: 'winhttp.dll' }, canReviewConflicts: true });
   assert.equal(bytes(profile.path, 'winhttp.dll').toString(), 'proxy used by another tool');
   assert.equal(bytes(profile.path, CONFIG).toString(), USER_CONFIG);
   for (const rel of [LOADER, PLUGIN, RECEIPT, '.indiedeck/receipts/loader-bepinex5.json']) {
@@ -1059,6 +1059,186 @@ test('fresh install rolls back both packages when the second receipt cannot be p
   assert.deepEqual(bytes(profile.path, COMMON), dllWithVersion('5.6.1'));
   assert.equal(bytes(profile.path, CONFIG).toString(), USER_CONFIG);
   assert.deepEqual(fs.readFileSync(path.join(cleanup.backupDirectory, 'files', PLUGIN)), dllWithVersion('5.5.2'));
+});
+
+test('fresh conflict review scans both packages and force install backs up precisely the approved loader and translator files', async () => {
+  const profile = game('conflict-pair', { [COMMON]: 'custom shared library', 'winhttp.dll': 'custom game proxy',
+    'doorstop_config.ini': 'custom loader bootstrap configuration' });
+  const root = profile.path;
+  fs.unlinkSync(path.join(root, LOADER));
+  const cleanup = await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  const payload = { translator: freshPackage(), loader: zip(FRESH_LOADER_FILES) };
+  const expected = [
+    { path: COMMON, component: 'translator', original: 'custom shared library', replacement: dllWithVersion('5.6.1') },
+    { path: 'winhttp.dll', component: 'loader', original: 'custom game proxy', replacement: Buffer.from(FRESH_LOADER_FILES['winhttp.dll']) },
+    { path: 'doorstop_config.ini', component: 'loader', original: 'custom loader bootstrap configuration', replacement: Buffer.from(FRESH_LOADER_FILES['doorstop_config.ini']) },
+  ];
+  const scans = new Set<string>();
+  const options = { ...cache('conflict-pair'), beforeUseAsset: async (asset: { sha256: string }) => { scans.add(asset.sha256); } };
+  const review = await withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, options));
+  assert.equal(review.scope, 'fresh-conflicts');
+  assert.equal(review.freshInstallEligible, true, review.freshBlockReasonKey);
+  assert.deepEqual([...scans].sort(), [sha256(payload.loader), sha256(payload.translator)].sort());
+  assert.deepEqual(review.replacements.map((file) => file.path).sort(), expected.map((file) => file.path).sort());
+  for (const file of expected) {
+    const candidate = review.replacements.find((entry) => entry.path === file.path)!;
+    assert.equal(candidate.component, file.component);
+    assert.equal(candidate.sha256, sha256(file.original));
+    assert.equal(candidate.nextSha256, sha256(file.replacement));
+    assert.equal(bytes(root, file.path).toString(), file.original);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(root, '.indiedeck/backups')), [path.basename(cleanup.backupDirectory)]);
+  await assert.rejects(runTranslatorMaintenance(normal, 'force-fresh-install'));
+  await assert.rejects(runTranslatorMaintenance(review, 'fresh-install'));
+  scans.clear();
+  const result = await withDownload(normal, payload, () => runTranslatorMaintenance(review, 'force-fresh-install', options));
+  assert.equal(result.mutationStatus, 'committed');
+  assert.deepEqual([...scans].sort(), [sha256(payload.loader), sha256(payload.translator)].sort());
+  assert.equal(result.receipts.length, 2);
+  for (const file of expected) {
+    const entry = result.receipts.find((receipt) => receipt.kind === file.component)?.entries.find((item) => item.path === file.path);
+    assert.ok(entry);
+    assert.equal(entry.operation, 'modify');
+    assert.equal(entry.backupSha256, sha256(file.original));
+    assert.equal(bytes(root, entry.backup!).toString(), file.original);
+    assert.deepEqual(bytes(root, file.path), file.replacement);
+  }
+  for (const kind of ['translator', 'loader']) {
+    await uninstallReceipt(result.receipts.find((receipt) => receipt.kind === kind)!, { root });
+  }
+  for (const file of expected) assert.equal(bytes(root, file.path).toString(), file.original);
+  assert.equal(bytes(root, CONFIG).toString(), USER_CONFIG);
+  assert.equal(bytes(root, TRANSLATION).toString(), 'hello=안녕');
+  assert.equal(bytes(root, OTHER).toString(), 'another user-owned mod');
+  assert.deepEqual(fs.readFileSync(path.join(cleanup.backupDirectory, 'files', PLUGIN)), dllWithVersion('5.5.2'));
+  for (const rel of [LOADER, PLUGIN, RECEIPT, '.indiedeck/receipts/loader-bepinex5.json']) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
+});
+
+test('fresh conflict approval expires after the destination, its ownership or the package changes', async () => {
+  for (const change of ['destination', 'owner', 'package']) {
+    const profile = game('conflict-stale-' + change, { [COMMON]: 'old manual dependency' });
+    const root = profile.path;
+    const cleanup = await forceCleanup(profile);
+    const normal = await freshPreview(root);
+    const payload = freshPackage();
+    const review = await withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, cache('review-' + change)));
+    assert.equal(review.replacements.length, 1);
+    if (change === 'destination') fs.writeFileSync(path.join(root, COMMON), 'changed since review');
+    if (change === 'owner') writeReceiptFile(root, { kind: 'mod', componentId: 'shared-owner', entries: createEntries(root, [COMMON]) });
+    const next = change === 'package' ? freshPackage({ [COMMON]: 'different registered archive bytes' }) : payload;
+    await assert.rejects(withDownload(normal, next, () => runTranslatorMaintenance(review, 'force-fresh-install', cache('apply-' + change))));
+    assert.deepEqual(fs.readdirSync(path.join(root, '.indiedeck/backups')), [path.basename(cleanup.backupDirectory)]);
+    assert.equal(bytes(root, COMMON).toString(), change === 'destination' ? 'changed since review' : 'old manual dependency');
+    if (change === 'owner') {
+      await assert.rejects(withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, cache('claimed-review'))),
+        { message: 'ui.maintenance.reason.freshProtectedConflict', params: { path: COMMON } });
+    }
+    for (const rel of [PLUGIN, RECEIPT]) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
+  }
+});
+
+test('fresh conflict review rejects a failed security scan or a package attempting to supply translator settings', async () => {
+  const profile = game('conflict-protected', { [CONFIG]: 'private user settings' });
+  const root = profile.path;
+  fs.unlinkSync(path.join(root, LOADER));
+  const cleanup = await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  const payload = { translator: freshPackage(), loader: zip(FRESH_LOADER_FILES) };
+  const before = bytes(root, COMMON);
+  await assert.rejects(withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, {
+    ...cache('blocked-scan'), beforeUseAsset: async () => { throw new Error('ui.security.block.notChecked'); },
+  })), /ui.security.block.notChecked/);
+  const unexpectedConfig = { ...payload, translator: freshPackage({ [CONFIG]: 'unwanted settings' }) };
+  await assert.rejects(withDownload(normal, unexpectedConfig, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, cache('protected-config'))),
+    /ui\.maintenance\.reason\.archive/);
+  assert.equal(bytes(root, CONFIG).toString(), 'private user settings');
+  assert.deepEqual(bytes(root, COMMON), before);
+  assert.deepEqual(fs.readdirSync(path.join(root, '.indiedeck/backups')), [path.basename(cleanup.backupDirectory)]);
+});
+
+test('fresh force install requires an intact cleanup record and a still-differing file', async () => {
+  const profile = game('conflict-cleanup-witness');
+  const root = profile.path;
+  const cleanup = await forceCleanup(profile);
+  const payload = freshPackage();
+  const options = cache('cleanup-witness');
+  fs.writeFileSync(path.join(root, COMMON), dllWithVersion('5.6.1'));
+  const current = await freshPreview(root);
+  await assert.rejects(withDownload(current, payload, () => previewFreshConflicts(reg, current.context.profile, current.context.options, options)),
+    /ui\.maintenance\.reason\.freshNoConflicts/);
+  fs.writeFileSync(path.join(root, COMMON), 'opposite contents');
+  fs.writeFileSync(path.join(cleanup.backupDirectory, 'files', PLUGIN), 'incomplete original');
+  const withoutWitness = await freshPreview(root);
+  await assert.rejects(withDownload(withoutWitness, payload, () => runTranslatorMaintenance(withoutWitness, 'fresh-install', options)),
+    (error: unknown) => error instanceof Error && error.message === 'ui.maintenance.reason.freshConflict' &&
+      !(error as { canReviewConflicts?: boolean }).canReviewConflicts);
+  await assert.rejects(withDownload(withoutWitness, payload, () => previewFreshConflicts(reg, withoutWitness.context.profile, withoutWitness.context.options, options)));
+  assert.equal(bytes(root, COMMON).toString(), 'opposite contents');
+  assert.deepEqual(fs.readdirSync(path.join(root, '.indiedeck/backups')), [path.basename(cleanup.backupDirectory)]);
+});
+
+test('fresh force install keeps all payloads original when the automatic backup cannot be completed', async () => {
+  const profile = game('conflict-backup-fault', { [COMMON]: 'manually built library' });
+  const root = profile.path;
+  await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  const payload = freshPackage();
+  const options = cache('conflict-backup-fault');
+  const review = await withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, options));
+  const open = fsp.open;
+  let attempted = false;
+  fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+    if (args[1] === 'wx' && String(args[0]).endsWith(path.join('files', COMMON))) {
+      attempted = true;
+      throw new Error('fixture storage full');
+    }
+    return open(...args);
+  }) as typeof fsp.open;
+  try {
+    await assert.rejects(withDownload(normal, payload, () => runTranslatorMaintenance(review, 'force-fresh-install', options)),
+      (error: unknown) => {
+        const { maintenanceResult: result } = error as { maintenanceResult: { failedStep: string; filesWritten: string[] } };
+        assert.equal(result.failedStep, 'backup');
+        assert.deepEqual(result.filesWritten, []);
+        return true;
+      });
+  } finally { fsp.open = open; }
+  assert.ok(attempted);
+  assert.equal(bytes(root, COMMON).toString(), 'manually built library');
+  for (const rel of [PLUGIN, FRESH_ENDPOINT, RECEIPT]) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
+});
+
+test('fresh force install restores the reviewed files when receipt writing fails', async () => {
+  const profile = game('conflict-fault', { [COMMON]: 'unidentified shared library' });
+  const root = profile.path;
+  await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  const payload = freshPackage();
+  const review = await withDownload(normal, payload, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, cache('conflict-fault')));
+  const open = fsp.open;
+  let installedBeforeFailure = false;
+  fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+    if (args[0] === path.join(root, RECEIPT) && args[1] === 'wx') {
+      installedBeforeFailure = bytes(root, COMMON).equals(dllWithVersion('5.6.1'));
+      throw new Error('fixture receipt write failed');
+    }
+    return open(...args);
+  }) as typeof fsp.open;
+  try {
+    await assert.rejects(withDownload(normal, payload, () => runTranslatorMaintenance(review, 'force-fresh-install', cache('conflict-fault'))),
+      (error: unknown) => {
+        const { maintenanceResult: result } = error as { maintenanceResult: { mutationStatus: string; rollbackStatus: string; backupDirectory: string } };
+        assert.equal(result.mutationStatus, 'rolled-back');
+        assert.equal(result.rollbackStatus, 'complete');
+        assert.equal(fs.readFileSync(path.join(result.backupDirectory, 'files', COMMON), 'utf8'), 'unidentified shared library');
+        return true;
+      });
+  } finally { fsp.open = open; }
+  assert.ok(installedBeforeFailure);
+  assert.equal(bytes(root, COMMON).toString(), 'unidentified shared library');
+  assert.equal(bytes(root, CONFIG).toString(), USER_CONFIG);
+  for (const rel of [PLUGIN, FRESH_ENDPOINT, RECEIPT]) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
 });
 
 test('fresh install does not claim or roll back a newly installed path replaced by another writer with identical bytes', async () => {
@@ -1106,20 +1286,25 @@ test('fresh install rechecks reused files after publishing receipts and retains 
   for (const rel of [PLUGIN, BEPINEX_ENTRY, FRESH_ENDPOINT, RECEIPT]) assert.equal(fs.existsSync(path.join(profile.path, rel)), false, rel);
 });
 
-test('fresh install upgrades the full official 5.5.2 BepInEx package and restores its exact post-cleanup files', {
+const officialPackageFixture = {
   skip: process.env.INDIEDECK_XUNITY_FIXTURE_DIR ? false : 'Set INDIEDECK_XUNITY_FIXTURE_DIR to a folder containing the upstream 5.5.2 and 5.6.1 BepInEx ZIPs.',
-}, async () => {
-  const folder = process.env.INDIEDECK_XUNITY_FIXTURE_DIR!;
-  const archive = (version: string, expected: string) => {
-    const file = path.join(folder, `XUnity.AutoTranslator-BepInEx-${version}.zip`);
-    const stat = fs.lstatSync(file);
-    assert.ok(stat.isFile() && stat.size < 2 * 1024 * 1024);
-    const buffer = fs.readFileSync(file);
-    assert.equal(sha256(buffer), expected, file);
-    return { file, buffer, sha256: expected };
+};
+function officialBepinexArchive(version: '5.5.2' | '5.6.1') {
+  const pinned = {
+    '5.5.2': '5a84fa677b0d8b95ab34c709c20134f888f201cfa5c746925383e287a677a300',
+    '5.6.1': 'fbb7d1bbe2c7cc168da6dccbc500fb74786a85a548f52495c8a1592ac46407f5',
   };
-  const old = archive('5.5.2', '5a84fa677b0d8b95ab34c709c20134f888f201cfa5c746925383e287a677a300');
-  const target = archive('5.6.1', 'fbb7d1bbe2c7cc168da6dccbc500fb74786a85a548f52495c8a1592ac46407f5');
+  const file = path.join(process.env.INDIEDECK_XUNITY_FIXTURE_DIR!, `XUnity.AutoTranslator-BepInEx-${version}.zip`);
+  const stat = fs.lstatSync(file);
+  assert.ok(stat.isFile() && stat.size < 2 * 1024 * 1024);
+  const buffer = fs.readFileSync(file);
+  assert.equal(sha256(buffer), pinned[version], file);
+  return { file, buffer, sha256: pinned[version] };
+}
+
+test('fresh install upgrades the full official 5.5.2 BepInEx package and restores its exact post-cleanup files', officialPackageFixture, async () => {
+  const old = officialBepinexArchive('5.5.2');
+  const target = officialBepinexArchive('5.6.1');
   const profile = game('fresh-official-upgrade');
   for (const rel of [PLUGIN, COMMON]) fs.unlinkSync(path.join(profile.path, rel));
   await extractZip(old.file, profile.path, { expectedSha256: old.sha256 });
@@ -1164,4 +1349,42 @@ test('fresh install upgrades the full official 5.5.2 BepInEx package and restore
       });
   } finally { fsp.open = open; }
   verifyRestored();
+});
+
+test('fresh force install restores a customized DLL alongside six official residual DLLs from the 5.5.2 package', officialPackageFixture, async () => {
+  const old = officialBepinexArchive('5.5.2');
+  const target = officialBepinexArchive('5.6.1');
+  const profile = game('conflict-official');
+  const root = profile.path;
+  for (const rel of [PLUGIN, COMMON]) fs.unlinkSync(path.join(root, rel));
+  await extractZip(old.file, root, { expectedSha256: old.sha256 });
+  const custom = Buffer.concat([bytes(root, COMMON), Buffer.from('user-specific changes')]);
+  fs.writeFileSync(path.join(root, COMMON), custom);
+  await forceCleanup(profile);
+  const normal = await freshPreview(root);
+  assert.equal(normal.replacements.length, 6);
+  assert.ok(!normal.replacements.some((file) => file.path === COMMON));
+  const options = cache('conflict-official');
+  await assert.rejects(withDownload(normal, target.buffer, () => runTranslatorMaintenance(normal, 'fresh-install', options)),
+    { message: 'ui.maintenance.reason.freshConflict', params: { path: COMMON }, canReviewConflicts: true });
+  const review = await withDownload(normal, target.buffer, () => previewFreshConflicts(reg, normal.context.profile, normal.context.options, options));
+  assert.deepEqual(review.replacements.map((file) => file.path).sort(), [...normal.replacements.map((file) => file.path), COMMON].sort());
+  const originals = new Map(review.replacements.map((file) => [file.path, bytes(root, file.path)]));
+  const result = await withDownload(normal, target.buffer, () => runTranslatorMaintenance(review, 'force-fresh-install', options));
+  assert.equal(result.mutationStatus, 'committed');
+  assert.equal(result.receipts.length, 1);
+  const receipt = result.receipts[0]!;
+  for (const [rel, original] of originals) {
+    const entry = receipt.entries.find((item) => item.path === rel)!;
+    assert.equal(entry.operation, 'modify');
+    assert.equal(entry.backupSha256, sha256(original));
+    assert.deepEqual(bytes(root, entry.backup!), original);
+    assert.equal(sha256(bytes(root, rel)), review.replacements.find((file) => file.path === rel)?.nextSha256);
+  }
+  await uninstallReceipt(receipt, { root });
+  for (const [rel, original] of originals) assert.deepEqual(bytes(root, rel), original);
+  assert.deepEqual(bytes(root, COMMON), custom);
+  assert.equal(bytes(root, CONFIG).toString(), USER_CONFIG);
+  assert.equal(bytes(root, TRANSLATION).toString(), 'hello=안녕');
+  for (const rel of [PLUGIN, RECEIPT]) assert.ok(!fs.existsSync(path.join(root, rel)), rel);
 });

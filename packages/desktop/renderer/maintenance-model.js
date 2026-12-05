@@ -9,17 +9,29 @@ export function canReviewCompletedCleanup(context, operation) {
     operation.outcome.mutationStatus === 'committed' && operation.outcome.refreshStatus === 'complete';
 }
 
-export function captureFreshInstall(context, preview, requestedPlan) {
+export function freshConflictReviewId(context, operation) {
+  const outcome = operation?.outcome;
+  const id = outcome?.result?.conflictReviewId;
+  return hasTranslatorMaintenance(context) && operation?.gameId === context.profile.id &&
+    operation.kind === 'install-after-cleanup' && outcome?.status === 'failed' &&
+    outcome.mutationStatus === 'rolled-back' && outcome.refreshStatus === 'complete' &&
+    typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+export function captureFreshInstall(context, preview, requestedPlan, scope = 'fresh') {
   if (!hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
-      preview?.scope !== 'fresh' || !preview.supported || !preview.canInstallFresh ||
+      !['fresh', 'fresh-conflicts'].includes(scope) || preview?.scope !== scope || !preview.supported || !preview.canInstallFresh ||
       !preview.previewId || !preview.targetVersion || !preview.variantId) return null;
   if (requestedPlan && (requestedPlan.variantId !== preview.variantId || requestedPlan.version !== preview.targetVersion)) return null;
   if (!Array.isArray(preview.replacements) || preview.replacements.some((file) => !file || typeof file.path !== 'string' ||
       !file.path || !Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f\d]{64}$/i.test(file.sha256))) return null;
+  const force = scope === 'fresh-conflicts';
+  if (force && !preview.replacements.length) return null;
   return {
-    gameId: context.profile.id, kind: 'install-after-cleanup', planId: preview.previewId,
+    gameId: context.profile.id, kind: force ? 'force-install-after-cleanup' : 'install-after-cleanup', planId: preview.previewId,
     detailPreviewId: context.translatorMaintenance.previewId,
     targetVersion: preview.targetVersion, variantId: preview.variantId,
+    replacesLoaderFiles: force && preview.replacements.some((file) => file.component === 'loader'),
     replacements: preview.replacements.map(({ path, size, sha256 }) => ({ path, size, sha256 })),
   };
 }

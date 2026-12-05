@@ -67,7 +67,7 @@ import { OperationManager, type OperationRequest, type OperationResult, type Pro
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
 import { fontWriteBlockKey } from './font-guard.ts';
 import { getMToolStatus, isMToolGame, mtoolLaunchSpec, getMToolGameExecutable, type MToolStatus } from './mtool.ts';
-import { hasCommittedForceCleanup, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
+import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
 import { inspectGameArchive, listGameArchives, type GameArchiveInspection, type GameArchiveRecord } from './game-archives.ts';
 import { installGameArchiveVersion, listGameInstallations, setActiveGameInstallation, recoverGameInstallations } from './game-installations.ts';
 import { createLauncherUpdateController, LAUNCHER_RELEASE_URL } from './launcher-updates.ts';
@@ -237,6 +237,17 @@ const gamePathsById = new Map<string, string>();
 const plansById = new Map<string, TranslatorPlan>();
 const planOptionsById = new Map<string, FontResolveOptions>();
 const translatorMaintenanceById = new Map<string, { gameId: string; path: string; preview: TranslatorMaintenancePreview }>();
+const reviewableFreshConflicts = new WeakSet<TranslatorMaintenancePreview>();
+const translatorOperations = {
+  'remove-translator': { scope: 'standard', mode: 'remove' },
+  'reinstall-translator': { scope: 'standard', mode: 'reinstall' },
+  'force-remove-translator': { scope: 'force', mode: 'force-remove' },
+  'install-after-cleanup': { scope: 'fresh', mode: 'fresh-install' },
+  'force-install-after-cleanup': { scope: 'fresh-conflicts', mode: 'force-fresh-install' },
+} as const;
+function isTranslatorOperation(kind: OperationRequest['kind']): kind is keyof typeof translatorOperations {
+  return Object.hasOwn(translatorOperations, kind);
+}
 const optionComparisonsByPreview = new WeakMap<TranslatorMaintenancePreview, TranslationConfigComparison>();
 // If saving launcher history fails, the committed game operation still succeeds.
 // Keep a session fallback so its report can be reviewed with a visible notice.
@@ -1174,6 +1185,40 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   })()`, 'fresh installation can be removed');
   if (existsSync(dllPath) || !(await readFile(manualConfig)).equals(manualConfigBytes)) throw new Error('Uninstall discarded preserved configuration.');
   console.log('[smoke] fresh translator install after forced cleanup → redetect → uninstall; original config, mod and quarantine preserved');
+
+  const conflictRel = 'BepInEx/plugins/XUnity.AutoTranslator/Translators/GoogleTranslate.dll';
+  const conflictPath = path.join(gamePath, conflictRel);
+  const customProvider = Buffer.from('manually installed provider with local changes');
+  mkdirSync(path.dirname(conflictPath), { recursive: true });
+  await writeFile(conflictPath, customProvider);
+  await evaluate(`document.querySelector('#detail .translator-fresh-install').click()`);
+  await waitFor(`!!document.querySelector('#translatorFreshInstallConfirm[open] .translator-fresh-confirm')`, 'normal fresh confirmation for conflicting provider');
+  await evaluate(`document.querySelector('.translator-fresh-confirm').click()`);
+  await waitFor(`!!document.querySelector('#detail .translator-review-conflicts:not(:disabled)')`, 'recoverable file conflict offers review');
+  for (const action of ['cancel', 'install']) {
+    await evaluate(`document.querySelector('#detail .translator-review-conflicts').click()`);
+    await waitFor(`document.querySelector('#translatorFreshInstallConfirm[open] .fresh-replacements')?.textContent.includes(${JSON.stringify(conflictRel)})`, 'verified replacement list');
+    if (!(await readFile(conflictPath)).equals(customProvider) || existsSync(dllPath)) throw new Error('Review modified the game before confirmation.');
+    await evaluate(action === 'cancel'
+      ? `document.querySelector('#translatorFreshInstallConfirm .ghost').click()`
+      : `document.querySelector('#translatorFreshInstallConfirm .translator-force-install-confirm').click()`);
+  }
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.operation?.kind === 'force-install-after-cleanup' && state.operation.outcome?.status === 'success'
+      && state.detail.profile.installedTranslators.some(item => item.translatorId === 'xunity-autotranslator');
+  })()`, 'confirmed force install after backup');
+  const conflictBackup = await evaluate<string>(`(async () => (await import('./store.js')).state.operation.outcome.result.backupDirectory)()`);
+  if (!(await readFile(path.join(conflictBackup, 'files', conflictRel))).equals(customProvider) ||
+      (await readFile(conflictPath)).equals(customProvider)) throw new Error('Forced install has incorrect backup or destination.');
+  await evaluate(`document.querySelector('#detail .uninstall').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success' && state.stats.withTranslator === 0;
+  })()`, 'forced installation can be removed');
+  if (!(await readFile(conflictPath)).equals(customProvider) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
+      await readFile(otherMod, 'utf8') !== 'independent mod') throw new Error('Removing forced installation did not restore the reviewed baseline.');
+  console.log('[smoke] fresh install conflict → review/cancel → verified backup and force install → original provider restored');
 
   // A different game keeps the default opt-in and exercises the integrated
   // translator + font plan rather than reusing the standalone path above.
@@ -2237,11 +2282,9 @@ async function runMaintenance(
     report({ phase: 'preflight' });
     const profile = requireDetectedGame(request.gameId);
     validateManagedReceipts(profile.path);
-    if (request.kind === 'remove-translator' || request.kind === 'reinstall-translator' || request.kind === 'force-remove-translator' || request.kind === 'install-after-cleanup') {
+    if (isTranslatorOperation(request.kind)) {
       if (!translatorMaintenance) throw new Error(t('ui.maintenance.reason.stale'));
-      const mode = { 'force-remove-translator': 'force-remove', 'remove-translator': 'remove',
-        'reinstall-translator': 'reinstall', 'install-after-cleanup': 'fresh-install' } as const;
-      const maintained = await runTranslatorMaintenance(translatorMaintenance, mode[request.kind], { onEvent: (event) => report(event),
+      const maintained = await runTranslatorMaintenance(translatorMaintenance, translatorOperations[request.kind].mode, { onEvent: (event) => report(event),
           beforeUseAsset: (asset) => security.scanBeforeUse(asset.path, undefined, asset.sha256).then(() => {}) });
       if (request.kind === 'reinstall-translator' && maintained.mutationStatus === 'committed') {
         const comparison = optionComparisonsByPreview.get(translatorMaintenance);
@@ -2308,7 +2351,7 @@ async function runMaintenance(
       };
     }
   } catch (err) {
-    const error = err as Error & { applyResult?: ApplyResult; maintenanceResult?: Awaited<ReturnType<typeof runTranslatorMaintenance>> };
+    const error = err as Error & { canReviewConflicts?: boolean; applyResult?: ApplyResult; maintenanceResult?: Awaited<ReturnType<typeof runTranslatorMaintenance>> };
     const applied = error.maintenanceResult ?? error.applyResult;
     result = {
       ...result, status: 'failed', error: localiseTaskError(error),
@@ -2317,6 +2360,12 @@ async function runMaintenance(
         rollbackStatus: applied.rollbackStatus, rollbackFailures: applied.rollbackFailures,
       } : {}),
     };
+    if (request.kind === 'install-after-cleanup' && translatorMaintenance && request.planId &&
+        error.message === 'ui.maintenance.reason.freshConflict' && error.canReviewConflicts === true &&
+        result.mutationStatus === 'rolled-back' && result.rollbackStatus === 'not-run') {
+      reviewableFreshConflicts.add(translatorMaintenance);
+      result.result = { ...applied, conflictReviewId: request.planId };
+    }
   }
 
   try {
@@ -2349,7 +2398,7 @@ function handle<T>(channel: string, fn: (...args: never[]) => Promise<T> | T): v
 
 function localiseTaskError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (message === 'ui.maintenance.reason.freshConflict') {
+  if (message === 'ui.maintenance.reason.freshConflict' || message === 'ui.maintenance.reason.freshProtectedConflict') {
     const rel = (error as { params?: { path?: unknown } })?.params?.path;
     return t(message, { path: typeof rel === 'string' ? rel : '?' });
   }
@@ -3024,23 +3073,40 @@ function register(): void {
     return cacheTranslatorMaintenance(gameId, profile, await previewTranslatorMaintenance(registry, profile, options, 'fresh'));
   }));
 
+  handle('maintenance:previewFreshConflicts', (gameId: string, conflictReviewId: string) => {
+    if (pendingMutations > 0 || operations.isActive()) throw new Error(t('ui.operation.busy'));
+    const previous = requireTranslatorMaintenance(gameId, conflictReviewId);
+    if (previous.scope !== 'fresh' || !reviewableFreshConflicts.has(previous) || !previous.context.plan) {
+      throw new Error('ui.maintenance.reason.stale');
+    }
+    const { variantId, version } = previous.context.plan;
+    const options = { ...previous.context.options, variantId, version };
+    return enqueueMutation(async () => {
+      const profile = requireDetectedGame(gameId);
+      const preview = await previewFreshConflicts(registry, profile, options, {
+        beforeUseAsset: (asset) => security.scanBeforeUse(asset.path, undefined, asset.sha256).then(() => {}),
+      });
+      return cacheTranslatorMaintenance(gameId, profile, preview);
+    });
+  });
+
   handle('maintenance:start', (input: OperationRequest) => {
     if (!input || typeof input !== 'object') throw new Error('Malformed operation request.');
     if (pendingMutations > 0 || operations.isActive()) throw new Error(t('ui.operation.busy'));
     requireGamePath(input.gameId);
     if (ownedGames.has(input.gameId)) throw new Error('ui.gaming.error.gameRunning');
-    const translatorKind = input.kind === 'remove-translator' || input.kind === 'reinstall-translator' || input.kind === 'force-remove-translator' || input.kind === 'install-after-cleanup';
+    const translatorKind = isTranslatorOperation(input.kind);
     const request: OperationRequest = {
       requestId: input.requestId, gameId: input.gameId, kind: input.kind,
       ...(input.kind === 'install' || input.kind === 'install-font' || translatorKind ? { planId: input.planId } : {}),
     };
     const plan = request.kind === 'install' || request.kind === 'install-font' ? requirePlan(request.gameId, request.planId) : undefined;
     const translatorMaintenance = translatorKind ? requireTranslatorMaintenance(request.gameId, request.planId) : undefined;
-    if (translatorMaintenance) {
-      const scope = request.kind === 'install-after-cleanup' ? 'fresh' : request.kind === 'force-remove-translator' ? 'force' : 'standard';
+    if (translatorMaintenance && isTranslatorOperation(request.kind)) {
+      const { scope } = translatorOperations[request.kind];
       if (translatorMaintenance.scope !== scope) throw new Error(t('ui.maintenance.reason.stale'));
       const reinstall = request.kind === 'reinstall-translator';
-      const [eligible, reason] = scope === 'fresh' ? [translatorMaintenance.freshInstallEligible, translatorMaintenance.freshBlockReasonKey]
+      const [eligible, reason] = scope === 'fresh' || scope === 'fresh-conflicts' ? [translatorMaintenance.freshInstallEligible, translatorMaintenance.freshBlockReasonKey]
         : reinstall ? [translatorMaintenance.reinstallEligible, translatorMaintenance.reinstallBlockReasonKey]
         : [translatorMaintenance.removeEligible, translatorMaintenance.blockReasonKey];
       if (!eligible) throw new Error(t(reason ?? 'ui.maintenance.reason.stale'));

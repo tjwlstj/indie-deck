@@ -17,9 +17,14 @@ const MAX_FILE = 32 * 1024 * 1024;
 const MAX_ARCHIVE = 128 * 1024 * 1024;
 const KEY = 'ui.maintenance.reason.';
 
-export interface TranslatorMaintenanceFile { path: string; size: number; sha256: string; managed: boolean }
+export interface TranslatorMaintenanceFile {
+  path: string; size: number; sha256: string; managed: boolean;
+  nextSha256?: string; component?: 'loader' | 'translator';
+}
+interface FreshDestination { path: string; nextSha256: string; component: 'loader' | 'translator' }
+interface FreshPackageInventory { archives: string[]; destinations: FreshDestination[] }
 export interface TranslatorMaintenancePreview {
-  scope: 'standard' | 'force' | 'fresh';
+  scope: 'standard' | 'force' | 'fresh' | 'fresh-conflicts';
   supported: boolean;
   eligible: boolean;
   removeEligible: boolean;
@@ -37,10 +42,10 @@ export interface TranslatorMaintenancePreview {
   preservedPaths: string[];
   fingerprint: string;
   /** Main-process authority only. Never accept or reconstruct this from renderer input. */
-  context: { registry: Registry; profile: GameProfile; options: ResolveOptions; receipts: InstallReceipt[]; plan?: TranslatorPlan; fingerprintParts: unknown[] };
+  context: { registry: Registry; profile: GameProfile; options: ResolveOptions; receipts: InstallReceipt[]; plan?: TranslatorPlan; fingerprintParts: unknown[]; conflictInventory?: FreshPackageInventory };
 }
 export interface TranslatorMaintenanceResult {
-  mode: 'remove' | 'reinstall' | 'force-remove' | 'fresh-install';
+  mode: 'remove' | 'reinstall' | 'force-remove' | 'fresh-install' | 'force-fresh-install';
   removed: string[];
   filesWritten: string[];
   backupDirectory: string;
@@ -78,7 +83,12 @@ const extensions = ['dll', 'xml', 'pdb'];
 const key = (value: string): string => value.replace(/\\/g, '/').toLowerCase();
 const digest = (data: Buffer | string): string => crypto.createHash('sha256').update(data).digest('hex');
 const fail = (reason: string): never => { throw new Error(KEY + reason); };
-const conflict = (rel: string): never => { throw Object.assign(new Error(KEY + 'freshConflict'), { params: { path: rel } }); };
+const conflict = (rel: string, canReviewConflicts = false): never => {
+  throw Object.assign(new Error(KEY + 'freshConflict'), { params: { path: rel }, ...(canReviewConflicts ? { canReviewConflicts } : {}) });
+};
+const protectedConflict = (rel: string): never => {
+  throw Object.assign(new Error(KEY + 'freshProtectedConflict'), { params: { path: rel } });
+};
 
 function relative(value: string): string {
   const normal = value.replace(/\\/g, '/');
@@ -448,6 +458,8 @@ export async function previewTranslatorMaintenance(
     context: { registry, profile, options: { ...options, includeFont: false }, receipts: [], fingerprintParts: [] },
   };
   try {
+    // Conflict authority can only be minted by inspecting the complete packages.
+    if (scope === 'fresh-conflicts') fail('stale');
     if (!preview.supported) fail('unsupported');
     const root = path.resolve(profile.path);
     await noLinks(root);
@@ -626,7 +638,7 @@ function boundedZipData(buffer: Buffer): { name: string; data: Buffer }[] {
   return files;
 }
 
-async function downloadPackage(plan: TranslatorPlan, loader: boolean, options: TranslatorMaintenanceOptions) {
+async function downloadPackage(plan: TranslatorPlan, loader: boolean, options: TranslatorMaintenanceOptions, archiveDigest?: (sha: string) => void) {
   const extract = plan.steps.findIndex((step) => step.action === 'extract' && Boolean(step.details?.['loaderId']) === loader);
   const preceding = plan.steps[extract - 1];
   const source = preceding?.action === 'download' ? preceding.source : undefined;
@@ -637,19 +649,20 @@ async function downloadPackage(plan: TranslatorPlan, loader: boolean, options: T
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_ARCHIVE || !download.path.toLowerCase().endsWith('.zip')) fail('archive');
   const buffer = await fsp.readFile(download.path);
   if (digest(buffer) !== download.sha256) fail('archive');
+  archiveDigest?.(download.sha256);
   return boundedZipData(buffer);
 }
 
-async function preparePayload(preview: TranslatorMaintenancePreview, options: TranslatorMaintenanceOptions): Promise<Map<string, Buffer>> {
+async function preparePayload(preview: TranslatorMaintenancePreview, options: TranslatorMaintenanceOptions, archiveDigest?: (sha: string) => void): Promise<Map<string, Buffer>> {
   const plan = preview.context.plan ?? fail('host');
   const payload = new Map<string, Buffer>();
-  for (const { name, data } of await downloadPackage(plan, false, options)) {
+  for (const { name, data } of await downloadPackage(plan, false, options, archiveDigest)) {
     if (!allowedForPlan(name, plan!) || [...payload.keys()].some((prior) => key(prior) === key(name))) fail('archive');
     // The exact allowlist spelling avoids ambiguous case-colliding writes on Windows.
     payload.set((PAYLOAD.get(key(name)) ?? SHARED.get(key(name)))!, data);
   }
   if (![...payload.keys()].some((name) => /XUnity\.AutoTranslator\.Plugin\.(?:Core|MelonMod)\.dll$/i.test(name))) fail('archive');
-  if (preview.scope === 'fresh') {
+  if (preview.scope === 'fresh' || preview.scope === 'fresh-conflicts') {
     const melon = plan.variantId.startsWith('melonmod');
     const coreDir = melon ? 'UserLibs' : BEPINEX_TRANSLATOR_DIR;
     const hostDir = melon ? 'Mods' : BEPINEX_TRANSLATOR_DIR;
@@ -680,8 +693,87 @@ function inheritEntries(old: InstallReceipt | undefined, written: Map<string, Bu
   return entries;
 }
 
+async function freshPackages(preview: TranslatorMaintenancePreview, options: TranslatorMaintenanceOptions) {
+  const plan = preview.context.plan ?? fail('freshHost');
+  const archives: string[] = [];
+  const collect = (sha: string) => { archives.push(sha); };
+  const loader = plan.loader!.alreadyInstalled ? new Map<string, Buffer>() :
+    freshLoaderEntries(plan, await downloadPackage(plan, true, options, collect));
+  const translator = await preparePayload(preview, options, collect);
+  // A shared path in both archives has one owner and one set of proposed bytes.
+  const loaderPaths = new Map([...loader].map(([rel, bytes]) => [key(rel), bytes]));
+  for (const [rel, bytes] of translator) {
+    const fromLoader = loaderPaths.get(key(rel));
+    if (!fromLoader) continue;
+    if (!fromLoader.equals(bytes)) protectedConflict(rel);
+    translator.delete(rel);
+  }
+  const destinations: FreshDestination[] = [];
+  for (const [component, files] of [['loader', loader], ['translator', translator]] as const) {
+    for (const [rel, bytes] of files) destinations.push({ path: rel, nextSha256: digest(bytes), component });
+  }
+  return { loader, translator, inventory: { archives, destinations } };
+}
+
+function protectedFreshPath(preview: TranslatorMaintenancePreview, rel: string, component: 'loader' | 'translator') {
+  const target = key(rel);
+  const bootstrapConfig = component === 'loader' && target === 'doorstop_config.ini' && preview.context.plan?.loader?.alreadyInstalled === false;
+  return (target.endsWith('.ini') && !bootstrapConfig) || preview.preservedPaths.some((name) => target === key(name) || target.startsWith(key(name) + '/')) ||
+    preview.context.profile.installedLoaders.some((loader) => loader.markers.some((marker) => target === key(marker)));
+}
+
+/** Re-read original files from the game. The immutable target names and hashes here
+ * came from the registered, scanned archives in the main process. */
+async function reviewFreshInventory(base: TranslatorMaintenancePreview, inventory: FreshPackageInventory): Promise<TranslatorMaintenancePreview> {
+  if (!base.freshInstallEligible || !base.context.plan) throw new Error(base.freshBlockReasonKey ?? KEY + 'stale');
+  const root = path.resolve(base.context.profile.path);
+  const witness = await forceCleanupWitness(root, true) ?? fail('stale');
+  const claims = new Set(base.context.receipts.flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
+  const claimed = (rel: string) => claims.has(key(rel)) || claimedParent(rel, claims);
+  const configPath = base.context.plan.steps.find((step) => step.action === 'config')!.dest!;
+  if (claimed(configPath) && !await readRegular(root, configPath, true)) protectedConflict(configPath);
+  const replacements: TranslatorMaintenanceFile[] = [];
+  let total = 0;
+  for (const target of inventory.destinations) {
+    const rel = target.path;
+    const bytes = await readRegular(root, rel, true);
+    if (!bytes) {
+      if (claimed(rel)) protectedConflict(rel);
+      continue;
+    }
+    const actual = digest(bytes);
+    // A claimed loader file cannot be adopted as part of a new loader installation.
+    if (target.component === 'loader' && claimed(rel)) protectedConflict(rel);
+    if (actual === target.nextSha256) continue;
+    if (claimed(rel) || protectedFreshPath(base, rel, target.component)) protectedConflict(rel);
+    total += bytes.length;
+    if (total > MAX_ARCHIVE) fail('forceLimit');
+    replacements.push({ ...target, size: bytes.length, sha256: actual, managed: false });
+  }
+  if (!replacements.length) fail('freshNoConflicts');
+  replacements.sort((a, b) => a.path.localeCompare(b.path));
+  const scope = 'fresh-conflicts';
+  return { ...base, scope, replacements, context: { ...base.context, conflictInventory: inventory },
+    fingerprint: digest(JSON.stringify([scope, base.fingerprint, witness, inventory, replacements])) };
+}
+
+/** Explicit second preview, reached after a normal fresh installation reported
+ * a replaceable collision. No game files or backups are written during review. */
+export async function previewFreshConflicts(
+  registry: Registry, profile: GameProfile, resolveOptions: ResolveOptions = {}, options: TranslatorMaintenanceOptions = {},
+): Promise<TranslatorMaintenancePreview> {
+  const base = await previewTranslatorMaintenance(registry, profile, resolveOptions, 'fresh');
+  if (!base.freshInstallEligible) throw new Error(base.freshBlockReasonKey ?? KEY + 'stale');
+  const { inventory } = await freshPackages(base, options);
+  const current = detectGame(registry, path.resolve(profile.path), { deep: true, rejectLinks: true });
+  if (!current || current.executable !== profile.executable) fail('stale');
+  const checked = await previewTranslatorMaintenance(registry, current!, resolveOptions, 'fresh');
+  if (!checked.freshInstallEligible || checked.fingerprint !== base.fingerprint) fail('stale');
+  return reviewFreshInventory(checked, inventory);
+}
+
 /** Existing settings and matching shared assets stay outside uninstall receipts.
- * Explicitly reviewed historical package files retain their original uninstall baseline. */
+ * Explicitly reviewed replacements retain their original uninstall baseline. */
 async function installFreshPlugin(
   preview: TranslatorMaintenancePreview, revalidate: () => Promise<TranslatorMaintenancePreview>,
   options: TranslatorMaintenanceOptions, result: TranslatorMaintenanceResult,
@@ -695,16 +787,16 @@ async function installFreshPlugin(
       received: event.received, total: event.total, fromCache: event.fromCache, integrity: event.integrity });
     options.onDownloadEvent?.(event);
   } };
-  const loaderFiles = loader.alreadyInstalled ? new Map<string, Buffer>() :
-    freshLoaderEntries(plan, await downloadPackage(plan, true, optionsWithProgress));
-  const translator = await preparePayload(preview, optionsWithProgress);
+  const { loader: loaderFiles, translator, inventory } = await freshPackages(preview, optionsWithProgress);
+  const force = preview.scope === 'fresh-conflicts';
+  if (force && JSON.stringify(inventory) !== JSON.stringify(preview.context.conflictInventory)) fail('stale');
   const current = await revalidate();
   if (!current.freshInstallEligible || current.fingerprint !== preview.fingerprint) fail('stale');
   const receipts = preview.context.receipts;
   const claims = new Set(receipts.flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
   const claimed = (rel: string) => claims.has(key(rel)) || claimedParent(key(rel), claims);
   const reused = new Map<string, Buffer>();
-  const approved = new Map(preview.replacements.map((file) => [file.path, file.sha256]));
+  const approved = new Map(preview.replacements.map((file) => [file.path, file]));
   const known = legacyFreshReplacements(plan.variantId, plan.version);
   const backupRoot = '.indiedeck/backups/fresh-' + crypto.randomUUID();
   const originals = new Map<string, { bytes: Buffer; dev: number; ino: number; backup: string; stage: string; moved: boolean }>();
@@ -716,14 +808,9 @@ async function installFreshPlugin(
     translator.set(configPath, Buffer.from(applyIni('', plan.config)));
   }
 
-  const loaderDestinations = new Map([...loaderFiles].map(([rel, bytes]) => [key(rel), bytes]));
-  for (const [rel, bytes] of translator) {
-    const fromLoader = loaderDestinations.get(key(rel));
-    if (fromLoader) {
-      if (!fromLoader.equals(bytes)) conflict(rel);
-      translator.delete(rel);
-      continue;
-    }
+  let originalBytes = 0;
+  for (const [component, files] of [['loader', loaderFiles], ['translator', translator]] as const) for (const [rel, bytes] of files) {
+    if (component === 'loader' && claimed(rel)) conflict(rel);
     const existing = await readRegular(root, rel, true);
     if (!existing) {
       if (claimed(rel)) conflict(rel);
@@ -733,23 +820,23 @@ async function installFreshPlugin(
     if (!existing.equals(bytes)) {
       const from = digest(existing);
       const rule = known.get(rel);
-      if (claimed(rel) || !rule || approved.get(rel) !== from || !rule.previous.includes(from) || rule.current !== digest(bytes)) conflict(rel);
+      const reviewed = approved.get(rel);
+      const nextSha = digest(bytes);
+      if (claimed(rel) || protectedFreshPath(preview, rel, component)) conflict(rel);
+      if (force) {
+        if (reviewed?.sha256 !== from || reviewed.nextSha256 !== nextSha || reviewed.component !== component) fail('stale');
+      } else if (component !== 'translator' || !rule || reviewed?.sha256 !== from || !rule.previous.includes(from) || rule.current !== nextSha) {
+        conflict(rel, Boolean(await forceCleanupWitness(root, true)));
+      }
+      originalBytes += existing.length;
+      if (originalBytes > MAX_ARCHIVE) fail('forceLimit');
       const stat = await fsp.lstat(path.join(root, rel));
       originals.set(rel, { bytes: existing, dev: stat.dev, ino: stat.ino, backup: backupRoot + '/files/' + rel,
         stage: backupRoot + '/.previous-' + crypto.randomUUID(), moved: false });
       continue;
     }
     reused.set(rel, bytes);
-    translator.delete(rel);
-  }
-  for (const [rel, bytes] of loaderFiles) {
-    if (claimed(rel)) conflict(rel);
-    const existing = await readRegular(root, rel, true);
-    if (existing) {
-      if (!existing.equals(bytes)) conflict(rel);
-      reused.set(rel, bytes);
-      loaderFiles.delete(rel);
-    }
+    files.delete(rel);
   }
   if (originals.size !== approved.size) fail('stale');
   // Recheck the captured state after preflight. A partial force clean, a late plugin,
@@ -795,7 +882,7 @@ async function installFreshPlugin(
   try {
     if (originals.size) {
       result.failedStep = 'backup';
-      emit('backup', 'started', 'Back up reviewed legacy package files');
+      emit('backup', 'started', 'Back up reviewed package files');
       await noLinks(root, backupRoot);
       await fsp.mkdir(path.join(root, '.indiedeck/backups'), { recursive: true });
       await noLinks(root, backupRoot);
@@ -806,16 +893,16 @@ async function installFreshPlugin(
         await retain(original.backup, original.bytes);
       }
       const inventory = [...originals].map(([rel, original]) => ({ path: rel, backup: 'files/' + rel,
-        originalSha256: digest(original.bytes), installedSha256: digest(translator.get(rel)!) }));
+        originalSha256: digest(original.bytes), installedSha256: digest((translator.get(rel) ?? loaderFiles.get(rel))!) }));
       const manifest = backupRoot + '/manifest.json';
-      await retain(manifest, Buffer.from(JSON.stringify({ schemaVersion: 1, mode: 'fresh-install', gamePath: root, files: inventory }, null, 2)));
+      await retain(manifest, Buffer.from(JSON.stringify({ schemaVersion: 1, mode: result.mode, gamePath: root, files: inventory }, null, 2)));
       result.manifestPath = path.join(root, manifest);
       emit('backup', 'completed', 'Verified original package files');
       const installed = await revalidate();
       if (!installed.freshInstallEligible || installed.fingerprint !== preview.fingerprint) fail('stale');
     }
     result.failedStep = 'payload';
-    emit('extract', 'started', originals.size ? 'Install package files and replace reviewed legacy components' : 'Install missing package files');
+    emit('extract', 'started', originals.size ? 'Install package files and replace reviewed components' : 'Install missing package files');
     for (const files of [loaderFiles, translator]) for (const [rel, bytes] of files) {
       const original = originals.get(rel);
       if (original) {
@@ -920,9 +1007,12 @@ async function installFreshPlugin(
 export async function runTranslatorMaintenance(
   authorised: TranslatorMaintenancePreview, mode: TranslatorMaintenanceResult['mode'], options: TranslatorMaintenanceOptions = {},
 ): Promise<TranslatorMaintenanceResult> {
-  if (!['remove', 'reinstall', 'force-remove', 'fresh-install'].includes(mode)) fail('unsupported');
-  if ((mode === 'force-remove') !== (authorised.scope === 'force') || (mode === 'fresh-install') !== (authorised.scope === 'fresh')) fail('stale');
-  const eligible = (preview: TranslatorMaintenancePreview) => mode === 'fresh-install' ? preview.freshInstallEligible
+  if (!['remove', 'reinstall', 'force-remove', 'fresh-install', 'force-fresh-install'].includes(mode)) fail('unsupported');
+  const scope = mode === 'force-remove' ? 'force' : mode === 'fresh-install' ? 'fresh'
+    : mode === 'force-fresh-install' ? 'fresh-conflicts' : 'standard';
+  if (authorised.scope !== scope) fail('stale');
+  const freshInstall = mode === 'fresh-install' || mode === 'force-fresh-install';
+  const eligible = (preview: TranslatorMaintenancePreview) => freshInstall ? preview.freshInstallEligible
     : mode === 'reinstall' ? preview.reinstallEligible : preview.removeEligible;
   if (!eligible(authorised)) throw new Error(authorised.freshBlockReasonKey ?? authorised.blockReasonKey ?? authorised.reinstallBlockReasonKey ?? KEY + 'host');
   const { registry, profile } = authorised.context;
@@ -931,7 +1021,12 @@ export async function runTranslatorMaintenance(
     await noLinks(root);
     const currentProfile = detectGame(registry, root, { deep: true, rejectLinks: true });
     if (!currentProfile || currentProfile.engineId !== profile.engineId || currentProfile.executable !== profile.executable) fail('stale');
-    return previewTranslatorMaintenance(registry, currentProfile!, authorised.context.options, authorised.scope);
+    if (scope === 'fresh-conflicts') {
+      const inventory = authorised.context.conflictInventory ?? fail('stale');
+      const base = await previewTranslatorMaintenance(registry, currentProfile!, authorised.context.options, 'fresh');
+      return reviewFreshInventory(base, inventory);
+    }
+    return previewTranslatorMaintenance(registry, currentProfile!, authorised.context.options, scope);
   };
   const fresh = await revalidate();
   if (!eligible(fresh) || fresh.fingerprint !== authorised.fingerprint) fail('stale');
@@ -944,7 +1039,7 @@ export async function runTranslatorMaintenance(
     catch { /* observers are not transaction authority */ }
   };
   emit('preflight', 'completed', 'Validate exact XUnity.AutoTranslator files');
-  if (mode === 'fresh-install') return installFreshPlugin(fresh, revalidate, options, result, emit);
+  if (freshInstall) return installFreshPlugin(fresh, revalidate, options, result, emit);
   let payload = new Map<string, Buffer>();
   // Download and validate the COMPLETE archive before touching any old payload.
   if (mode === 'reinstall') payload = await preparePayload(fresh, {

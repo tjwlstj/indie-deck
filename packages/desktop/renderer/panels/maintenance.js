@@ -322,7 +322,7 @@ function showMaintenanceConfirmation(dialog, captured, confirm, opener) {
   const cancel = el('button', 'ghost', t('ui.maintenance.cancel', undefined, 'Cancel'));
   cancel.addEventListener('click', () => dialog.close());
   confirm.addEventListener('click', () => {
-    if (mutationBlocked() || !canConfirmTranslatorMaintenance(state, captured)) {
+    if (state.view !== 'library' || mutationBlocked() || !canConfirmTranslatorMaintenance(state, captured)) {
       setStatus(t('ui.maintenance.reason.stale', undefined, 'The game or cleanup preview changed. Refresh and review a new preview.'), 'err');
       dialog.close();
       return;
@@ -345,9 +345,12 @@ function showMaintenanceConfirmation(dialog, captured, confirm, opener) {
 
 let lastFreshPreviewRequest = 0;
 
-export function freshInstallControls(context, requestedPlan) {
-  const button = el('button', requestedPlan ? 'primary install translator-fresh-plan' : 'primary translator-fresh-install',
-    t('ui.maintenance.freshReview', undefined, 'Install a new translator…'));
+export function freshInstallControls(context, { plan: requestedPlan, conflictReviewId } = {}) {
+  const force = Boolean(conflictReviewId);
+  const button = force
+    ? el('button', 'primary translator-review-conflicts', t('ui.maintenance.freshReviewConflicts'))
+    : el('button', requestedPlan ? 'primary install translator-fresh-plan' : 'primary translator-fresh-install',
+      t('ui.maintenance.freshReview', undefined, 'Install a new translator…'));
   button.setAttribute('aria-haspopup', 'dialog');
   button.disabled = mutationBlocked();
   const status = el('span', 'maintenance-help translator-fresh-status');
@@ -359,12 +362,14 @@ export function freshInstallControls(context, requestedPlan) {
     const current = () => request === lastFreshPreviewRequest && button.isConnected &&
       state.view === 'library' && state.selected === context.profile.id && state.detail === context && !mutationBlocked();
     button.disabled = true;
-    status.textContent = t('ui.maintenance.freshChecking', undefined, 'Checking the game folder for a compatible install…');
+    status.textContent = t(force ? 'ui.maintenance.freshCheckingConflicts' : 'ui.maintenance.freshChecking');
     status.hidden = false;
     try {
-      const preview = await api.maintenance.previewFresh(context.profile.id, requestedPlan?.id);
+      const preview = force
+        ? await api.maintenance.previewFreshConflicts(context.profile.id, conflictReviewId)
+        : await api.maintenance.previewFresh(context.profile.id, requestedPlan?.id);
       if (!current()) return;
-      const captured = captureFreshInstall(context, preview, requestedPlan);
+      const captured = captureFreshInstall(context, preview, requestedPlan, force ? 'fresh-conflicts' : 'fresh');
       if (!captured) {
         status.textContent = preview?.freshBlockedReason || t(preview?.canInstallFresh ? 'ui.maintenance.reason.stale' : 'ui.maintenance.reason.freshHost');
         return;
@@ -373,7 +378,7 @@ export function freshInstallControls(context, requestedPlan) {
       document.getElementById('translatorFreshInstallConfirm')?.remove();
       const dialog = el('dialog', 'maintenance-confirm');
       dialog.id = 'translatorFreshInstallConfirm';
-      const heading = el('h2', null, t('ui.maintenance.freshTitle', undefined, 'Install a new translator'));
+      const heading = el('h2', null, t(force ? 'ui.maintenance.freshForceTitle' : 'ui.maintenance.freshTitle'));
       heading.id = 'translatorFreshInstallTitle';
       dialog.setAttribute('aria-labelledby', heading.id);
       const plan = requestedPlan ?? context.plans?.find((item) => item.translatorId === 'xunity-autotranslator' &&
@@ -386,15 +391,18 @@ export function freshInstallControls(context, requestedPlan) {
       const count = captured.replacements.length;
       if (count) {
         const replacements = el('section', 'fresh-replacements');
-        replacements.append(el('h3', null, t('ui.maintenance.freshReplaceFiles', { count })), fileList(captured.replacements),
-          el('p', 'maintenance-safety', t('ui.maintenance.freshReplaceShared')),
+        replacements.append(el('h3', null, t(force ? 'ui.maintenance.freshConflictFiles' : 'ui.maintenance.freshReplaceFiles', { count })),
+          fileList(captured.replacements), el('p', 'maintenance-safety', t('ui.maintenance.freshReplaceShared')),
           el('p', 'maintenance-help', t('ui.maintenance.freshReplaceRestore')));
+        if (captured.replacesLoaderFiles) replacements.append(el('p', 'maintenance-safety fresh-loader-conflicts', t('ui.maintenance.freshLoaderConflicts')));
+        if (force) replacements.append(el('p', 'maintenance-help', t('ui.maintenance.forceBackup')));
         dialog.append(replacements);
       }
       dialog.append(el('p', 'maintenance-help', t('ui.maintenance.freshPreserve')),
         el('p', 'maintenance-help', t('ui.maintenance.freshFont')),
         el('p', 'maintenance-safety', t('ui.maintenance.closeGame')));
-      const confirm = el('button', 'primary translator-fresh-confirm', count
+      const confirm = force ? el('button', 'primary translator-force-install-confirm', t('ui.maintenance.freshForceConfirm', { count }))
+        : el('button', 'primary translator-fresh-confirm', count
         ? t('ui.maintenance.freshReplaceConfirm', { count })
         : t('ui.plan.install', undefined, 'Install'));
       showMaintenanceConfirmation(dialog, captured, confirm, button);

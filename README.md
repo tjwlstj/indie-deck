@@ -286,7 +286,12 @@ compatible BepInEx loader. It preserves existing translator settings and saved
 translations. When a file matches a known older official XUnity package at the
 same path, the preview lists it for backup and replacement. Uninstall restores
 each replaced file from that backup. Matching shared files stay outside the
-new install receipt. Other conflicting files are reported with their paths.
+new install receipt. If a different, unowned file occupies a package destination,
+the installation stops and offers **Review conflicting files…**. Review the
+paths and confirm the force install to back up those originals in the game
+folder before replacing them. The result shows the backup location. Removing
+this installation restores backed-up originals if the installed copies still match.
+Files owned by another IndieDeck component and unsafe paths are protected.
 Games cleaned with v0.1.25 also show this action
 when their completed cleanup backup is present.
 
