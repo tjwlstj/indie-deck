@@ -134,3 +134,67 @@ test('recognizes the exact timed-out step in the selected retry attempt', async 
   assert.equal(result.code, 1);
   assert.match(result.text, /단계 시간 제한 8분/);
 });
+
+async function sharedSecond(name: string, messages: string[]) {
+  const steps = [step('Previous', 1, 'success'), step(name, 2), step('Next', 3, 'success')];
+  const lines = messages.map((msg, i) => timestamp.replace('Z', '.' + String(i * 10).padStart(3, '0') + 'Z') + ' ' + msg);
+  const routes = { [base]: run(), [jobPage()]: { total_count: 1, jobs: [job(10, 2, 'failure', steps)] },
+    [annotations(10)]: [], 'actions/jobs/10/logs': lines.join('\n') };
+  return runDoctor(['15'], mock(routes).get);
+}
+
+test('adjacent steps in the same second cannot supply npm test evidence', async () => {
+  const signature = ['TypeError: extract needs input or file', 'at node-gyp/lib/install.js'];
+  for (const header of ['##[group]Run npm test', '##[group]unrecognized command']) {
+    const result = await sharedSecond('Run npm test', ['##[group]Run previous', ...signature, header, '##[endgroup]',
+      'unrelated failure', '##[error]Process completed with exit code 1.', '##[group]Run next', ...signature]);
+    assert.equal(result.code, 1);
+    assert.match(result.text, /원인 미확인/);
+    assert.doesNotMatch(result.text, /헤더 압축/);
+  }
+  const positive = await sharedSecond('Run npm test', ['##[group]Run npm test', '##[endgroup]', ...signature,
+    '##[error]Process completed with exit code 1.', '##[group]Run next']);
+  assert.match(positive.text, /헤더 압축/);
+});
+
+test('npm audit outputs only a bounded public advisory ID and count from its own report', async () => {
+  const advisory = 'GHSA-c6wh-w8c3-cv3g';
+  const unrelated = ['# npm audit report', 'Other - https://github.com/advisories/GHSA-xxxx-xxxx-xxxx', '999 high severity vulnerabilities'];
+  const result = await sharedSecond('Audit development and runtime dependencies', ['##[group]Run previous', ...unrelated,
+    '##[group]Run npm audit --audit-level=moderate', '##[endgroup]', '# npm audit report',
+    'sensitive-text - https://github.com/advisories/' + advisory, 'Duplicate - https://github.com/advisories/' + advisory,
+    'SECRET - https://private.invalid/advisories/GHSA-wwww-wwww-wwww',
+    'Arbitrary - https://github.com/advisories/GHSA-pppp-pppp-pppp?token=private',
+    '10 moderate severity vulnerabilities', '##[error]Process completed with exit code 1.', '##[group]Run next', ...unrelated]);
+  assert.equal(result.code, 1);
+  assert.match(result.text, /취약점 10건/);
+  assert.equal(result.text.split(advisory).length, 2);
+  assert.doesNotMatch(result.text, /999|xxxx|wwww|pppp|SECRET|private|sensitive-text/);
+});
+
+test('unrelated or unrecognized audit output leaves the cause unknown', async () => {
+  const report = ['# npm audit report', '1 high severity vulnerability'];
+  for (const [name, messages] of [
+    ['Run npm test', ['##[group]Run npm test', ...report]],
+    ['Dependency audit', ['##[group]Run npm audit --audit-level=moderate', '1 high severity vulnerability']],
+    ['Dependency audit', ['##[group]Run npm audit --audit-level=moderate', '# npm audit report',
+      'Arbitrary - https://github.com/advisories/GHSA-pppp-pppp-pppp?token=private']],
+  ] as const) {
+    const result = await sharedSecond(name, [...messages, '##[error]Process completed with exit code 1.']);
+    assert.match(result.text, /원인 미확인/);
+    assert.doesNotMatch(result.text, /npm audit 보고서|token=/);
+  }
+});
+
+test('recognizes exact pinned action SHAs in runtime warnings without printing arbitrary references', async () => {
+  const sha = 'a1'.repeat(20);
+  const message = warning.replace('actions/upload-artifact@v4.', 'actions/checkout@' + sha + ', actions/upload-artifact@v4. ' +
+    'actions/private@' + sha + 'a actions/other@' + sha + '-private actions/no@' + sha + '.secret');
+  const routes = { [base]: run(2, 'success'), [jobPage()]: { total_count: 1, jobs: [job(10, 2, 'success', [])] },
+    [annotations(10)]: [{ annotation_level: 'warning', message }] };
+  const result = await runDoctor(['15'], mock(routes).get);
+  assert.equal(result.code, 0);
+  assert.ok(result.text.includes('actions/checkout@' + sha));
+  assert.match(result.text, /actions\/upload-artifact@v4/);
+  assert.doesNotMatch(result.text, /actions\/(?:private|other|no)@/);
+});

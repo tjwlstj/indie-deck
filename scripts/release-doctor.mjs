@@ -77,16 +77,65 @@ function toolchain(log) {
   return node && npm ? '실행 환경 · Node ' + node + ', npm ' + npm : null;
 }
 
-function stepEvidence(step, log) {
+// GitHub stores step times in whole seconds. At a shared boundary, use the
+// runner's command group to distinguish adjacent steps, or withhold the line.
+function stepLog(step, siblings, log) {
   const from = Date.parse(step.started_at), until = Date.parse(step.completed_at);
-  if (!Number.isFinite(from) || !Number.isFinite(until) || until < from) return null;
-  // GitHub step timestamps have second precision; retain only lines from its time window.
-  let tarError = false, nodeGyp = false, deserialize = false, workerError = false, electron504 = false, wizardPath = false;
+  if (!Number.isFinite(from) || !Number.isFinite(until) || until < from) return [];
+  const sharesStart = siblings.some(s => s.number < step.number && s.conclusion !== 'skipped' && Date.parse(s.completed_at) >= from);
+  const sharesEnd = siblings.some(s => s.number > step.number && s.conclusion !== 'skipped' && Date.parse(s.started_at) <= until);
+  const entries = [];
   for (const line of log.split('\n')) {
     if (line.length > 8192) continue;
+    const stampEnd = line.indexOf('Z ');
+    if (stampEnd < 19 || stampEnd > 29) continue;
     const time = Date.parse(line.slice(0, 19) + 'Z');
-    if (!Number.isFinite(time) || time < from || time > until + 999) continue;
-    if (line.includes("##[error]The action '" + step.name + "' has timed out after ")) {
+    if (time >= from && time <= until) entries.push({ time, text: stripVTControlCharacters(line.slice(stampEnd + 2)).trimEnd() });
+  }
+  if (!sharesStart && !sharesEnd) return entries.map(row => row.text);
+
+  const command = ({
+    'Audit development and runtime dependencies': 'Run npm audit --audit-level=moderate',
+    'Dependency audit': 'Run npm audit --audit-level=moderate',
+    'Ensure pinned Electron binary': 'Run node scripts/ensure-electron.mjs',
+    'Inspect installer wizard readability': 'Run node scripts/check-installer-readability.mjs',
+  })[step.name] ?? step.name;
+  const header = '##[group]' + command;
+  // Two identical command groups within the start second are ambiguous.
+  const starts = entries.flatMap((row, i) => row.time === from && row.text === header ? [i] : []);
+  const start = starts.length === 1 ? starts[0] : -1;
+  const stop = entries.findIndex((row, i) => i > start && /^(?:##\[group\]Run |##\[error\]Process completed with exit code )/.test(row.text));
+  return entries.filter((row, i) => {
+    if (row.text.startsWith("##[error]The action '" + step.name + "' has timed out after ")) return true;
+    if (!(row.time === from && sharesStart) && !(row.time === until && sharesEnd)) return true;
+    return start !== -1 && i > start && (stop === -1 ? !sharesEnd : i < stop);
+  }).map(row => row.text);
+}
+
+function auditEvidence(lines) {
+  const report = lines.indexOf('# npm audit report');
+  if (report === -1) return null;
+  const advisories = new Set();
+  let count;
+  for (const line of lines.slice(report + 1)) {
+    if (line.startsWith('##[group]Run ') || line.startsWith('##[error]')) break;
+    const id = / - https:\/\/github\.com\/advisories\/(GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4})$/.exec(line)?.[1];
+    if (id && advisories.size < 10) advisories.add(id);
+    const summary = /^([1-9]\d{0,5}) (?:(?:low|moderate|high|critical) severity )?vulnerabilit(?:y|ies)(?: \(\d{1,6} (?:low|moderate|high|critical)(?:, \d{1,6} (?:low|moderate|high|critical)){0,3}\))?$/.exec(line);
+    if (summary) count = summary[1];
+  }
+  if (!count && !advisories.size) return null;
+  const details = [];
+  if (count) details.push('취약점 ' + count + '건');
+  if (advisories.size) details.push('확인된 권고 ' + [...advisories].join(', '));
+  return 'npm audit 보고서 · ' + details.join(' · ') + '. 잠금 파일의 의존 경로와 수정 버전을 확인하세요.';
+}
+
+function stepEvidence(step, siblings, log) {
+  const lines = stepLog(step, siblings, log);
+  let tarError = false, nodeGyp = false, deserialize = false, workerError = false, electron504 = false, wizardPath = false;
+  for (const line of lines) {
+    if (line.startsWith("##[error]The action '" + step.name + "' has timed out after ")) {
       const minutes = /has timed out after (\d{1,4}) minutes?\./.exec(line)?.[1];
       if (minutes) return '단계 시간 제한 ' + minutes + '분에 도달했습니다. ' + nextCheck(step.name);
     }
@@ -97,6 +146,7 @@ function stepEvidence(step, log) {
     electron504 ||= /\b504\b/.test(line) && /https:\/\/github\.com\/electron\/electron\/releases\/download\//i.test(line);
     wizardPath ||= line.includes('Owned wizard did not display the isolated destination');
   }
+  if (/^(?:Audit development and runtime dependencies|Dependency audit|Run npm audit(?: --audit-level=(?:low|moderate|high|critical))?)$/.test(step.name)) return auditEvidence(lines);
   if (/npm test|npm run verify|Verify and package Windows/i.test(step.name)) {
     if (tarError && nodeGyp) return 'node-gyp의 헤더 압축 해제 중 tar 입력 오류가 기록됐습니다. scripts/prepare-node-gyp.mjs와 잠금 파일의 버전을 대조하세요.';
     if (deserialize && workerError) return 'Node 테스트 워커의 결과 역직렬화 오류가 기록됐습니다. 테스트 도구의 표준 출력과 진단 출력 분리를 확인하세요.';
@@ -114,7 +164,7 @@ function runtimeWarnings(text) {
     if (!/Node\.js \d+ is deprecated.*following actions target Node\.js/i.test(line)) continue;
     const major = /Node\.js (\d{1,2}) is deprecated/i.exec(line)?.[1];
     if (!major) continue;
-    for (const match of line.matchAll(/\bactions\/([a-z0-9-]+)@(v\d+(?:\.\d+){0,2})\b/g)) {
+    for (const match of line.matchAll(/\bactions\/([a-z0-9-]+)@(v\d+(?:\.\d+){0,2}|[a-fA-F0-9]{40})(?=$|[\s,;)]|\.(?=\s|$))/g)) {
       found.add('actions/' + match[1] + '@' + match[2] + ' (Node ' + major + ')');
     }
   }
@@ -171,7 +221,7 @@ export async function runDoctor(args, get = ghGet) {
       catch (error) { lines.push('작업 로그 조회 불가. ' + message(error)); }
       for (const step of steps) {
         lines.push('단계 ' + step.number + ' · ' + label(step.name) + ' (' + step.conclusion + ')');
-        const evidence = log ? stepEvidence(step, log) : null;
+        const evidence = log ? stepEvidence(step, job.steps, log) : null;
         lines.push(evidence ?? '원인 미확인. ' + nextCheck(step.name));
       }
     }
