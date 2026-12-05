@@ -3,7 +3,7 @@ import electronUpdater from 'electron-updater';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { readFile, stat, lstat, writeFile } from 'node:fs/promises';
+import { readFile, realpath, stat, lstat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -1261,8 +1261,11 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   }
   const rejected = await evaluate<boolean>(`window.indiedeck.game.openTranslationFiles(${JSON.stringify(start.gameId)}, '../').then(() => false, () => true)`);
   const handoffs = storeCalls().slice(handoffStart);
-  if (!rejected || handoffs.length !== 3 || handoffs[0]?.kind !== 'translation-file' || handoffs[0].file !== generatedFile ||
-      handoffs[1]?.folder !== textFolder || handoffs[2]?.folder !== translationRoot ||
+  const sameLocation = async (actual: string | undefined, expected: string) =>
+    actual !== undefined && path.relative(await realpath(actual), await realpath(expected)) === '';
+  if (!rejected || handoffs.length !== 3 || handoffs[0]?.kind !== 'translation-file' ||
+      !await sameLocation(handoffs[0].file, generatedFile) || !await sameLocation(handoffs[1]?.folder, textFolder) ||
+      !await sameLocation(handoffs[2]?.folder, translationRoot) ||
       await readFile(generatedFile, 'utf8') !== 'from the translator' || await readFile(manualFile, 'utf8') !== 'handwritten translation') {
     throw new Error('Translation Explorer handoffs or retained translation contents did not match the fixture.');
   }
