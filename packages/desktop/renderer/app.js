@@ -332,6 +332,7 @@ async function startMaintenance(kind, gameId, planId) {
   const id = requestId();
   state.operation = createProvisionalOperation({ requestId: id, gameId, kind, planId });
   setStatus(
+    kind === 'force-remove-translator' ? t('ui.maintenance.forceRemoving', undefined, 'Cleaning up manual translator files…') :
     kind === 'remove-translator'
       ? t('ui.maintenance.removing', undefined, 'Cleaning up existing translator…')
       : kind === 'reinstall-translator'
@@ -381,6 +382,7 @@ function outcomeStatus(outcome) {
     if (outcome.refreshStatus === 'failed') {
       return t('ui.operation.refreshFailed', undefined, 'The file operation finished, but the latest state could not be loaded.');
     }
+    if (outcome.kind === 'force-remove-translator') return t('ui.maintenance.forceComplete', undefined, 'Manual translator cleanup complete');
     return outcome.kind === 'remove-translator'
       ? t('ui.maintenance.removeComplete', undefined, 'Existing translator cleanup complete')
       : outcome.kind === 'reinstall-translator'
@@ -884,7 +886,7 @@ async function boot() {
   });
   window.addEventListener('indiedeck:translator-maintenance', (event) => {
     const { gameId, kind, planId } = event.detail ?? {};
-    if (state.selected !== gameId || !['remove-translator', 'reinstall-translator'].includes(kind)) return;
+    if (state.selected !== gameId || !['remove-translator', 'reinstall-translator', 'force-remove-translator'].includes(kind)) return;
     void startMaintenance(kind, gameId, planId);
   });
   window.addEventListener('indiedeck:refresh-detail', () => void refreshDetail());

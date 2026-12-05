@@ -18,9 +18,9 @@ const success: OperationResult = {
   refreshStatus: 'complete', postState: { gameId, gameRevision: 2 },
 };
 
-test('Unity remove/reinstall uses the same recoverable slot and preview correlation', async () => {
+test('Unity translator cleanup and reinstall use the same recoverable slot and preview correlation', async () => {
   const h = harness();
-  for (const kind of ['remove-translator', 'reinstall-translator'] as const) {
+  for (const kind of ['remove-translator', 'reinstall-translator', 'force-remove-translator'] as const) {
     const started = h.manager.start({ gameId, kind, requestId: kind, planId: 'opaque-preview' }, async (report) => {
       report({ phase: 'backup', stepIndex: 3, stepCount: 5 });
       return success;

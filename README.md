@@ -271,6 +271,15 @@ Scanning alone never deletes anything. This is bounded payload maintenance,
 not universal loader replacement or durable crash recovery. Ordinary Install
 continues to block overwriting an existing managed install record.
 
+For manually installed copies, open the Unity game's maintenance card and choose
+**Review manual XUnity force cleanup…**. The preview checks known
+plugin names in BepInEx, MelonLoader, UnityInjector and IPA locations. It lists
+the files across those loaders that will be removed and highlights any managed
+copy or ReiPatcher traces that will remain. After confirmation, the launcher
+stores the original files under `.indiedeck/backups/maintenance-<id>/files/`
+in the game folder. To undo the cleanup, close the game and copy those files
+back to the same relative paths from the backup for that operation.
+
 **Game archives and versions.** Choose a game archive in Settings or use the
 archive-import entry point. Classic ZIP games can be validated and imported
 into new side-by-side folders under the launcher data directory. The original

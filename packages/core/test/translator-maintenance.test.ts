@@ -534,3 +534,277 @@ test('ReiPatcher is blocked rather than deleting a patcher or pretending game as
   assert.equal(preview.removeEligible, false);
   assert.equal(preview.blockReasonKey, 'ui.maintenance.reason.host');
 });
+
+test('force cleanup of a mixed manual layout backs up only identified translator files and is repeatable', async () => {
+  const nested = 'BepInEx/plugins/Old translation pack/XUnity.AutoTranslator.Plugin.Core.dll';
+  const flat = 'BepInEx/plugins/XUnity.AutoTranslator.Plugin.BepInEx.dll';
+  const symbols = nested.replace(/\.dll$/, '.pdb');
+  const endpoint = 'BepInEx/plugins/Old translation pack/Translators/GoogleTranslate.dll';
+  const neighbours = {
+    'BepInEx/plugins/XUnity.AutoTranslator/CustomTranslator.dll': 'custom endpoint',
+    'BepInEx/plugins/Old translation pack/PlayerNotes.xml': 'user data',
+    'BepInEx/plugins/Old translation pack/XUnity.AutoTranslator.Plugin.Unrelated.dll': 'similar name only',
+    'BepInEx/plugins/Old translation pack/XUnity.AutoTranslator.Plugin.ExtProtocol.pdb': 'orphan symbols',
+    'BepInEx/plugins/Old translation pack/ExIni.dll': 'shared library',
+    'Game_Data/Managed/XUnity.AutoTranslator.Plugin.Core.dll': 'outside a plugin host',
+  };
+  const profile = game('force-mixed', {
+    ...neighbours, [nested]: dllWithVersion('5.4.0'), [symbols]: 'symbols', [flat]: dllWithVersion('5.5.0'), [endpoint]: 'manual endpoint',
+  });
+  const preserve = [CONFIG, TRANSLATION, LOADER, FONT, OTHER, COMMON, 'Game.exe', ...Object.keys(neighbours)];
+  const untouched = new Map(preserve.map((file) => [file, bytes(profile.path, file)]));
+  const expected = [PLUGIN, nested, symbols, flat, endpoint];
+  const normal = await previewTranslatorMaintenance(reg, profile);
+  assert.equal(normal.removeEligible, false);
+  assert.equal(normal.blockReasonKey, 'ui.maintenance.reason.unknownFile');
+  const force = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(force.removeEligible, true);
+  assert.equal(force.reinstallEligible, false);
+  assert.deepEqual(force.files.map((file) => file.path).sort(), [...expected].sort());
+  assert.equal(fs.existsSync(path.join(profile.path, '.indiedeck')), false);
+  const original = new Map(expected.map((file) => [file, bytes(profile.path, file)]));
+  const removed = await runTranslatorMaintenance(force, 'force-remove');
+  assert.equal(removed.mutationStatus, 'committed');
+  assert.deepEqual(removed.removed.sort(), [...expected].sort());
+  const manifest = JSON.parse(fs.readFileSync(removed.manifestPath, 'utf8'));
+  assert.equal(manifest.mode, 'force-remove');
+  for (const [file, before] of original) {
+    assert.equal(fs.existsSync(path.join(profile.path, file)), false, file);
+    assert.deepEqual(bytes(removed.backupDirectory, `files/${file}`), before, file);
+  }
+  for (const [file, before] of untouched) assert.deepEqual(bytes(profile.path, file), before, file);
+  assert.equal((await previewTranslatorMaintenance(reg, profile, {}, 'force')).removeEligible, false);
+});
+
+test('force approvals cannot authorize ordinary cleanup or reinstall, and an ordinary approval cannot authorize force', async () => {
+  const profile = game('force-mode-binding');
+  const normal = await previewTranslatorMaintenance(reg, profile);
+  const force = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.ok(normal.removeEligible && force.removeEligible);
+  await assert.rejects(runTranslatorMaintenance(normal, 'force-remove'));
+  await assert.rejects(runTranslatorMaintenance(force, 'remove'));
+  await assert.rejects(runTranslatorMaintenance(force, 'reinstall'));
+  assert.deepEqual(bytes(profile.path, PLUGIN), dllWithVersion('5.5.2'));
+  assert.equal(fs.existsSync(path.join(profile.path, '.indiedeck')), false);
+});
+
+test('force finds legacy and nested plugin layouts while preserving installation backups and ambiguous DLLs', async () => {
+  const legacy = 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.dll';
+  const nested = 'BepInEx/plugins/Pack/Plugins/Translator/XUnity.AutoTranslator.Plugin.Core.dll';
+  const backup = 'BepInEx/plugins/Pack/Backups/XUnity.AutoTranslator.Plugin.Core.dll';
+  const ambiguous = 'BepInEx/plugins/AnotherMod/XUnity.AutoTranslator.dll';
+  const profile = game('force-legacy-layout', {
+    [legacy]: 'legacy plugin', [nested]: 'nested core', [backup]: 'retained backup', [ambiguous]: 'unconfirmed DLL',
+  });
+  const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(preview.removeEligible, true);
+  assert.deepEqual(preview.files.map((file) => file.path).sort(), [PLUGIN, legacy, nested].sort());
+  await runTranslatorMaintenance(preview, 'force-remove');
+  assert.equal(bytes(profile.path, backup).toString(), 'retained backup');
+  assert.equal(bytes(profile.path, ambiguous).toString(), 'unconfirmed DLL');
+});
+
+test('a new manual translator DLL added after the force preview needs a new approval', async () => {
+  const profile = game('force-stale');
+  const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(preview.removeEligible, true);
+  const late = 'BepInEx/plugins/XUnity.AutoTranslator.Plugin.BepInEx.dll';
+  fs.writeFileSync(path.join(profile.path, late), 'added later');
+  await assert.rejects(runTranslatorMaintenance(preview, 'force-remove'), /ui\.maintenance\.reason\.stale/);
+  assert.deepEqual(bytes(profile.path, PLUGIN), dllWithVersion('5.5.2'));
+  assert.equal(bytes(profile.path, late).toString(), 'added later');
+  assert.equal(fs.existsSync(path.join(profile.path, '.indiedeck')), false);
+});
+
+test('force refuses to remove plugins with launcher or foreign receipt ownership', async () => {
+  const managed = game('force-managed');
+  own(managed, createEntries(managed.path, [PLUGIN]));
+  const claimed = game('force-other-owner');
+  writeReceiptFile(claimed.path, { kind: 'mod', componentId: 'installed-mod', entries: createEntries(claimed.path, [PLUGIN]) });
+  for (const profile of [managed, claimed]) {
+    const force = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+    assert.equal(force.removeEligible, false);
+    await assert.rejects(runTranslatorMaintenance(force, 'force-remove'));
+    assert.deepEqual(bytes(profile.path, PLUGIN), dllWithVersion('5.5.2'));
+  }
+});
+
+test('force detaches both plugin loaders while leaving a coexisting ReiPatcher install and patched assemblies intact', async () => {
+  const melonPlugin = 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll';
+  const patcher = 'ReiPatcher/ReiPatcher.exe';
+  const patchedCore = 'AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll';
+  const assembly = 'Game_Data/Managed/Assembly-CSharp.dll';
+  const melonLoader = 'MelonLoader/net35/MelonLoader.dll';
+  const profile = game('force-mixed-hosts', {
+    [melonPlugin]: dllWithVersion('5.4.0'), [melonLoader]: 'loader', [patcher]: fakeExe(0x14c),
+    [assembly]: 'game with pre-existing patch', [patchedCore]: 'retained patch payload',
+  });
+  const retained = new Map([patcher, patchedCore, assembly, LOADER, melonLoader, CONFIG, TRANSLATION].map((file) => [file, bytes(profile.path, file)]));
+  const force = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(force.removeEligible, true);
+  assert.ok(force.warningKeys?.includes('ui.maintenance.forcePatchRemains'));
+  assert.deepEqual(force.files.map((file) => file.path).sort(), [PLUGIN, melonPlugin].sort());
+  const result = await runTranslatorMaintenance(force, 'force-remove');
+  for (const file of [PLUGIN, melonPlugin]) {
+    assert.equal(fs.existsSync(path.join(profile.path, file)), false);
+    assert.ok(bytes(result.backupDirectory, `files/${file}`).length);
+  }
+  for (const [file, before] of retained) assert.deepEqual(bytes(profile.path, file), before);
+  const patchOnly = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(patchOnly.removeEligible, false);
+  assert.equal(patchOnly.blockReasonKey, 'ui.maintenance.reason.host');
+});
+
+test('force cleans manual duplicates alongside a managed installation and preserves all claimed files and receipts', async () => {
+  const manual = 'BepInEx/plugins/manual install/XUnity.AutoTranslator.Plugin.Core.dll';
+  const foreign = 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll';
+  const adjacent = 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll';
+  const endpoint = 'BepInEx/plugins/XUnity.AutoTranslator/Translators/GoogleTranslate.dll';
+  const profile = game('force-mixed-ownership', {
+    [manual]: dllWithVersion('4.0.0'), [foreign]: dllWithVersion('5.0.0'),
+    [adjacent]: dllWithVersion('4.0.1'), [endpoint]: 'provider shared with the managed core',
+  });
+  own(profile, createEntries(profile.path, [PLUGIN, CONFIG, COMMON]));
+  writeReceiptFile(profile.path, { kind: 'mod', componentId: 'installed-mod', entries: createEntries(profile.path, [foreign]) });
+  fs.appendFileSync(path.join(profile.path, PLUGIN), 'modified after managed installation');
+  const protectedFiles = [PLUGIN, foreign, endpoint, LOADER, CONFIG, COMMON, RECEIPT, '.indiedeck/receipts/mod-installed-mod.json'];
+  const original = new Map(protectedFiles.map((file) => [file, bytes(profile.path, file)]));
+  const force = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(force.removeEligible, true);
+  assert.ok(force.warningKeys?.includes('ui.maintenance.forceManagedRemains'));
+  assert.deepEqual(force.files.map((file) => file.path).sort(), [manual, adjacent].sort());
+  const result = await runTranslatorMaintenance(force, 'force-remove');
+  assert.deepEqual(result.removed.sort(), [manual, adjacent].sort());
+  assert.deepEqual(bytes(result.backupDirectory, `files/${manual}`), dllWithVersion('4.0.0'));
+  for (const [file, before] of original) assert.deepEqual(bytes(profile.path, file), before);
+});
+
+test('force backs up the selected files before removal and rolls back a partial cleanup', async () => {
+  const second = 'BepInEx/plugins/XUnity.AutoTranslator.Plugin.BepInEx.dll';
+  const profile = game('force-rollback', { [second]: dllWithVersion('5.4.9') });
+  const exe = path.join(profile.path, 'Game.exe');
+  fs.truncateSync(exe, 33 * 1024 * 1024); // A game executable can exceed the plugin payload read limit.
+  const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(preview.removeEligible, true);
+  assert.equal(preview.files.length, 2);
+  const originals = new Map(preview.files.map(({ path: rel }) => [rel, bytes(profile.path, rel)]));
+  const [firstFile, secondFile] = preview.files;
+  const unlink = fsp.unlink;
+  let interrupted = false;
+  fsp.unlink = async (target) => {
+    if (String(target) === path.join(profile.path, secondFile!.path)) {
+      interrupted = true;
+      assert.equal(fs.existsSync(path.join(profile.path, firstFile!.path)), false);
+      throw new Error('fixture locks the second file');
+    }
+    return unlink(target);
+  };
+  try {
+    await assert.rejects(runTranslatorMaintenance(preview, 'force-remove'), (error: unknown) => {
+      const result = (error as { maintenanceResult: { rollbackStatus: string; backupDirectory: string } }).maintenanceResult;
+      assert.equal(result?.rollbackStatus, 'complete');
+      for (const [file, before] of originals) assert.deepEqual(bytes(result.backupDirectory, `files/${file}`), before);
+      return true;
+    });
+  } finally { fsp.unlink = unlink; }
+  assert.equal(interrupted, true);
+  for (const [file, before] of originals) assert.deepEqual(bytes(profile.path, file), before);
+  assert.equal(fs.statSync(exe).size, 33 * 1024 * 1024);
+  assert.equal(bytes(profile.path, CONFIG).toString(), USER_CONFIG);
+});
+
+test('force rechecks backup bytes before removing originals and before reporting success', async () => {
+  for (const phase of ['backup', 'extract'] as const) {
+    for (const damage of ['missing', 'corrupt'] as const) {
+      const fixture = `force-backup-integrity-${phase}-${damage}`;
+      const profile = game(fixture);
+      const originals = new Map([PLUGIN, OTHER, CONFIG, LOADER, TRANSLATION].map((file) => [file, bytes(profile.path, file)]));
+      const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+      assert.equal(preview.removeEligible, true, fixture);
+      let damaged = false;
+      let sourcePresentWhenDamaged: boolean | undefined;
+      let sourcePresentAtRollback: boolean | undefined;
+      let successReported = false;
+      await assert.rejects(runTranslatorMaintenance(preview, 'force-remove', {
+        onEvent: (event) => {
+          if (event.phase === phase && event.status === 'completed') {
+            const backups = path.join(profile.path, '.indiedeck', 'backups');
+            const target = path.join(backups, fs.readdirSync(backups)[0]!, 'files', PLUGIN);
+            sourcePresentWhenDamaged = fs.existsSync(path.join(profile.path, PLUGIN));
+            if (damage === 'missing') fs.unlinkSync(target);
+            else {
+              const corrupted = fs.readFileSync(target);
+              corrupted[0]! ^= 1;
+              fs.writeFileSync(target, corrupted);
+            }
+            damaged = true;
+          }
+          if (event.phase === 'rollback' && event.status === 'started') sourcePresentAtRollback = fs.existsSync(path.join(profile.path, PLUGIN));
+          if (event.phase === 'receipt' && event.status === 'completed') successReported = true;
+        },
+      }), (error: unknown) => {
+        const result = (error as { maintenanceResult?: { mutationStatus: string; manifestPath: string } }).maintenanceResult;
+        assert.equal(result?.mutationStatus, 'rolled-back', fixture);
+        const manifest = JSON.parse(fs.readFileSync(result!.manifestPath, 'utf8'));
+        assert.equal(manifest.status, 'rolled-back', fixture);
+        return true;
+      });
+      assert.equal(damaged, true, fixture);
+      assert.equal(successReported, false, fixture);
+      assert.equal(sourcePresentWhenDamaged, phase === 'backup', fixture);
+      assert.equal(sourcePresentAtRollback, phase === 'backup', fixture);
+      for (const [file, before] of originals) assert.deepEqual(bytes(profile.path, file), before, file);
+    }
+  }
+});
+
+test('force rejects a replaced prepared manifest and leaves the replacement file untouched', async () => {
+  const profile = game('force-manifest-identity');
+  const before = bytes(profile.path, PLUGIN);
+  const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  let preparedBytes: Buffer | undefined;
+  let replacementPath: string | undefined;
+  let originalRemoved = false;
+  let complete = false;
+  await assert.rejects(runTranslatorMaintenance(preview, 'force-remove', {
+    onEvent: (event) => {
+      if (event.phase === 'receipt' && event.status === 'started') {
+        originalRemoved = !fs.existsSync(path.join(profile.path, PLUGIN));
+        const backups = path.join(profile.path, '.indiedeck', 'backups');
+        const manifest = path.join(backups, fs.readdirSync(backups)[0]!, 'manifest.json');
+        preparedBytes = fs.readFileSync(manifest);
+        fs.renameSync(manifest, manifest + '.previous');
+        fs.writeFileSync(manifest, preparedBytes, { flag: 'wx' });
+        replacementPath = manifest;
+      }
+      if (event.phase === 'receipt' && event.status === 'completed') complete = true;
+    },
+  }), (error: unknown) => {
+    const result = (error as { maintenanceResult?: { mutationStatus: string } }).maintenanceResult;
+    assert.equal(result?.mutationStatus, 'rolled-back');
+    return true;
+  });
+  assert.ok(replacementPath);
+  assert.equal(originalRemoved, true);
+  assert.equal(complete, false);
+  assert.deepEqual(fs.readFileSync(replacementPath), preparedBytes);
+  assert.deepEqual(bytes(profile.path, PLUGIN), before);
+  assert.equal(bytes(profile.path, OTHER).toString(), 'another user-owned mod');
+});
+
+test('force does not follow a junction substituting for the approved plugin folder', async (ctx) => {
+  const profile = game('force-external');
+  const outside = makeGame('force-external-sentinel', { 'XUnity.AutoTranslator.Plugin.Core.dll': 'external bytes' });
+  const preview = await previewTranslatorMaintenance(reg, profile, {}, 'force');
+  assert.equal(preview.removeEligible, true);
+  const pluginDir = path.dirname(path.join(profile.path, PLUGIN));
+  fs.renameSync(pluginDir, path.join(profile.path, 'original translation plugin'));
+  try { fs.symlinkSync(outside, pluginDir, process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch (error) {
+    if (['EPERM', 'EACCES', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) return ctx.skip('junctions unavailable');
+    throw error;
+  }
+  await assert.rejects(runTranslatorMaintenance(preview, 'force-remove'));
+  assert.equal(bytes(outside, 'XUnity.AutoTranslator.Plugin.Core.dll').toString(), 'external bytes');
+  assert.equal(fs.existsSync(path.join(profile.path, '.indiedeck')), false);
+});

@@ -187,7 +187,7 @@ function operationBadge(gameId) {
     return el(
       'span',
       'pill operation-badge active',
-      operation.kind === 'uninstall' || operation.kind === 'remove-translator'
+      ['uninstall', 'remove-translator', 'force-remove-translator'].includes(operation.kind)
         ? t('ui.operation.removingShort', undefined, 'Removing…')
         : t('ui.operation.installingShort', undefined, 'Installing…'),
     );

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Dirent } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -17,12 +17,14 @@ const KEY = 'ui.maintenance.reason.';
 
 export interface TranslatorMaintenanceFile { path: string; size: number; sha256: string; managed: boolean }
 export interface TranslatorMaintenancePreview {
+  scope: 'standard' | 'force';
   supported: boolean;
   eligible: boolean;
   removeEligible: boolean;
   reinstallEligible: boolean;
   blockReasonKey?: string;
   reinstallBlockReasonKey?: string;
+  warningKeys: string[];
   files: TranslatorMaintenanceFile[];
   currentVersions: string[];
   version?: string;
@@ -33,7 +35,7 @@ export interface TranslatorMaintenancePreview {
   context: { registry: Registry; profile: GameProfile; options: ResolveOptions; receipts: InstallReceipt[]; plan?: TranslatorPlan; fingerprintParts: unknown[] };
 }
 export interface TranslatorMaintenanceResult {
-  mode: 'remove' | 'reinstall';
+  mode: 'remove' | 'reinstall' | 'force-remove';
   removed: string[];
   filesWritten: string[];
   backupDirectory: string;
@@ -125,7 +127,18 @@ for (const [normal, canonical] of PAYLOAD) {
     PAYLOAD.delete(normal);
   }
 }
-const STRICT_TREES = ['BepInEx/plugins/XUnity.AutoTranslator', 'BepInEx/plugins/XUnity.ResourceRedirector'];
+const BEPINEX_TRANSLATOR_DIR = 'BepInEx/plugins/XUnity.AutoTranslator';
+const STRICT_TREES = [BEPINEX_TRANSLATOR_DIR, 'BepInEx/plugins/XUnity.ResourceRedirector'];
+const manualPluginStems = new Set([
+  ...stems.filter((stem) => stem.startsWith('XUnity.AutoTranslator.Plugin.')),
+  'XUnity.AutoTranslator.Plugin.UnityInjector', 'XUnity.AutoTranslator.Plugin.IPA',
+].map(key));
+const manualEndpointStems = new Set(endpointStems.map(key));
+const canonicalManualStems = new Set([...manualPluginStems, 'xunity.autotranslator']);
+const manualFullNetStems = new Set([
+  ...fullNetStems.filter((stem) => stem.endsWith('.ExtProtocol')),
+  'XUnity.AutoTranslator.Plugin.ExtProtocol',
+].map(key));
 
 async function statOrMissing(file: string) {
   try { return await fsp.lstat(file); }
@@ -150,11 +163,12 @@ async function noLinks(root: string, rel?: string): Promise<void> {
   if (!rootStat?.isDirectory()) fail('linkedPath');
 }
 
-async function readRegular(root: string, rel: string): Promise<Buffer | undefined> {
+async function readRegular(root: string, rel: string, singleLink = false): Promise<Buffer | undefined> {
   await noLinks(root, rel);
   const file = path.join(root, relative(rel));
   const before = await statOrMissing(file);
   if (!before) return undefined;
+  if (singleLink && before.nlink !== 1) fail('linkedPath');
   if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_FILE) fail('unknownFile');
   const handle = await fsp.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
@@ -173,6 +187,7 @@ async function readRegular(root: string, rel: string): Promise<Buffer | undefine
     const after = await handle.stat();
     await noLinks(root, rel);
     const final = await fsp.lstat(file);
+    if (singleLink && (opened.nlink !== 1 || after.nlink !== 1 || final.nlink !== 1)) fail('linkedPath');
     if (after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs ||
         final.dev !== after.dev || final.ino !== after.ino || final.size !== after.size || final.mtimeMs !== after.mtimeMs) fail('stale');
     return content;
@@ -248,13 +263,128 @@ function preservedNames(registry: Registry, profile: GameProfile): string[] {
   ])];
 }
 
+// Installer snapshots may claim a whole directory as a single receipt entry.
+function claimedParent(file: string, owners: ReadonlySet<string>): boolean {
+  for (let dir = path.posix.dirname(key(file)); dir !== '.'; dir = path.posix.dirname(dir)) {
+    if (owners.has(dir)) return true;
+  }
+  return false;
+}
+
+/** Inspect loader roots and bounded plugin packages. Unknown siblings do not
+ * grant authority, and settings, translations, shared libraries and backups are left alone. */
+async function manualPluginFiles(root: string, owners: ReadonlySet<string>): Promise<string[]> {
+  let directories = 0, entries = 0;
+  const files: string[] = [];
+  async function list(rel: string): Promise<Dirent[]> {
+    await noLinks(root, rel);
+    const stat = await statOrMissing(path.join(root, rel));
+    if (!stat) return [];
+    if (!stat.isDirectory()) fail('linkedPath');
+    if (++directories > 256) fail('forceLimit');
+    const result = [];
+    for await (const entry of await fsp.opendir(path.join(root, rel))) {
+      if (++entries > 8192) fail('forceLimit');
+      result.push(entry);
+    }
+    return result;
+  }
+  // Documentation and symbols are candidates only alongside the actual DLL.
+  function collect(dir: string, listing: Dirent[], allowed: Set<string>) {
+    const dlls = new Set<string>();
+    let sharedDirectory = false;
+    for (const entry of listing) {
+      const stem = key(entry.name).replace(/\.dll$/, '');
+      if (!entry.name.toLowerCase().endsWith('.dll') || !allowed.has(stem)) continue;
+      if (!entry.isFile()) fail('linkedPath');
+      dlls.add(stem);
+      const dll = key(`${dir}/${entry.name}`);
+      if (owners.has(dll) || claimedParent(dll, owners)) sharedDirectory = true;
+    }
+    for (const entry of listing) {
+      const match = /^(.+)\.(?:dll|pdb|xml)$/i.exec(entry.name);
+      if (!match || !dlls.has(key(match[1]!))) continue;
+      if (!entry.isFile()) fail('linkedPath');
+      files.push(`${dir}/${entry.name}`);
+    }
+    // An endpoint directory can be shared by a managed and a manual variant.
+    // Never remove its providers just because an extra host DLL sits alongside.
+    return dlls.size > 0 && !sharedDirectory;
+  }
+  async function inspect(dir: string, listing: Dirent[]) {
+    const allowed = key(dir) === key(BEPINEX_TRANSLATOR_DIR) ? canonicalManualStems : manualPluginStems;
+    if (!collect(dir, listing, allowed)) return;
+    const endpoints = `${dir}/Translators`;
+    collect(endpoints, await list(endpoints), manualEndpointStems);
+    const fullNet = `${endpoints}/FullNET`;
+    collect(fullNet, await list(fullNet), manualFullNetStems);
+  }
+  async function visit(dir: string, levels: number, nestedBepInEx: boolean) {
+    const listing = await list(dir);
+    await inspect(dir, listing);
+    if (!levels) return;
+    for (const entry of listing) {
+      const namedPackage = key(entry.name) === 'xunity.autotranslator';
+      if (entry.isSymbolicLink() && namedPackage) fail('linkedPath');
+      if (!entry.isDirectory()) continue;
+      if (!namedPackage && (!nestedBepInEx ||
+          /(^\.|backup|quarantine|disabled|^(old|config|translations?|translators|cache|logs?|assets|resources|userdata|saves?)$)/i.test(entry.name))) continue;
+      await visit(`${dir}/${entry.name}`, levels - 1, nestedBepInEx);
+    }
+  }
+  await visit('BepInEx/plugins', 3, true);
+  for (const host of ['Mods', 'UserLibs', 'UnityInjector', 'Sybaris/UnityInjector', 'Plugins']) await visit(host, 1, false);
+  return files.sort();
+}
+
+async function previewForceFiles(root: string, preview: TranslatorMaintenancePreview): Promise<void> {
+  const { receipts, profile } = preview.context;
+  const hasManagedTranslator = receipts.some((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
+  if (hasManagedTranslator) preview.warningKeys.push('ui.maintenance.forceManagedRemains');
+  const protectedFiles = new Set(preview.preservedPaths.map(key));
+  const owners = new Set(receipts.flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
+  const paths = await manualPluginFiles(root, owners);
+  let totalBytes = 0;
+  let claimedCandidate = false;
+  for (const rel of paths) {
+    if (protectedFiles.has(key(rel))) fail('ownership');
+    if (owners.has(key(rel)) || claimedParent(rel, owners) || owners.has(key(rel).replace(/\.(?:pdb|xml)$/, '.dll'))) {
+      // Receipt-owned files remain in place even if the owner or user edited them.
+      claimedCandidate = true;
+      preview.preservedPaths.push(rel);
+      continue;
+    }
+    const content = await readRegular(root, rel) ?? fail('stale');
+    totalBytes += content.length;
+    if (totalBytes > MAX_ARCHIVE) fail('forceLimit');
+    preview.files.push({ path: rel, size: content.length, sha256: digest(content), managed: false });
+  }
+  if (!preview.files.length) {
+    if (hasManagedTranslator) fail('forceManaged');
+    if (claimedCandidate) fail('ownership');
+    if (preview.warningKeys.includes('ui.maintenance.forcePatchRemains')) fail('host');
+    fail('forceAbsent');
+  }
+  // Unity executables can be much larger than the bounded plugin file reader.
+  // An unchanged game identity plus the content hash of each candidate binds approval.
+  const identity = [];
+  for (const rel of [profile.executable, ...profile.installedLoaders.flatMap((loader) => loader.markers)]) {
+    if (!rel) continue;
+    await noLinks(root, rel);
+    const stat = await fsp.lstat(path.join(root, rel));
+    identity.push([rel, stat.dev, stat.ino, stat.size, stat.mtimeMs]);
+  }
+  preview.fingerprint = digest(JSON.stringify([preview.scope, path.resolve(root), identity, receipts, preview.preservedPaths, preview.files]));
+  preview.eligible = preview.removeEligible = true;
+}
+
 /** Read-only preview. A failed check never becomes permission to remove a broader folder. */
 export async function previewTranslatorMaintenance(
-  registry: Registry, profile: GameProfile, options: ResolveOptions = {},
+  registry: Registry, profile: GameProfile, options: ResolveOptions = {}, scope: 'standard' | 'force' = 'standard',
 ): Promise<TranslatorMaintenancePreview> {
   const preview: TranslatorMaintenancePreview = {
-    supported: profile.engineId === 'unity', eligible: false, removeEligible: false, reinstallEligible: false,
-    files: [], currentVersions: [], preservedPaths: preservedNames(registry, profile), fingerprint: '',
+    scope, supported: profile.engineId === 'unity', eligible: false, removeEligible: false, reinstallEligible: false,
+    files: [], currentVersions: [], warningKeys: [], preservedPaths: preservedNames(registry, profile), fingerprint: '',
     context: { registry, profile, options: { ...options, includeFont: false }, receipts: [], fingerprintParts: [] },
   };
   try {
@@ -266,6 +396,19 @@ export async function previewTranslatorMaintenance(
     try { receipts = await readSafeRemovalReceipts(root, profile.executable ? [profile.executable] : []); }
     catch { fail('receipt'); }
     preview.context.receipts = receipts!;
+    // ReiPatcher can modify game assemblies. Plugin removal cannot undo these patches.
+    for (const rel of ['ReiPatcher/ReiPatcher.exe', 'SetupReiPatcherAndAutoTranslator.exe', 'AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll']) {
+      await noLinks(root, rel);
+      if (await statOrMissing(path.join(root, rel))) {
+        if (scope !== 'force') fail('host');
+        if (!preview.warningKeys.includes('ui.maintenance.forcePatchRemains')) preview.warningKeys.push('ui.maintenance.forcePatchRemains');
+        preview.preservedPaths.push(rel);
+      }
+    }
+    if (scope === 'force') {
+      await previewForceFiles(root, preview);
+      return preview;
+    }
     const own = receipts!.filter((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
     if (own.length > 1) fail('receipt');
     const owned = new Set(own.flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
@@ -277,10 +420,6 @@ export async function previewTranslatorMaintenance(
         if (entry.operation === 'snapshot') fail('ownership');
         if (entry.backup && !(await readRegular(root, entry.backup))) fail('receipt');
       }
-    }
-    // ReiPatcher rewrites game assemblies. Its setup and patcher are not a removable plugin.
-    for (const rel of ['ReiPatcher/ReiPatcher.exe', 'SetupReiPatcherAndAutoTranslator.exe', 'AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll']) {
-      if (await statOrMissing(path.join(root, rel))) fail('host');
     }
     for (const tree of STRICT_TREES) await checkTree(root, tree);
     const fingerprintParts: unknown[] = [{ engine: profile.engineId, backend: profile.unity?.backend, arch: profile.arch, unity: profile.unity?.version, loaders: profile.installedLoaders }];
@@ -470,9 +609,10 @@ function inheritEntries(old: InstallReceipt | undefined, written: Map<string, Bu
  * no whole mod directory is deleted, and config/translation/font bytes are never written.
  */
 export async function runTranslatorMaintenance(
-  authorised: TranslatorMaintenancePreview, mode: 'remove' | 'reinstall', options: TranslatorMaintenanceOptions = {},
+  authorised: TranslatorMaintenancePreview, mode: TranslatorMaintenanceResult['mode'], options: TranslatorMaintenanceOptions = {},
 ): Promise<TranslatorMaintenanceResult> {
-  if (mode !== 'remove' && mode !== 'reinstall') fail('unsupported');
+  if (mode !== 'remove' && mode !== 'reinstall' && mode !== 'force-remove') fail('unsupported');
+  if ((mode === 'force-remove') !== (authorised.scope === 'force')) fail('stale');
   if (!authorised.removeEligible || (mode === 'reinstall' && !authorised.reinstallEligible)) {
     throw new Error(authorised.blockReasonKey ?? authorised.reinstallBlockReasonKey ?? KEY + 'host');
   }
@@ -480,9 +620,9 @@ export async function runTranslatorMaintenance(
   const root = path.resolve(profile.path);
   const revalidate = async () => {
     await noLinks(root);
-    const currentProfile = detectGame(registry, root, { deep: true });
+    const currentProfile = detectGame(registry, root, { deep: true, rejectLinks: true });
     if (!currentProfile || currentProfile.engineId !== profile.engineId || currentProfile.executable !== profile.executable) fail('stale');
-    return previewTranslatorMaintenance(registry, currentProfile!, authorised.context.options);
+    return previewTranslatorMaintenance(registry, currentProfile!, authorised.context.options, authorised.scope);
   };
   const fresh = await revalidate();
   if (!fresh.removeEligible || fresh.fingerprint !== authorised.fingerprint || (mode === 'reinstall' && !fresh.reinstallEligible)) fail('stale');
@@ -506,12 +646,14 @@ export async function runTranslatorMaintenance(
   });
   const afterDownload = await revalidate();
   if (!afterDownload.removeEligible || afterDownload.fingerprint !== authorised.fingerprint) fail('stale');
-  const old = fresh.context.receipts.find((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
+  const old = mode === 'force-remove' ? undefined : fresh.context.receipts.find((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
   const snapshots = new Map<string, Buffer | undefined>();
   let snapshotBytes = 0;
   for (const rel of new Set([...fresh.files.map((file) => file.path), ...payload.keys(), ...(old ? [RECEIPT] : mode === 'reinstall' ? [RECEIPT] : [])])) {
     const content = await readRegular(root, rel);
-    if (payload.has(rel) && content && !fresh.files.some((file) => key(file.path) === key(rel))) fail('ownership');
+    const approved = fresh.files.find((file) => key(file.path) === key(rel));
+    if (approved && (!content || digest(content) !== approved.sha256)) fail('stale');
+    if (payload.has(rel) && content && !approved) fail('ownership');
     snapshotBytes += content?.length ?? 0;
     if (snapshotBytes > MAX_ARCHIVE) fail('unknownFile');
     snapshots.set(rel, content);
@@ -520,7 +662,10 @@ export async function runTranslatorMaintenance(
   result.backupDirectory = path.join(root, backupRel);
   result.manifestPath = path.join(result.backupDirectory, 'manifest.json');
   await noLinks(root, backupRel);
-  await fsp.mkdir(result.backupDirectory, { recursive: true });
+  await fsp.mkdir(path.dirname(result.backupDirectory), { recursive: true });
+  await noLinks(root, backupRel);
+  await fsp.mkdir(result.backupDirectory);
+  const backupDirIdentity = await fsp.lstat(result.backupDirectory);
   const manifest = {
     schemaVersion: 1, id: path.basename(backupRel), componentId: COMPONENT, mode,
     createdAt: new Date().toISOString(), gamePath: root, fingerprint: fresh.fingerprint,
@@ -535,7 +680,50 @@ export async function runTranslatorMaintenance(
     await fsp.writeFile(path.join(root, backup), content, { flag: 'wx' });
     if (digest((await readRegular(root, backup))!) !== digest(content)) fail('receipt');
   }
-  await fsp.writeFile(result.manifestPath, JSON.stringify(manifest, null, 2), { flag: 'wx' });
+  const manifestRel = `${backupRel}/manifest.json`;
+  const preparedBytes = Buffer.from(JSON.stringify(manifest, null, 2));
+  async function createRecord(rel: string, bytes: Buffer) {
+    await noLinks(root, rel);
+    const handle = await fsp.open(path.join(root, rel), 'wx');
+    try {
+      await handle.writeFile(bytes);
+      return await handle.stat();
+    } finally { await handle.close(); }
+  }
+  const manifestIdentity = await createRecord(manifestRel, preparedBytes);
+  async function verifyPreparedManifest() {
+    await noLinks(root, manifestRel);
+    const dir = await statOrMissing(result.backupDirectory);
+    const stat = await statOrMissing(result.manifestPath);
+    if (!dir?.isDirectory() || dir.dev !== backupDirIdentity.dev || dir.ino !== backupDirIdentity.ino ||
+        !stat?.isFile() || stat.dev !== manifestIdentity.dev || stat.ino !== manifestIdentity.ino || stat.nlink !== 1) fail('stale');
+    if (!(await readRegular(root, manifestRel, true))?.equals(preparedBytes)) fail('stale');
+  }
+  async function verifyForceBackup() {
+    await verifyPreparedManifest();
+    for (const [rel, bytes] of snapshots) {
+      if (bytes && !(await readRegular(root, `${backupRel}/files/${rel}`, true))?.equals(bytes)) fail('stale');
+    }
+  }
+  async function updateManifest(record: typeof manifest & { error?: string; rollbackFailures?: typeof result.rollbackFailures }) {
+    await verifyPreparedManifest();
+    // Replace a verified directory entry; never write through a manifest that another
+    // process may have replaced with a link/hardlink to some other file.
+    const stagedRel = `${backupRel}/.manifest-${crypto.randomUUID()}.tmp`;
+    const stagedPath = path.join(root, stagedRel);
+    const bytes = Buffer.from(JSON.stringify(record, null, 2));
+    const stagedIdentity = await createRecord(stagedRel, bytes);
+    try {
+      if (!(await readRegular(root, stagedRel, true))?.equals(bytes)) fail('stale');
+      await verifyPreparedManifest();
+      await fsp.rename(stagedPath, result.manifestPath);
+      if (!(await readRegular(root, manifestRel, true))?.equals(bytes)) fail('stale');
+    } finally {
+      await noLinks(root, stagedRel);
+      const stat = await statOrMissing(stagedPath);
+      if (stat?.dev === stagedIdentity.dev && stat.ino === stagedIdentity.ino && stat.nlink === 1) await fsp.unlink(stagedPath);
+    }
+  }
   emit('backup', 'completed', 'Retained backup and manifest');
   const changed = new Set<string>();
   let writingReceipt = false;
@@ -544,11 +732,12 @@ export async function runTranslatorMaintenance(
     const beforeRemove = await revalidate();
     if (!beforeRemove.removeEligible || beforeRemove.fingerprint !== authorised.fingerprint) fail('stale');
     emit('extract', 'started', 'Remove only recognised translator payload files');
+    if (mode === 'force-remove') await verifyForceBackup();
     for (const file of fresh.files) {
       const current = await readRegular(root, file.path);
       if (!current || digest(current) !== file.sha256) fail('stale');
-      changed.add(file.path);
       await fsp.unlink(path.join(root, file.path));
+      changed.add(file.path);
       result.removed.push(file.path);
     }
     for (const [rel, data] of payload) {
@@ -558,7 +747,7 @@ export async function runTranslatorMaintenance(
       if (digest((await readRegular(root, rel))!) !== digest(data)) fail('stale');
       result.filesWritten.push(rel);
     }
-    emit('extract', 'completed', mode === 'remove' ? 'Translator payload removed; user data preserved' : 'Compatible payload installed; user settings preserved');
+    emit('extract', 'completed', mode === 'reinstall' ? 'Compatible payload installed; user settings preserved' : 'Translator payload removed; user data preserved');
     writingReceipt = true;
     emit('receipt', 'started', 'Record maintenance ownership without replacing the original baseline');
     if (mode === 'reinstall') {
@@ -583,8 +772,12 @@ export async function runTranslatorMaintenance(
       await noLinks(root, RECEIPT);
       const current = await readRegular(root, RECEIPT);
       if (!current || digest(current) !== digest(snapshots.get(RECEIPT)!)) fail('stale');
-      changed.add(RECEIPT);
       await fsp.unlink(path.join(root, RECEIPT));
+      changed.add(RECEIPT);
+    }
+    if (mode === 'force-remove') {
+      await verifyForceBackup();
+      await updateManifest({ ...manifest, status: 'committed' });
     }
     result.receiptStatus = 'complete';
     result.mutationStatus = 'committed';
@@ -603,7 +796,9 @@ export async function runTranslatorMaintenance(
           const stat = await statOrMissing(path.join(root, rel));
           if (stat && (!stat.isFile() || stat.isSymbolicLink())) fail('linkedPath');
           await fsp.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
-          await fsp.writeFile(path.join(root, rel), original);
+          // A force removal only unlinks existing files. A newly occupied path
+          // belongs to another writer; leave it in place and retain the backup.
+          await fsp.writeFile(path.join(root, rel), original, mode === 'force-remove' ? { flag: 'wx' } : undefined);
           if (digest((await readRegular(root, rel))!) !== digest(original)) fail('stale');
         } else {
           const stat = await statOrMissing(path.join(root, rel));
@@ -618,13 +813,13 @@ export async function runTranslatorMaintenance(
     result.mutationStatus = result.rollbackStatus === 'complete' ? 'rolled-back' : 'partial';
     if (result.mutationStatus === 'rolled-back') { result.removed = []; result.filesWritten = []; result.receipts = []; }
     manifest.status = result.mutationStatus;
-    await fsp.writeFile(result.manifestPath, JSON.stringify({ ...manifest, error: (error as Error).message, rollbackFailures: result.rollbackFailures }, null, 2)).catch(() => undefined);
+    await updateManifest({ ...manifest, error: (error as Error).message, rollbackFailures: result.rollbackFailures }).catch(() => undefined);
     emit('rollback', result.rollbackStatus === 'complete' ? 'completed' : 'failed', 'Pre-operation recovery finished');
     throw Object.assign(error as Error, { maintenanceResult: result, applyResult: result });
   }
   // Manifest finalisation cannot turn a committed install into a false rollback claim.
-  try { await fsp.writeFile(result.manifestPath, JSON.stringify(manifest, null, 2)); }
+  try { if (mode !== 'force-remove') await updateManifest(manifest); }
   catch (error) { result.pendingUserActions.push(`Maintenance committed but the backup manifest status could not be updated: ${(error as Error).message}`); }
-  await pruneEmptyPayloadFolders(root);
+  if (mode !== 'force-remove') await pruneEmptyPayloadFolders(root);
   return result;
 }

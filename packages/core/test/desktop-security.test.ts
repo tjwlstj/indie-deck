@@ -215,6 +215,11 @@ test('Unity cleanup uses opaque cached previews and never promotes ordinary inst
   assert.match(main, /previewTranslatorMaintenance\(registry, profile, options\)/);
   assert.match(main, /runTranslatorMaintenance\(translatorMaintenance/);
   assert.match(main, /input\.kind === 'remove-translator' \|\| input\.kind === 'reinstall-translator'/);
+  assert.match(preload, /previewForce: \(gameId\) => call\('maintenance:previewForce', gameId\)/);
+  const forceHandler = main.slice(main.indexOf("handle('maintenance:previewForce'"), main.indexOf("handle('maintenance:start'"));
+  assert.match(forceHandler, /requireDetectedGame\(gameId\)/);
+  assert.match(forceHandler, /previewTranslatorMaintenance\(registry, profile, \{\}, 'force'\)/);
+  assert.match(main, /\(request\.kind === 'force-remove-translator'\) !== \(translatorMaintenance\.scope === 'force'\)/);
   const publicPreview = main.slice(main.indexOf('function cacheTranslatorMaintenance'), main.indexOf('function requireTranslatorMaintenance'));
   assert.doesNotMatch(publicPreview, /\.\.\.preview|context:|plan: preview/);
   assert.match(main, /request\.kind === 'install' \? installBlockReason/);

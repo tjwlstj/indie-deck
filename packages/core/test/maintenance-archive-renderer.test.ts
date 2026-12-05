@@ -52,8 +52,38 @@ test('confirmation refuses changed game selection and refreshed opaque authority
   assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-a', detail: { ...detail, translatorMaintenance: { ...detail.translatorMaintenance, previewId: 'new-preview' } } }, captured), false);
 });
 
-test('remove/reinstall kinds use existing operation correlation and keep terminal post-state on reload', () => {
-  for (const kind of ['remove-translator', 'reinstall-translator']) {
+test('force confirmation binds the separately inspected files to the current game and game detail revision', () => {
+  const detail = context();
+  const forcePreview = {
+    scope: 'force', supported: true, previewId: 'force-preview', canRemove: true,
+    files: [{ path: 'BepInEx/plugins/old/XUnity.AutoTranslator.Plugin.Core.dll', size: 60, sha256: 'force-digest', managed: false }],
+    preservedPaths: ['BepInEx/plugins/old/CustomTranslator.dll'],
+    warnings: ['An assembly-patching translator remains.'],
+  };
+  const kind = 'force-remove-translator';
+  assert.equal(captureTranslatorMaintenance(detail, kind, false), null);
+  assert.equal(captureTranslatorMaintenance(detail, kind, true, forcePreview), null);
+  assert.equal(captureTranslatorMaintenance(detail, kind, false, { ...forcePreview, scope: 'standard' }), null);
+  assert.equal(captureTranslatorMaintenance(detail, kind, false, { ...forcePreview, files: [] }), null);
+  assert.equal(captureTranslatorMaintenance(detail, kind, false, { ...forcePreview, canRemove: false }), null);
+  const captured = captureTranslatorMaintenance(detail, kind, false, forcePreview);
+  assert.ok(captured);
+  assert.equal(captured.planId, forcePreview.previewId);
+  assert.deepEqual(captured.files, forcePreview.files);
+  assert.deepEqual(captured.preservedPaths, forcePreview.preservedPaths);
+  assert.deepEqual(captured.warnings, forcePreview.warnings);
+  assert.equal(canConfirmTranslatorMaintenance({ selected: detail.profile.id, detail }, captured), true);
+  assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-b', detail }, captured), false);
+  const refreshed = { ...detail, translatorMaintenance: { ...detail.translatorMaintenance, previewId: 'refreshed' } };
+  assert.equal(canConfirmTranslatorMaintenance({ selected: detail.profile.id, detail: refreshed }, captured), false);
+  forcePreview.files[0].path = 'changed.dll';
+  assert.notEqual(captured.files[0].path, forcePreview.files[0].path);
+  forcePreview.warnings.length = 0;
+  assert.equal(captured.warnings.length, 1);
+});
+
+test('translator cleanup kinds use existing operation correlation and keep terminal post-state on reload', () => {
+  for (const kind of ['remove-translator', 'reinstall-translator', 'force-remove-translator']) {
     const operation = createProvisionalOperation({ requestId: 'request', gameId: 'game-a', kind, planId: 'opaque' });
     const progress = reduceOperationProgress(operation, { requestId: 'request', operationId: 'job', gameId: 'game-a', kind, sequence: 1, phase: 'backup' });
     assert.equal(progress.kind, kind);

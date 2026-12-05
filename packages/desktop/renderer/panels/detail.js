@@ -42,6 +42,7 @@ function terminalText(operation) {
     if (outcome.refreshStatus === 'failed') {
       return t('ui.operation.refreshFailed', undefined, 'The file operation finished, but the latest state could not be loaded.');
     }
+    if (operation.kind === 'force-remove-translator') return t('ui.maintenance.forceComplete', undefined, 'Manual translator cleanup complete');
     return operation.kind === 'remove-translator'
       ? t('ui.maintenance.removeComplete', undefined, 'Existing translator cleanup complete')
       : operation.kind === 'reinstall-translator'
@@ -127,6 +128,7 @@ export function operationCard(operation) {
     el(
       'strong',
       null,
+      operation.kind === 'force-remove-translator' ? t('ui.maintenance.forceRemoving', undefined, 'Cleaning up manual translator files…') :
       operation.kind === 'remove-translator'
         ? t('ui.maintenance.removing', undefined, 'Cleaning up existing translator…')
         : operation.kind === 'reinstall-translator'
@@ -176,8 +178,14 @@ export function operationCard(operation) {
   }
 
   if (outcome?.error) card.append(el('div', 'operation-error', outcome.error));
+  if (operation.kind === 'force-remove-translator' && Array.isArray(outcome?.result?.warnings)) {
+    for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
+  }
   const backup = outcome?.result?.backupDirectory ?? outcome?.result?.quarantine ?? outcome?.result?.backupPath ?? outcome?.result?.backup;
   if (typeof backup === 'string') card.append(el('p', 'operation-backup', t('ui.maintenance.backupLocation', { path: backup }, 'Cleanup backup: {path}')));
+  if (operation.kind === 'force-remove-translator' && typeof backup === 'string' && outcome.status === 'success') {
+    card.append(el('p', 'maintenance-help operation-restore-note', t('ui.maintenance.forceRestore', undefined, 'To restore, close the game and copy the files from the backup’s files folder to the same paths in the game folder.')));
+  }
   if (operation.kind === 'reinstall-translator' && outcome?.result?.optionComparison) {
     const comparison = outcome.result.optionComparison;
     const review = el('button', 'ghost operation-comparison-open', t('ui.configComparison.reviewPrevious', undefined, 'Review pre-reinstall options'));

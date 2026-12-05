@@ -264,36 +264,55 @@ function fileList(files) {
   return list;
 }
 
-function confirmMaintenance(context, kind) {
+function confirmMaintenance(context, kind, forcePreview, opener) {
   if (mutationBlocked()) return;
-  const captured = captureTranslatorMaintenance(context, kind);
+  const captured = captureTranslatorMaintenance(context, kind, false, forcePreview);
   if (!captured) return;
-  const optionComparison = context.translatorMaintenance?.optionComparison
-    ? structuredClone(context.translatorMaintenance.optionComparison) : null;
+  const force = kind === 'force-remove-translator';
   document.getElementById('translatorMaintenanceConfirm')?.remove();
   const dialog = el('dialog', 'maintenance-confirm');
   dialog.id = 'translatorMaintenanceConfirm';
-  const heading = el('h2', null, kind === 'remove-translator'
+  const heading = el('h2', null, force
+    ? t('ui.maintenance.confirmForce', undefined, 'Remove the listed manual XUnity.AutoTranslator files?')
+    : kind === 'remove-translator'
     ? t('ui.maintenance.confirmRemove', undefined, 'Remove existing translator files?')
     : t('ui.maintenance.confirmReinstall', undefined, 'Clean up and reinstall the translator?'));
   heading.id = 'translatorMaintenanceConfirmTitle';
   dialog.setAttribute('aria-labelledby', heading.id);
   dialog.append(heading);
+  for (const warning of captured.warnings ?? []) dialog.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   if (kind === 'reinstall-translator') dialog.append(el('p', null,
     t('ui.maintenance.reinstallScope', { version: captured.targetVersion ?? '?' }, 'After cleanup, install the compatible registered translator build {version}. Existing settings are retained.')),
-    renderOptionComparison(optionComparison));
+    renderOptionComparison(structuredClone(context.translatorMaintenance.optionComparison)));
   dialog.append(el('p', null, t('ui.maintenance.confirmScope', { count: captured.files.length }, 'Only these {count} recognized translator files will be backed up and removed.')));
   if (kind === 'reinstall-translator') {
     const candidates = el('details', 'maintenance-cleanup-files');
     candidates.append(el('summary', null, t('ui.maintenance.files', { count: captured.files.length }, '{count} cleanup candidate file(s)')), fileList(captured.files));
     dialog.append(candidates);
   } else dialog.append(fileList(captured.files));
-  dialog.append(el('p', 'maintenance-safety', t('ui.maintenance.preserve', undefined, 'Game files, loaders, unrelated mods, fonts, translation settings and saved translations are kept. Unknown or unsafe files block automatic cleanup.')));
+  if (force) {
+    dialog.append(el('p', 'maintenance-safety', t('ui.maintenance.forcePreserve', undefined, 'The loader, other mods, fonts, settings and saved translations stay in the game folder.')));
+    if (captured.preservedPaths.length) {
+      const details = el('details', 'maintenance-preserved-paths');
+      const list = el('ul', 'maintenance-files');
+      for (const path of captured.preservedPaths) {
+        const row = el('li');
+        row.append(el('code', null, path)); list.append(row);
+      }
+      details.append(el('summary', null, t('ui.maintenance.protectedPaths', undefined, 'Paths protected during cleanup')), list);
+      dialog.append(details);
+    }
+    dialog.append(el('p', 'maintenance-help', t('ui.maintenance.forceBackup', undefined, 'The backup is saved under .indiedeck/backups in this game folder.')));
+  } else {
+    dialog.append(el('p', 'maintenance-safety', t('ui.maintenance.preserve', undefined, 'Game files, loaders, unrelated mods, fonts, translation settings and saved translations are kept. Unknown or unsafe files block automatic cleanup.')));
+  }
   dialog.append(el('p', 'maintenance-safety', t('ui.maintenance.closeGame', undefined, 'Close the game and external translation tools first. Keep the backup until you have checked the game.')));
   const actions = el('div', 'maintenance-actions');
   const cancel = el('button', 'ghost', t('ui.maintenance.cancel', undefined, 'Cancel'));
   cancel.addEventListener('click', () => dialog.close());
-  const confirm = el('button', 'primary translator-confirm', kind === 'remove-translator'
+  const confirm = el('button', 'primary translator-confirm', force
+    ? t('ui.maintenance.forceConfirmAction', { count: captured.files.length }, 'Back up and remove {count} file(s)')
+    : kind === 'remove-translator'
     ? t('ui.maintenance.remove', undefined, 'Clean up existing translator')
     : t('ui.maintenance.reinstall', undefined, 'Clean up and reinstall'));
   confirm.addEventListener('click', () => {
@@ -309,10 +328,35 @@ function confirmMaintenance(context, kind) {
   });
   actions.append(cancel, confirm);
   dialog.append(actions);
-  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (opener?.isConnected && !opener.disabled) opener.focus({ preventScroll: true });
+  }, { once: true });
   document.body.append(dialog);
   dialog.showModal();
   cancel.focus({ preventScroll: true }); dialog.scrollTop = 0;
+}
+
+async function reviewForceCleanup(context, button, status) {
+  if (mutationBlocked() || button.disabled) return;
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = t('ui.maintenance.forceChecking', undefined, 'Looking for manually installed translator files…');
+  try {
+    const preview = await api.maintenance.previewForce(context.profile.id);
+    if (state.view !== 'library' || !button.isConnected || state.detail !== context || state.selected !== context.profile.id || mutationBlocked()) return;
+    if (!preview?.canRemove || !preview.files?.length) {
+      status.textContent = preview?.blockedReason || t('ui.maintenance.reason.forceAbsent', undefined, 'No manually installed XUnity.AutoTranslator files were found for cleanup.');
+      for (const warning of preview?.warnings ?? []) status.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
+      return;
+    }
+    status.hidden = true;
+    confirmMaintenance(context, 'force-remove-translator', preview, button);
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    button.disabled = mutationBlocked();
+  }
 }
 
 export function renderTranslatorMaintenance(panel, context) {
@@ -342,7 +386,13 @@ export function renderTranslatorMaintenance(panel, context) {
   const reinstall = el('button', 'primary translator-reinstall', t('ui.maintenance.reinstall', undefined, 'Clean up and reinstall'));
   reinstall.disabled = !presentation.canReinstall;
   reinstall.addEventListener('click', () => confirmMaintenance(context, 'reinstall-translator'));
-  actions.append(remove, reinstall);
-  card.append(actions);
+  const force = el('button', 'ghost translator-force-remove', t('ui.maintenance.forceReview', undefined, 'Review manual XUnity force cleanup…'));
+  force.disabled = mutationBlocked();
+  const status = el('div', 'maintenance-help maintenance-force-status');
+  status.hidden = true;
+  status.setAttribute('role', 'status');
+  force.addEventListener('click', () => void reviewForceCleanup(context, force, status));
+  actions.append(remove, reinstall, force);
+  card.append(actions, status);
   panel.append(card);
 }

@@ -17,7 +17,21 @@ export function translatorMaintenancePresentation(context, blocked = false) {
 }
 
 /** Capture the shown authority before opening confirmation; never rebuild it from DOM paths. */
-export function captureTranslatorMaintenance(context, kind, blocked = false) {
+export function captureTranslatorMaintenance(context, kind, blocked = false, forcePreview) {
+  if (kind === 'force-remove-translator') {
+    if (blocked || !hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
+        forcePreview?.scope !== 'force' || !forcePreview.supported || !forcePreview.canRemove ||
+        !forcePreview.previewId || !Array.isArray(forcePreview.files) || !forcePreview.files.length) return null;
+    return {
+      gameId: context.profile.id,
+      kind,
+      planId: forcePreview.previewId,
+      detailPreviewId: context.translatorMaintenance.previewId,
+      files: forcePreview.files.map((file) => ({ ...file })),
+      preservedPaths: [...(forcePreview.preservedPaths ?? [])],
+      warnings: [...(forcePreview.warnings ?? [])],
+    };
+  }
   const presentation = translatorMaintenancePresentation(context, blocked);
   if (kind !== 'remove-translator' && kind !== 'reinstall-translator') return null;
   if (!(kind === 'remove-translator' ? presentation.canRemove : presentation.canReinstall)) return null;
@@ -34,5 +48,5 @@ export function captureTranslatorMaintenance(context, kind, blocked = false) {
 export function canConfirmTranslatorMaintenance(state, captured) {
   return Boolean(captured && state.selected === captured.gameId &&
     state.detail?.profile?.id === captured.gameId &&
-    state.detail?.translatorMaintenance?.previewId === captured.planId);
+    state.detail?.translatorMaintenance?.previewId === (captured.detailPreviewId ?? captured.planId));
 }

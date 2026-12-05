@@ -203,6 +203,7 @@ try {
     '[smoke] browser companion metadata',
     '[smoke] library keyboard focus and settings navigation',
     '[smoke] old/current options',
+    '[smoke] nested manual plugin',
     '[smoke] targeted translation settings repair',
     '[smoke] live installation log retained',
     '[smoke] mocked security gates',
