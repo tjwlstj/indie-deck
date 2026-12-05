@@ -5,27 +5,34 @@ workflow builds on Windows, verifies the packaged application, creates checksums
 and publishes a GitHub Release only after every gate passes. A draft is used
 while assets are attached, so the updater cannot observe a partial release.
 
+For the Korean operator guide, including failed run diagnosis and public asset
+verification, see [릴리즈 운영 가이드](release-operations.ko.md).
+
 ## 1. Prepare the version
 
-Use Node 22.12 or newer. Update the version in all six manifests:
+Use Node 22.12 or newer. Update the launcher version in these four manifests.
 
 - `package.json`
 - `packages/core/package.json`
 - `packages/cli/package.json`
 - `packages/desktop/package.json`
-- `extensions/browser-companion/manifest.json`
-- `extensions/browser-companion/manifest.firefox.json`
+
+The browser companion is independently versioned. When its version changes,
+keep its Chromium and Firefox manifests in `extensions/browser-companion/`
+in sync with each other.
 
 Keep every `@indiedeck/core` workspace dependency at that exact version, update
 `CHANGELOG.md`, then refresh the lockfile with `npm install`. Confirm the release
-metadata before committing:
+metadata before committing.
 
 ```powershell
-npm run release:check
+$version = node -p "require('./package.json').version"
+$tag = "v$version"
+npm run release:check -- $tag
 npm run verify
 npm run desktop:flow
 npm run desktop:history
-npm audit --audit-level=high
+npm audit --audit-level=moderate
 npm run dist:win
 npm run package:check
 git diff --check
@@ -69,8 +76,9 @@ packaging.
 Before publication `npm run package:check` opens the packaged ASAR to assert
 that the desktop entry point, renderer, core runtime, updater, registry and
 locale data are present. It also verifies `app-update.yml`, `latest.yml` and the
-exact installer/portable filenames. The workflow then smoke-tests the unpacked
-application and portable wrapper, silently installs NSIS, boots that installed
+exact installer/portable filenames. The checklist for checking the staged files
+and the downloaded public release is in the [operations guide](release-operations.ko.md).
+The workflow then smoke-tests the unpacked application and portable wrapper, silently installs NSIS, boots that installed
 copy, runs its uninstaller, and requires rendered screenshots, zero exit codes
 and complete removal of the isolated install directory.
 

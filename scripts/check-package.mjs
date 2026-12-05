@@ -4,6 +4,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { extractFile, listPackage } from '@electron/asar';
 import yaml from 'js-yaml';
+import { assertInstallerMetadata } from './check-release-assets.mjs';
 
 const archive = path.resolve(
   process.argv.slice(2).find((arg) => arg !== '--runtime-only') ?? path.join('release', 'win-unpacked', 'resources', 'app.asar'),
@@ -250,25 +251,13 @@ if (
 }
 
 const installerSize = fs.statSync(installerPath).size;
-const installerSha512 = crypto
-  .createHash('sha512')
-  .update(fs.readFileSync(installerPath))
-  .digest('base64');
-
+const installerHash = crypto.createHash('sha512');
+for await (const chunk of fs.createReadStream(installerPath)) installerHash.update(chunk);
 const latest = yaml.load(fs.readFileSync(latestPath, 'utf8'));
-const updaterFile = latest?.files?.[0];
-if (
-  !latest ||
-  latest.version !== version ||
-  latest.path !== installerName ||
-  latest.sha512 !== installerSha512 ||
-  !Array.isArray(latest.files) ||
-  latest.files.length !== 1 ||
-  updaterFile?.url !== installerName ||
-  updaterFile?.size !== installerSize ||
-  updaterFile?.sha512 !== installerSha512
-) {
-  console.error('[package] latest.yml does not exactly match the version, name, size and SHA-512 of the NSIS installer');
+try {
+  assertInstallerMetadata(latest, version, installerName, installerSize, installerHash.digest('base64'));
+} catch (error) {
+  console.error('[package] ' + error.message);
   process.exit(1);
 }
 

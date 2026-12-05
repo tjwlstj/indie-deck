@@ -19,8 +19,17 @@ test('release validation allows independent extension versions while requiring b
       packages: Object.fromEntries(['', 'packages/core', 'packages/cli', 'packages/desktop'].map(name => [name, { version: rootVersion }])) }));
     const folder = path.join(fixture, 'extensions/browser-companion'); await fs.mkdir(folder, { recursive: true });
     for (const name of ['manifest.json', 'manifest.firefox.json']) await fs.writeFile(path.join(folder, name), JSON.stringify({ manifest_version: 3, version: '0.2.0' }));
-    const run = () => spawnSync(process.execPath, [path.join(fixture, 'scripts/check-release.mjs'), 'v' + rootVersion], { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+    const run = (args = ['v' + rootVersion], env = {}) => spawnSync(process.execPath,
+      [path.join(fixture, 'scripts/check-release.mjs'), ...args], {
+        env: { ...process.env, GITHUB_REF_TYPE: '', GITHUB_REF_NAME: '', ...env },
+        windowsHide: true, encoding: 'utf8', timeout: 10000,
+      });
+    assert.match(run().stderr, /CHANGELOG/);
+    await fs.writeFile(path.join(fixture, 'CHANGELOG.md'), '## [' + rootVersion + '] - 2026-12-05\n');
     assert.equal(run().status, 0);
+    assert.equal(run([], { GITHUB_REF_TYPE: 'branch', GITHUB_REF_NAME: 'main' }).status, 0);
+    assert.equal(run([], { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'v0.0.1' }).status, 1);
+    assert.equal(run([], { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'v' + rootVersion }).status, 0);
     await fs.writeFile(path.join(folder, 'manifest.firefox.json'), JSON.stringify({ manifest_version: 3, version: '0.2.1' }));
     assert.equal(run().status, 1);
     await fs.writeFile(path.join(folder, 'manifest.firefox.json'), JSON.stringify({ manifest_version: 3, version: '0.2.0' }));

@@ -35,7 +35,9 @@
     "pack:win": "npm run build && electron-builder --win dir --x64",
     "dist:win": "npm run verify && electron-builder --win nsis portable --x64 --publish never",
     "package:check": "node scripts/check-package.mjs",
-    "release:check": "node scripts/check-release.mjs"
+    "release:check": "node scripts/check-release.mjs",
+    "release:doctor": "node scripts/release-doctor.mjs",
+    "release:assets": "node scripts/check-release-assets.mjs"
   },
   "dependencies": {
     "@indiedeck/core": "0.1.23",

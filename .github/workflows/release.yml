@@ -137,7 +137,7 @@ jobs:
 
       - name: Save installer readability evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: release-installer-readability
           path: out/installer-readability/
@@ -163,7 +163,7 @@ jobs:
 
       - name: Save packaged gaming startup evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: release-gaming-startup
           path: out/gaming-packaged-startup/
@@ -223,32 +223,9 @@ jobs:
             throw 'Uninstaller left the installation directory behind'
           }
 
-      - name: Create checksums
+      - name: Create and verify release checksums
         shell: pwsh
-        run: |
-          $version = node -p "require('./package.json').version"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read package version' }
-
-          $names = @(
-            "IndieDeck-Setup-$version-x64.exe"
-            "IndieDeck-Setup-$version-x64.exe.blockmap"
-            "IndieDeck-Portable-$version-x64.exe"
-            'latest.yml'
-          )
-          $files = foreach ($name in $names) {
-            $path = Join-Path $PWD "release\$name"
-            if (-not (Test-Path -LiteralPath $path)) {
-              throw "Missing release artifact: $name"
-            }
-            Get-Item -LiteralPath $path
-          }
-
-          $lines = foreach ($file in ($files | Sort-Object Name)) {
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
-            "$hash  $($file.Name)"
-          }
-          $checksumPath = Join-Path $PWD 'release\SHA256SUMS.txt'
-          [IO.File]::WriteAllLines($checksumPath, $lines, [Text.UTF8Encoding]::new($false))
+        run: ./scripts/prepare-release-assets.ps1 -Tag $env:GITHUB_REF_NAME
 
       - name: Publish GitHub Release
         shell: pwsh

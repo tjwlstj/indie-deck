@@ -65,9 +65,16 @@ for (const entry of packages) {
   }
 }
 
-const tag = process.argv[2] ?? process.env.GITHUB_REF_NAME;
+const tag = process.argv[2] ?? (process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined);
 if (tag && tag !== `v${expected}`) {
   failures.push(`tag ${tag} does not match package version v${expected}`);
+}
+
+if (tag) {
+  const changelog = path.join(root, 'CHANGELOG.md');
+  const hasReleaseNotes = fs.existsSync(changelog) && fs.readFileSync(changelog, 'utf8')
+    .split(/\r?\n/).some(line => line.startsWith(`## [${expected}]`));
+  if (!hasReleaseNotes) failures.push(`CHANGELOG.md is missing the section for ${expected}`);
 }
 
 if (failures.length > 0) {

@@ -70,6 +70,11 @@ jobs:
         if: runner.os == 'Windows' && matrix.node == '24.x'
         run: node scripts/build-ci-win.mjs
 
+      - name: Create and verify release checksums
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        shell: pwsh
+        run: ./scripts/prepare-release-assets.ps1
+
       - name: Inspect installer wizard readability
         if: runner.os == 'Windows' && matrix.node == '24.x'
         env:
@@ -78,7 +83,7 @@ jobs:
 
       - name: Save installer readability evidence
         if: always() && runner.os == 'Windows' && matrix.node == '24.x'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: installer-readability
           path: out/installer-readability/
@@ -101,7 +106,7 @@ jobs:
 
       - name: Save packaged gaming startup evidence
         if: always() && runner.os == 'Windows' && matrix.node == '24.x'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: packaged-gaming-startup
           path: out/gaming-packaged-startup/
@@ -110,7 +115,7 @@ jobs:
 
       - name: Save synthetic desktop screenshots
         if: runner.os == 'Windows' && matrix.node == '24.x'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: desktop-smoke-screenshots
           path: |
@@ -174,7 +179,7 @@ jobs:
 
       - name: Save browser panel evidence
         if: always() && runner.os == 'Linux' && matrix.node == '24.x'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: browser-panel
           path: out/browser-panel/

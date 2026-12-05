@@ -346,8 +346,9 @@ contact the public feed or run a real NSIS updater. Packaging checks separately
 verify the real installer, blockmap and feed metadata; a public update driven by
 the new 0.1.3 UI still requires a later `0.1.3 → N+1` release pair.
 
-Maintainers can find the versioning, tag, artifact, signing and updater procedure
-in [docs/releasing.md](docs/releasing.md).
+Maintainers can find the versioning, tag, signing and updater procedure in
+[Releasing IndieDeck](docs/releasing.md). 실패한 GitHub Actions 실행 진단과 공개 파일 검증은
+[릴리즈 운영 가이드](docs/release-operations.ko.md)에서 확인할 수 있습니다.
 
 ## Use
 
