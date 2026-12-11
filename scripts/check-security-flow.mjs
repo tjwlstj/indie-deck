@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
@@ -12,17 +13,25 @@ const locale = process.argv[2] ?? 'ko';
 const packaged = process.argv.includes('--packaged');
 assert.ok(['ko', 'en'].includes(locale), 'Choose ko or en for the security flow.');
 assert.ok(process.argv.slice(3).every((arg) => arg === '--packaged'), 'Only the fixed --packaged option is supported.');
-const workspace = path.resolve('.'), parent = path.join(workspace, 'out');
+const workspace = path.resolve('.'), output = path.join(workspace, 'out');
+await fs.mkdir(output, { recursive: true });
+// Keep evidence in this checkout. Only the disposable local Windows fixture
+// needs to be on C:, even when the source and packaged app live elsewhere.
+let parent = output;
 if (process.platform === 'win32' && process.env.GITHUB_ACTIONS !== 'true') {
-  assert.equal(path.parse(parent).root.toLowerCase(), 'c:\\', 'Local fixtures must stay in the C drive workspace.');
+  const onC = directory => path.parse(directory).root.toLowerCase() === 'c:\\';
+  if (!onC(parent)) parent = path.resolve(os.tmpdir());
+  if (!onC(parent)) parent = path.join(os.homedir(), 'AppData', 'Local', 'Temp');
+  assert.ok(onC(parent), 'Local security fixtures require a temporary directory on the C drive.');
+  parent = await fs.realpath(parent);
+  assert.ok(onC(parent), 'Local security fixtures must resolve to the C drive.');
 }
-await fs.mkdir(parent, { recursive: true });
 const temporary = await fs.mkdtemp(path.join(parent, 'security-flow-'));
 const dataDir = path.join(temporary, 'data'), gamesRoot = path.join(temporary, 'games');
 const game = path.join(gamesRoot, 'Security Test Game');
 const suffix = packaged ? '-packaged' : '';
-const screenshot = path.join(parent, `desktop-security-${locale}${suffix}.png`);
-const log = path.join(parent, `desktop-security-${locale}${suffix}.log`);
+const screenshot = path.join(output, `desktop-security-${locale}${suffix}.png`);
+const log = path.join(output, `desktop-security-${locale}${suffix}.log`);
 const executable = packaged ? path.join(workspace, 'release', 'win-unpacked', 'IndieDeck.exe') : createRequire(import.meta.url)('electron');
 
 function fakeExe() {

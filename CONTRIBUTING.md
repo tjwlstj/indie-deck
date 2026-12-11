@@ -57,8 +57,9 @@ Entries go in [`registry/translators.json`](registry/translators.json) or
 
 - `installedMarkers` must be specific enough that an unrelated folder cannot
   match. Prefer a full path to a named file over a directory name.
-- Asset names must match the real release assets. `indiedeck registry check
-  --online` compares them against GitHub.
+- Check asset names against the files in the upstream release. `indiedeck
+  registry check --online` compares stable version numbers only. Verify package
+  contents and compatibility separately before changing a pin.
 - If a tool is closed source or not distributed through a fetchable release, mark
   it `detectOnly: true` and give it a `homepage`. IndieDeck detects it and links
   out; it does not scrape or bundle it.
@@ -66,9 +67,8 @@ Entries go in [`registry/translators.json`](registry/translators.json) or
 ## Code
 
 ```bash
-npm install
-npm run build
-npm test
+npm ci
+npm run verify
 ```
 
 TypeScript with erasable-only syntax (no enums, no parameter properties) so the

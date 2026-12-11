@@ -5,6 +5,7 @@ import {
   applyPlan,
   auditGame,
   auditLibrary,
+  compareVersions,
   summariseAudit,
   readGameConfig,
   planConfigChanges,
@@ -549,27 +550,46 @@ export async function cmdRoot(ctx: Ctx): Promise<number> {
 
 /* ---------------------------------------------------------------- registry */
 
+type ReleaseState = 'behind' | 'current' | 'ahead' | 'dynamic' | 'unknown';
+
+function releaseState(pinned: string, latest: string): ReleaseState {
+  if (pinned === 'latest') return 'dynamic';
+  // compareVersions also understands Unity streams and arbitrary numeric
+  // fragments. Only order plain release numbers from GitHub's stable feed.
+  const numeric = (s: string) => /^\d+(?:\.\d+)*$/.test(s) && s.split('.').every((n) => Number.isSafeInteger(Number(n)));
+  if (!numeric(pinned) || !numeric(latest)) return 'unknown';
+  const order = compareVersions(pinned, latest);
+  return order < 0 ? 'behind' : order > 0 ? 'ahead' : 'current';
+}
+
 export async function cmdRegistry(ctx: Ctx): Promise<number> {
   const sub = ctx.args[0] ?? 'check';
 
   if (sub === 'check') {
     const issues = validateRegistry(ctx.reg);
-    const online: { component: string; pinned: string; latest: string; stale: boolean }[] = [];
+    const online: { component: string; pinned: string; latest: string; state: ReleaseState; stale: boolean | null }[] = [];
 
     if (bool(ctx.flags, 'online')) {
       const repos = new Map<string, string>();
-      for (const t of ctx.reg.translators) if (t.repo && t.versions.length > 0) repos.set(t.repo, t.versions[0]!.version);
-      for (const l of ctx.reg.loaders) {
-        const gh = l.versions.find((v) => v.assets['x64']?.type === 'github-release')?.assets['x64'];
-        if (gh?.repo) repos.set(gh.repo, l.versions[0]!.version);
+      for (const translator of ctx.reg.translators) {
+        const stable = translator.versions.find((v) => v.channel === 'stable');
+        if (translator.repo && stable) repos.set(translator.repo, stable.version);
+      }
+      // Multiple loaders can share one repo, e.g. stable BepInEx 5 and preview 6.
+      for (const loader of ctx.reg.loaders) {
+        const stable = loader.versions.find((v) => v.channel === 'stable' && v.assets.x64?.type === 'github-release');
+        const repo = stable?.assets.x64?.repo;
+        if (repo && stable) repos.set(repo, stable.version);
       }
       for (const [repo, pinned] of repos) {
         try {
-          const latest = await latestReleaseTag(repo);
-          const clean = latest.tag.replace(/^v/, '');
-          online.push({ component: repo, pinned, latest: clean, stale: !clean.startsWith(pinned) && !pinned.startsWith(clean) });
+          const latest = (await latestReleaseTag(repo)).tag.replace(/^v(?=\d)/i, '');
+          if (!latest || /[\x00-\x20\x7f]/.test(latest)) throw new Error('Invalid release tag.');
+          const state = releaseState(pinned, latest);
+          const stale = state === 'unknown' || state === 'dynamic' ? null : state === 'behind';
+          online.push({ component: repo, pinned, latest, state, stale });
         } catch (err) {
-          online.push({ component: repo, pinned, latest: `error: ${(err as Error).message}`, stale: false });
+          online.push({ component: repo, pinned, latest: `error: ${(err as Error).message}`, state: 'unknown', stale: null });
         }
       }
     }
@@ -602,12 +622,12 @@ export async function cmdRegistry(ctx: Ctx): Promise<number> {
               repo: o.component,
               pinned: o.pinned,
               latest: o.stale ? c.yellow(o.latest) : o.latest,
-              state: o.stale ? c.yellow('behind') : c.green('current'),
+              state: o.state === 'current' ? c.green(o.state) : o.state === 'dynamic' ? c.dim(o.state) : c.yellow(o.state),
             })),
             [
               { header: t('cli.column.repo', undefined, 'REPO'), key: 'repo', max: 40 },
               { header: t('cli.column.pinned', undefined, 'PINNED'), key: 'pinned', max: 16 },
-              { header: t('cli.column.latest', undefined, 'LATEST'), key: 'latest', max: 20 },
+              { header: t('cli.column.latest', undefined, 'LATEST'), key: 'latest', max: 28 },
               { header: '', key: 'state', max: 10 },
             ],
           ),

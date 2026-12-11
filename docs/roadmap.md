@@ -1,14 +1,13 @@
 # Roadmap
 
-IndieDeck focuses on a game's engine, runtime, loader, translator, config and
-compatibility. A proposed acquisition layer extends that work to downloaded
-game packages and official-client handoffs, while preserving the installation
-owner and the evidence behind each version.
+IndieDeck identifies a game's engine and runtime, selects compatible loaders
+and translators, and manages configuration and local installations.
 
 The 2026-11-02 research and implementation proposal is in
-[store-install-update-plan.md](store-install-update-plan.md). Managed full-ZIP
-product/version installation is **CURRENT in v0.1.6**; store
-providers, additional archive formats and save migration remain **PLANNED**.
+[store-install-update-plan.md](store-install-update-plan.md). As of v0.1.29,
+IndieDeck manages full ZIP installations, opens official store and client
+links, and imports reviewed product links and artwork. Store entitlement
+checks, additional installation formats and save migration remain open.
 
 ```
 Game → Engine → Runtime → Compatibility → Translation → Mods → Config → Health → Launch
@@ -138,8 +137,12 @@ The detailed contract and remaining acceptance criteria live in
       argument/open-only/manual fallback and targeted refresh. This does not
       install, update or own MTool or its external game changes. Actual translation
       remains a per-game manual verification.
-- [x] Bounded Unity XUnity payload cleanup/reinstall with preview, retained backups,
-      original-baseline receipt inheritance and process-local failure rollback
+- [x] XUnity cleanup and reinstall with preview, retained backups, original
+      receipt baselines and rollback on failure within the running process
+- [x] Review conflicting files before replacing them after cleanup of a manual
+      install. Include a compatible TMP font or retry the font separately.
+- [x] Open the detected XUnity translation folder or reveal the generated file
+      in Explorer, with a recheck after the game creates new output.
 - [x] Classic ZIP game recognition and side-by-side version import with source hashes,
       optional labels and automatic library registration; 7z/RAR recognition only
 - [ ] General maintenance across loaders/patchers and durable original-baseline chains
@@ -151,7 +154,7 @@ The detailed contract and remaining acceptance criteria live in
 - [ ] Verify local MTool automatic game selection and actual translation with
       representative real games; documented argument support is not runtime proof
 
-## P1.7 — Downloaded games and store handoffs (PARTIAL / v0.1.7)
+## P1.7 — Downloaded games and store handoffs
 
 - [x] Research local packages versus official-client/API ownership and map the
       existing ZIP/import/queue/receipt implementation to the required work
@@ -165,8 +168,8 @@ The detailed contract and remaining acceptance criteria live in
 - [ ] Selected download-folder candidates and validated archive-format expansion
 - [x] Fixed official store/login/library pages in the default browser and selected
       official-client protocol handoffs; login/ownership/completion stay unverified
-- [x] Optional explicit-click browser companion product-link export and reviewed
-      connection to a managed product; no browser session import or file installation
+- [x] Browser Companion product-link export, optional artwork preview and reviewed
+      connections to games or managed products. Authentication stays in the browser.
 - [ ] Observe official-client/installer completion and reconcile external updates
 - [ ] Optional itch.io butlerd provider after pinned API, binary and auth validation
 - [ ] Native Messaging host with per-browser extension identities and lifecycle tests
@@ -176,10 +179,13 @@ criteria are recorded in [the implementation plan](store-install-update-plan.md)
 Browser/OAuth research and the current connection scope are recorded in
 [browser/store integration](browser-store-integration.md).
 
-## P1 — GameSession
+## P1 — Game sessions
 
 - [ ] `beforeLaunch` → compatibility check → launch → `afterLaunch`
-- [ ] Playtime, last played, running state
+- [x] Track starting and running child processes launched by IndieDeck and
+      prevent duplicate launches. Tracking ends when that child exits, even
+      if it hands off to another process.
+- [ ] Playtime and last-played history
 - [ ] Save backup around a session
 - [ ] Post-exit health audit
 
@@ -193,9 +199,11 @@ Browser/OAuth research and the current connection scope are recorded in
 
 ## P2 — Library
 
-- [x] Local cover art and Steam artwork lookup/explicit selection (v0.1.5)
+- [x] Local and manual covers, Steam artwork lookup and experimental GOG search
+- [x] Persistent favourites, sorting, duplicate filters and purchase-store labels
+- [x] Prioritised discovery with a per-drive budget and in-session resume
 - [ ] Generalised store metadata and product identity
-- [ ] Favourites, tags, sorting, recently played
+- [ ] Custom tags and recently played games
 
 ## P2 — Translation Broker
 
@@ -211,7 +219,7 @@ provider instead of the game's config file.
 ## P3
 
 - [ ] Local LLM translation with dialogue context
-- [ ] Fullscreen / gamepad UI
+- [x] Fullscreen gaming mode with keyboard and standard gamepad navigation
 - [ ] Themes
 
 ---
@@ -219,9 +227,8 @@ provider instead of the game's config file.
 ## Deliberately out of scope
 
 Checkout/payment processing, being a game store, emulator frontends and hosting
-mods remain outside this roadmap. Downloaded-file installation and selected
-official-client/API integrations remain planned in P1.7; current local ZIP
-version management does not establish store download or entitlement support.
+mods remain outside this roadmap. P1.7 separates managed local installations
+from external store downloads, ownership and client-side installation status.
 
 ## Principles these follow
 

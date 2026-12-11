@@ -5,6 +5,10 @@ Versioning while the project is pre-1.0.
 
 ## [Unreleased]
 
+- `registry check --online`이 GitHub 안정판의 버전 번호 전체를 비교합니다. 조회 실패는 `unknown`, 버전을 고정하지 않은 항목은 `dynamic`으로 표시합니다. 두 경우 JSON의 `stale`은 `null`입니다.
+- Windows에서 다른 드라이브에 둔 프로젝트도 독립 보안 검사를 실행할 수 있습니다. 모의 게임은 C 드라이브에 만들고 로그와 화면은 프로젝트의 `out`에 저장합니다.
+- `npm run typecheck`가 모든 TypeScript 프로젝트를 다시 빌드해 형식 오류를 검사합니다.
+
 ## [0.1.29] - 2026-12-05
 
 - Unity 게임 상세의 **번역 파일**에서 XUnity가 현재 사용하는 번역 폴더를 열거나, 자동 생성 파일을 탐색기에서 바로 선택할 수 있습니다. 대상 언어를 바꾼 게임은 기존 언어 폴더도 찾아갈 수 있습니다.

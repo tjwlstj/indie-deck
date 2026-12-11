@@ -24,7 +24,7 @@
     "postinstall": "node scripts/prepare-node-gyp.mjs",
     "build": "tsc --build",
     "clean": "tsc --build --clean",
-    "typecheck": "tsc --build --dry 2>&1 || tsc --build",
+    "typecheck": "tsc --build --force",
     "test": "node --test --experimental-strip-types packages/core/test/*.test.ts",
     "registry:check": "node --experimental-strip-types packages/cli/src/index.ts registry check",
     "verify": "npm run build && npm test && npm run registry:check",

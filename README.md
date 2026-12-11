@@ -117,16 +117,11 @@ does not gain a new antivirus gate. OS-wide firewalls, a game-execution sandbox
 and guaranteed malware detection are outside this change. See
 [security scope, sources and verification](docs/security-design.md).
 
-Post-fix Korean/English source flows and local packaged ASAR security/history
-checks passed on Electron 43.8.7. The IPC check accepts only the same pathname's
-literal `~` and `%7E` spelling while preserving exact window/frame/document
-authority. Source verification reported 532 tests: 530 passed, none failed and
-two skipped, plus build and registry checks. The actual portable artifact also
-passed normal and native 8.3 TEMP/TMP startup checks with exit zero and screenshots.
-Exact-commit CI and public release remain separate checkpoints in
-[the verification record](docs/security-design.md#verification-checkpoints).
-The real native-engine evidence remains a separate unchanged 77-byte text
-fixture; it does not establish game safety or public release completion.
+The [v0.1.11 verification record](docs/security-design.md#verification-checkpoints)
+documents the Korean and English desktop checks, packaged security and history
+flows, and portable startup with normal and Windows 8.3 temporary paths.
+The native Defender observation covered one 77-byte text fixture. It provides
+no verdict about a user's games.
 
 ![The translation settings panel](docs/media/config.png)
 
@@ -245,7 +240,7 @@ Requires Node 22.12+ (24+ recommended). No native dependencies.
 ```bash
 git clone https://github.com/tjwlstj/indie-deck.git
 cd indie-deck
-npm install
+npm ci
 npm run build
 npm link --workspace packages/cli   # optional: puts `indiedeck` on PATH
 ```
@@ -474,9 +469,12 @@ Everything the resolver knows lives in plain JSON, separate from the code:
 | [`compat.json`](registry/compat.json) | the compatibility rules |
 | [`fonts.json`](registry/fonts.json) | TMP font atlases mapped to Unity version ranges |
 
-`indiedeck registry check` validates every cross-reference; `--online` compares
-the pinned versions against upstream GitHub releases so staleness is visible
-rather than silent.
+`indiedeck registry check` checks the registry's structure and cross-references.
+Add `--online` for an advisory comparison with the latest stable GitHub releases.
+The report compares numeric versions (`behind`, `current`, `ahead`) and marks
+floating `latest` entries as `dynamic`. Failed lookups and incomparable versions
+show `unknown`. JSON consumers should read `online[].state`. The `stale` field
+is `null` for `dynamic` and `unknown`. Only structural errors fail the command.
 
 ## Tools it knows about
 
@@ -518,18 +516,23 @@ detect-and-link-only.
 ## Development
 
 ```bash
-npm run build      # tsc --build across the workspace
-npm test           # node:test, no test framework dependency
+npm run verify           # build, node:test and offline registry validation
+npm run typecheck        # force a full TypeScript build of the referenced projects
+npm run desktop:flow     # offline Korean and English launcher checks
+npm run desktop:history  # verify saved comparisons across app restarts
 ```
 
-Sources are TypeScript with erasable-only syntax, so `node --experimental-strip-types`
-runs them directly without a build step.
+Run these commands from the repository root after `npm ci`. The desktop checks
+use synthetic games and isolated launcher profiles. Screenshots go in `out/`.
+On Windows, `node scripts/check-security-flow.mjs ko` runs the standalone
+mock scanner check after a build. A checkout on another drive keeps its
+temporary security fixture on C and saves the log and screenshot in `out/`.
 
 ## Roadmap
 
-Safety (transactional installs, download integrity, the desktop trust boundary),
-the versioned config manager and Windows distribution are in place. Next up: a
-game session layer, mod profiles and independently refreshable registry data.
+IndieDeck tracks the child processes it launches, supports fullscreen gamepad
+navigation and manages local ZIP installations. Playtime history, mod profiles
+and independently refreshable registry data remain open work.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Extending it
