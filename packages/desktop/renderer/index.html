@@ -8,6 +8,7 @@
     />
     <title>IndieDeck</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="status.css" />
   </head>
   <body>
     <!--
@@ -269,9 +270,35 @@
     </aside>
 
     <footer class="statusbar">
-      <span id="status" data-i18n="ui.app.loading">Loading library…</span>
+      <span class="status-summary" role="status" aria-atomic="true">
+        <strong id="statusTone" class="status-tone" hidden></strong>
+        <span id="status" data-i18n="ui.app.loading">Loading library…</span>
+      </span>
+      <button type="button" class="ghost" id="dismissStatus" data-i18n="ui.messages.dismiss" hidden>Dismiss</button>
       <span id="counts" class="muted"></span>
+      <button type="button" id="openStatusMessages" class="ghost" aria-haspopup="dialog" aria-controls="statusMessagesDialog">
+        <span data-i18n="ui.messages.open">Messages</span>
+        <span id="statusMessagesCount" hidden></span>
+      </button>
     </footer>
+
+    <dialog id="statusMessagesDialog" class="library-options-dialog" aria-labelledby="statusMessagesHeading" aria-describedby="statusMessagesHint">
+      <div class="messages-head">
+        <h2 id="statusMessagesHeading" data-i18n="ui.messages.heading">Recent messages</h2>
+        <button type="button" class="ghost" id="closeStatusMessages" data-i18n="ui.messages.close" autofocus>Close</button>
+      </div>
+      <p id="statusMessagesHint" data-i18n="ui.messages.hint">The last 20 messages stay in this window until you close or reload it.</p>
+      <div class="messages-controls">
+        <label for="statusSensitivity" data-i18n="ui.messages.mode">Notifications</label>
+        <select id="statusSensitivity">
+          <option value="all" data-i18n="ui.messages.all">All messages</option>
+          <option value="important" data-i18n="ui.messages.important">Warnings and errors only</option>
+        </select>
+        <button type="button" class="ghost" id="clearStatusMessages" data-i18n="ui.messages.clear">Clear all</button>
+      </div>
+      <p id="statusMessagesEmpty" role="status" data-i18n="ui.messages.empty">No messages to show.</p>
+      <ol id="statusMessagesList" tabindex="0" aria-labelledby="statusMessagesHeading"></ol>
+    </dialog>
 
     <dialog id="installationLogDialog" class="library-options-dialog installation-log-dialog" aria-labelledby="installationLogHeading">
       <h2 id="installationLogHeading" data-i18n="ui.operation.showLog">Installation log</h2>

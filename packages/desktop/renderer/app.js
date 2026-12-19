@@ -5,11 +5,11 @@
  * revision ordering and presentation of the privileged operation's snapshots.
  */
 
-import { $, setStatus } from './dom.js';
+import { $, bindStatusMessages, setStatus } from './dom.js';
 import { applyStaticTranslations, t } from './i18n.js';
-import { renderGameList as drawGameList, renderSidebar } from './panels/library.js';
+import { renderGameList as drawGameList, renderSidebar, syncGameSelection } from './panels/library.js';
 import { SECTIONS } from './panels/index.js';
-import { hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
+import { hasConfigDraft, hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
 import { operationCard, updateOperationProgress } from './panels/detail.js';
 import { freshFontOutcomeKey } from './maintenance-model.js';
 import { refreshMToolStatus, syncMToolIntegrationControls } from './panels/mtool.js';
@@ -45,6 +45,7 @@ import {
   applyOperationHandshake,
   createProvisionalOperation,
   mergePostMutationState,
+  outcomeTone,
   recoverRetainedOutcome,
   reduceOperationOutcome,
   reduceOperationProgress,
@@ -57,9 +58,15 @@ let savingDefaults = false;
 let savingScanSettings = false;
 let scanRequestToken = 0;
 let detailLoadingGameId = null;
+let scanFrame = 0;
+let lastDetailRead = 0;
 let gamingMode = null;
 let settingsOpener = null;
 const handledOutcomes = new Map();
+const stickySize = new ResizeObserver(entries => {
+  const height = entries[0]?.borderBoxSize[0]?.blockSize;
+  if (height && entries[0].target.isConnected) $('detail').style.setProperty('--sticky-inset', Math.ceil(height + 8) + 'px');
+});
 
 /* --------------------------------------------------------------- render */
 
@@ -73,6 +80,8 @@ function renderGameList(onSelect) {
 
 function renderDetail() {
   const panel = $('detail');
+  stickySize.disconnect();
+  panel.setAttribute('aria-busy', String(Boolean(state.selected && detailLoadingGameId === state.selected)));
   releaseThumbnails(panel);
   panel.replaceChildren();
 
@@ -113,6 +122,8 @@ function renderDetail() {
     if (section.when && !section.when(state.detail)) continue;
     section.render(panel, state.detail, refreshDetail, installPlan, uninstallGame);
   }
+  const header = panel.querySelector('.detail-sticky');
+  if (header) stickySize.observe(header);
 }
 
 function renderView() {
@@ -128,7 +139,8 @@ function operationLabel(operation) {
     if (operation.outcome.status === 'failed') {
       return t('ui.operation.failedShort', undefined, 'Failed');
     }
-    if (operation.outcome.status === 'needs-user-action') {
+    if (operation.outcome.status === 'needs-user-action' ||
+        ['failed', 'needs-user-action'].includes(operation.outcome.result?.fontStatus)) {
       return t('ui.operation.actionShort', undefined, 'Action needed');
     }
     if (operation.outcome.refreshStatus === 'failed' && operation.outcome.mutationStatus === 'committed') {
@@ -157,11 +169,7 @@ function renderTaskIndicator() {
     task.classList.toggle('failed', Boolean(operation.outcome && operation.outcome.status === 'failed'));
     task.classList.toggle(
       'warning',
-      Boolean(
-        operation.outcome &&
-          operation.outcome.status !== 'failed' &&
-          (operation.outcome.status === 'needs-user-action' || operation.outcome.refreshStatus === 'failed'),
-      ),
+      Boolean(operation.outcome && outcomeTone(operation.outcome) === 'warn'),
     );
   } else if (state.archiveProgress || state.archiveBusy) {
     task.hidden = false;
@@ -215,7 +223,8 @@ function renderScanChrome() {
   panel.className = `scan-task ${display.status}`;
   const label = scanLabel(task);
   if ($('scanTaskLabel').textContent !== label) $('scanTaskLabel').textContent = label;
-  $('scanTaskCount').textContent = t('ui.scan.found', display, 'Games found · {found}');
+  const found = t('ui.scan.found', display, 'Games found · {found}');
+  if ($('scanTaskCount').textContent !== found) $('scanTaskCount').textContent = found;
   $('scanTaskProgress').hidden = !display.indeterminate;
   // No value attribute: neither the number of folders nor the final game count is known yet.
   $('scanTaskProgress').removeAttribute('value');
@@ -247,7 +256,10 @@ function renderScanChrome() {
 function render(scope = 'all') {
   if (scope === 'scan') {
     // Traversal progress must not rebuild focused settings or game forms.
-    renderScanChrome();
+    if (!scanFrame) scanFrame = requestAnimationFrame(() => {
+      scanFrame = 0;
+      renderScanChrome();
+    });
     return;
   }
   if (scope === 'updates') {
@@ -293,29 +305,67 @@ async function selectGame(gameId, options = {}) {
   detailLoadingGameId = gameId;
   const selectionToken = ++state.selectionRequestToken;
   if (!options.keepScroll) $('detail').scrollTop = 0;
-  renderGameList(selectGame);
+  if (!syncGameSelection()) renderGameList(selectGame);
   if (state.selected !== gameId) return;
 
-  setStatus(t('ui.status.reading', undefined, 'Reading game folder…'));
-  if (changed) renderDetail();
+  const panel = $('detail');
+  panel.setAttribute('aria-busy', 'true');
+  if (changed || !state.detail) renderDetail();
   try {
+    // Let the selection paint first. A burst of navigation in one frame
+    // must not queue a deep game scan for every intermediate row.
+    if (changed && !document.hidden) await new Promise(resolve => requestAnimationFrame(resolve));
+    if (state.selected !== gameId || state.selectionRequestToken !== selectionToken) return;
     const response = await api.game.detail(gameId, resolveOptions());
+    if (options.background && (hasConfigDraft(gameId) || document.querySelector('dialog[open]'))) return;
+    if (options.onReturn && !canRefreshOnReturn()) return;
     if (!acceptDetailResponse(state, gameId, selectionToken, response)) return;
-    detailLoadingGameId = null;
-    setStatus(t('ui.app.ready', undefined, 'Ready'));
+    lastDetailRead = performance.now();
   } catch (err) {
     if (state.selected !== gameId || state.selectionRequestToken !== selectionToken) return;
-    detailLoadingGameId = null;
-    state.detail = null;
+    if (!options.background) state.detail = null;
     setStatus(err.message, 'err');
+  } finally {
+    if (state.selected === gameId && state.selectionRequestToken === selectionToken) {
+      detailLoadingGameId = null;
+      panel.setAttribute('aria-busy', 'false');
+    }
   }
+  const scroll = panel.scrollTop;
   renderDetail();
+  if (options.keepScroll) panel.scrollTop = scroll;
 }
 
 async function refreshDetail(options = {}) {
   const gameId = state.selected;
   if (!gameId) return;
+  if (options.background && (hasConfigDraft(gameId) || detailLoadingGameId === gameId)) return;
   await selectGame(gameId, { keepScroll: true, ...options });
+}
+
+function canRefreshOnReturn() {
+  return state.view === 'library' && state.detail && !mutationBlocked() &&
+    !document.querySelector('dialog[open], #detail details[open]') &&
+    !$('detail').contains(document.activeElement);
+}
+
+// A user may have changed a translation file or run a game outside the
+// launcher. Check the selected game once on return, never poll the library.
+function bindReturnRefresh() {
+  let away = null;
+  window.addEventListener('blur', () => {
+    away = { gameId: state.selected, time: performance.now() };
+  });
+  window.addEventListener('focus', () => {
+    const previous = away;
+    away = null;
+    if (!previous?.gameId || performance.now() - previous.time < 1500) return;
+    setTimeout(() => {
+      if (previous.gameId !== state.selected || lastDetailRead >= previous.time ||
+          !document.hasFocus() || !canRefreshOnReturn()) return;
+      void refreshDetail({ background: true, onReturn: true });
+    }, 180);
+  });
 }
 
 /* --------------------------------------------------------- maintenance */
@@ -330,6 +380,7 @@ function showOperationState() {
 
 async function startMaintenance(kind, gameId, planId, includeFont) {
   if (mutationBlocked()) return;
+  if (hasConfigDraft(gameId)) { setStatus(t('ui.fontHealth.draft'), 'warn'); return; }
   const id = requestId();
   const request = { requestId: id, gameId, kind, ...(planId ? { planId } : {}),
     ...(typeof includeFont === 'boolean' ? { includeFont } : {}) };
@@ -352,7 +403,9 @@ async function startMaintenance(kind, gameId, planId, includeFont) {
   try {
     const handshake = await api.maintenance.start(request);
     state.operation = applyOperationHandshake(state.operation, handshake);
-    showOperationState();
+    // The handshake only adds an opaque id. Keep the visible form and the
+    // current scroll/focus intact while progress arrives.
+    renderTaskIndicator();
   } catch (err) {
     if (state.operation?.requestId === id && !state.operation.operationId) state.operation = null;
     setStatus(err.message, 'err');
@@ -482,13 +535,7 @@ async function onMaintenanceOutcome(outcome, { present = true } = {}) {
   }
 
   if (present && belongsToCurrent) {
-    const tone =
-      outcome.status === 'success' && outcome.refreshStatus === 'complete'
-        ? 'ok'
-        : outcome.status === 'failed' && outcome.rollbackStatus !== 'complete' && outcome.mutationStatus !== 'rolled-back'
-          ? 'err'
-          : undefined;
-    setStatus(outcomeStatus(outcome), tone);
+    setStatus(outcomeStatus(outcome), outcomeTone(outcome));
   }
   emit('all');
 
@@ -530,7 +577,7 @@ async function recoverMaintenance() {
     for (const outcome of outcomes) await onMaintenanceOutcome(outcome, { present: false });
     if (recovered?.outcome) {
       state.operation = recovered;
-      setStatus(outcomeStatus(recovered.outcome), recovered.outcome.status === 'failed' ? 'err' : undefined);
+      setStatus(outcomeStatus(recovered.outcome), outcomeTone(recovered.outcome));
     }
   }
   showOperationState();
@@ -600,6 +647,9 @@ function acceptScanStatus(incoming) {
   if (applied && bootReady) document.body.dataset.libraryState = 'ready';
   if (wasActive !== isScanActive(next) || !isScanActive(next)) emit('all');
   else emit(applied ? 'library' : 'scan');
+  // A saved scan replaces the library index, not the selected game's INI,
+  // plans or log. Also handle scans reattached after a renderer reload.
+  if (!libraryBusy && wasActive && !isScanActive(next) && applied) void refreshDetail({ background: true });
 }
 
 async function recoverScanStatus() {
@@ -648,7 +698,6 @@ async function refreshLibraryView(rescan, resume = false) {
   libraryBusy = true;
   renderOperationChrome();
   try {
-    if (rescan) setStatus('');
     const payload = rescan ? await api.library.scan(resume ? { resume: true } : {}) : await api.library.load();
     if (rescan) await recoverScanStatus();
     const applied = payload ? mergeScannedLibrary(payload) : false;
@@ -657,7 +706,6 @@ async function refreshLibraryView(rescan, resume = false) {
         payload.index.games.length === 0
           ? t('ui.status.emptyLibrary', undefined, 'No games yet — add a folder and scan.')
           : t('ui.app.ready', undefined, 'Ready'),
-        'ok',
       );
     }
   } catch (err) {
@@ -668,6 +716,9 @@ async function refreshLibraryView(rescan, resume = false) {
     libraryBusy = false;
     document.body.dataset.libraryState = 'ready';
     emit('all');
+    if (rescan && token === scanRequestToken && ['complete', 'partial'].includes(state.scanStatus?.status)) {
+      await refreshDetail({ background: true });
+    }
   }
 }
 
@@ -678,6 +729,7 @@ async function changeLocale(locale) {
   state.config = await api.config.set({ ...state.config, locale });
   await loadLocale();
   applyStaticTranslations();
+  bindStatusMessages();
   gamingMode?.render();
   renderGamingSettings();
   populateLocaleSelect();
@@ -809,13 +861,16 @@ async function boot() {
   bindArchiveEvents();
   bindLauncherUpdateEvents();
   bindSecurityEvents();
-  bindGamingSettingsEvents();
+  bindGamingSettingsEvents(gameId => {
+    if (state.selected === gameId) void refreshDetail({ background: true });
+  });
   api.gaming?.onEntryError?.((value) => {
     const key = value?.errorKey;
     if (key === 'ui.gaming.error.invalidArguments') setStatus(t(key, undefined, 'The launcher entry options were invalid. Open a game from the library or recreate its shortcut.'), 'err');
     else if (key === 'ui.gaming.error.launchFailed') setStatus(t(key, undefined, 'The game could not start. Review its library entry and security status.'), 'err');
   });
   bindScanEvents();
+  bindReturnRefresh();
   const scanRecovery = recoverScanStatus().catch((err) => setStatus(err.message, 'err'));
   const updateRecovery = refreshLauncherUpdateStatus();
   void refreshSecurityStatus().then(() => {
@@ -837,6 +892,7 @@ async function boot() {
   // Re-render recovered progress in the saved locale before any queued
   // filesystem read can hold the rest of boot behind an active import.
   applyStaticTranslations();
+  bindStatusMessages();
   renderOperationChrome();
   state.appInfo = await api.app.info();
   state.registry = await api.registry();
@@ -904,9 +960,13 @@ async function boot() {
   });
   window.addEventListener('indiedeck:refresh-operation-state', () => void retryOperationRefresh());
 
+  let searchFrame = 0;
   $('search').addEventListener('input', (event) => {
     state.query = event.target.value;
-    renderGameList(selectGame);
+    if (!searchFrame) searchFrame = requestAnimationFrame(() => {
+      searchFrame = 0;
+      renderGameList(selectGame);
+    });
   });
   $('scan').addEventListener('click', () => void refreshLibraryView(true));
   $('rescanRoots').addEventListener('click', () => void refreshLibraryView(true));

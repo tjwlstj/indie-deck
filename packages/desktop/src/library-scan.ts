@@ -28,6 +28,9 @@ export class LibraryScanController {
 
   snapshot(): LibraryScanTask | null { return this.state ? structuredClone(this.state) : null; }
 
+  // Avoid cloning a potentially large saved index just to check the barrier.
+  get active(): boolean { return this.state?.status === 'running' || this.state?.status === 'cancelling'; }
+
   private send(force = false, includeResult = false): void {
     if (!this.state) return;
     this.state.sequence = ++this.sequence;

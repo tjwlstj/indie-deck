@@ -65,7 +65,8 @@ import {
 } from '@indiedeck/core';
 import { OperationManager, type OperationRequest, type OperationResult, type ProgressUpdate } from './operations.ts';
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
-import { fontWriteBlockKey } from './font-guard.ts';
+import { canReviewFontUpgrade, fontWriteBlockKey, koreanSystemFallback } from './font-guard.ts';
+import { diagnoseFonts } from './font-diagnostics.ts';
 import { resolveTranslationFiles } from './translation-files.ts';
 import { getMToolStatus, isMToolGame, mtoolLaunchSpec, getMToolGameExecutable, type MToolStatus } from './mtool.ts';
 import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
@@ -576,6 +577,45 @@ async function runSmokeTest(window: BrowserWindow): Promise<void> {
         await runOperationSmoke(window);
       } else if (process.env['INDIEDECK_SMOKE_SECURITY'] === '1') await runSecuritySmoke(window);
       if (process.env['INDIEDECK_SMOKE_HISTORY']) await runComparisonHistorySmoke(window, process.env['INDIEDECK_SMOKE_HISTORY']);
+      if (process.env['INDIEDECK_SMOKE_FONT_PANEL'] === '1') {
+        await window.webContents.executeJavaScript(`(async () => {
+          const { state } = await import('./store.js');
+          const wait = async (predicate, what) => {
+            for (let i = 0; i < 125; i++) {
+              if (predicate()) return;
+              await new Promise(resolve => setTimeout(resolve, 80));
+            }
+            throw new Error('Font review timeout ' + what + ' ' + document.getElementById('status').textContent);
+          };
+          const pick = async name => {
+            const row = [...document.querySelectorAll('#gameList .game')].find(row => row.textContent.includes(name));
+            if (!row) throw new Error('Missing synthetic game ' + name);
+            row.click();
+            await wait(() => state.detail?.profile.id === row.dataset.gameId, name);
+          };
+          await pick('Cedar');
+          if (!state.detail.plans.some(p => p.version === '5.6.4' && !p.fontBundle && p.viable) ||
+              state.detail.plans[0]?.version !== '5.6.1') throw new Error('Unexpected opt-in plan order');
+          await pick('Dawn');
+          if (!document.querySelector('.font-recommendation.readonly') || document.querySelector('.install-font')) throw new Error('RPG font scope');
+          await pick('Aster');
+          if (!document.querySelector('.font-recommendation[data-runtime="unity6-interop"] .font-upgrade') ||
+              document.querySelector('.install-font,.font-system')) throw new Error('Missing upgrade path or premature config access');
+          document.querySelector('.font-upgrade').click();
+          await wait(() => document.querySelector('#translatorMaintenanceConfirm[open]'), '5.6.4 review');
+          const review = document.querySelector('#translatorMaintenanceConfirm');
+          if (!review.textContent.includes('5.6.4') || !review.querySelector('.translator-confirm')) throw new Error('Wrong preview');
+          review.close();
+          await pick('Birch');
+          document.querySelector('.font-system').click();
+          const field = document.getElementById('cfg-setting-xunity.fallbackFontTextMeshPro');
+          if (field?.value !== 'Malgun Gothic' || document.getElementById('cfgFooter').hidden) throw new Error('No fallback draft');
+          document.querySelector('#cfgFooter button:last-child').click();
+          await pick('Aster');
+          if (state.operation) throw new Error('Preview started a file operation');
+        })()`);
+        console.log('[smoke] reviewed Unity 6 fallback failure, optional upgrade, system font draft and read-only RPG panel');
+      }
 
       const shot = process.env['INDIEDECK_SCREENSHOT'];
       if (shot) {
@@ -982,6 +1022,36 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   }
   const evidence = collectTranslatorEvidence(registry, requireDetectedGame(start.gameId), { targetLanguage: 'ko' });
   if (evidence.some((entry) => entry.healthIssues.includes('managed-drift'))) throw new Error('A legitimate font overlay was classified as translator drift.');
+  const logPath = path.join(gamePath, 'BepInEx/LogOutput.log');
+  await writeFile(logPath, '[Warning:XUnity.AutoTranslator] Could not load fallback font for TextMesh Pro: arialuni_sdf_u2019\n', { flag: 'wx' });
+  await evaluate(`(async () => {
+    const { state } = await import('./store.js');
+    const d = state.detail.fontDiagnostics;
+    if (d.integrity !== 'receipt-match' || d.fallback !== 'recommended' || d.runtime !== 'unknown') throw new Error(JSON.stringify(d));
+    if (document.querySelectorAll('#detail .font-stages dd').length !== 3) throw new Error('Font evidence missing');
+    document.querySelector('#detail .font-recheck').click();
+  })()`);
+  await waitFor(`!!document.querySelector('#detail .font-recommendation[data-runtime="failed"][data-tone="warn"] .font-alert')`, 'rechecked runtime failure');
+  await evaluate(`(async () => {
+    const { setStatus } = await import('./dom.js');
+    const byId = id => document.getElementById(id);
+    byId('openStatusMessages').click();
+    if (!byId('statusMessagesDialog').open) throw new Error('Message history did not open');
+    byId('clearStatusMessages').click();
+    setStatus('Test completion', 'ok');
+    setStatus('Test warning', 'warn');
+    setStatus('Test warning', 'warn');
+    setStatus('Ready');
+    const mode = byId('statusSensitivity');
+    mode.value = 'important'; mode.dispatchEvent(new Event('change'));
+    if (byId('status').textContent !== 'Test warning' || byId('statusMessagesList').children.length !== 1 ||
+        !document.querySelector('.message-repeat')) throw new Error('Priority, filtering or deduplication failed');
+    mode.value = 'all'; mode.dispatchEvent(new Event('change'));
+    if (byId('statusMessagesList').children.length !== 2) throw new Error('Hidden messages were lost');
+    byId('clearStatusMessages').click();
+    byId('closeStatusMessages').click();
+  })()`);
+  console.log('[smoke] font evidence, runtime recheck and message priority verified');
   const fontShot = process.env['INDIEDECK_FONT_SCREENSHOT'];
   if (fontShot) {
     await evaluate(`document.querySelector('#detail .font-recommendation').scrollIntoView({ block: 'center' })`);
@@ -1664,6 +1734,13 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       && !document.getElementById('cancelScan').disabled;
   })()`, 'verified quick results are visible while the remaining folders are being scanned');
   const quickRevision = await evaluate<number>(`(async () => (await import('./store.js')).state.libraryRevision)()`);
+  await evaluate(`(async () => {
+    const { state, api, resolveOptions } = await import('./store.js');
+    const id = state.games.find(game => game.engineId === 'rpgmaker-mv')?.id;
+    if (!id || (await api.game.detail(id, resolveOptions())).profile.id !== id ||
+        state.scanStatus?.status !== 'running') throw new Error('Detail request queued behind discovery');
+  })()`);
+  console.log('[smoke] selected game readable during full scan');
   const scanShot = process.env['INDIEDECK_SCAN_SCREENSHOT'];
   if (scanShot) await writeFile(scanShot, (await window.webContents.capturePage()).toPNG());
   await new Promise<void>((resolve) => {
@@ -2107,9 +2184,12 @@ async function translatorConfigPayload(profile: GameProfile, requested?: string)
       label: tRegistry(`configSchema.${id}.categories.${category.id}`, category.label),
     })),
     fontBundles: profile.installedFontBundles,
+    systemFallbacks: await koreanSystemFallback(profile, config),
     gameRevision: gameRevisions.get(idFor(profile.path)) ?? 0,
   };
 }
+
+const fontTrial = { translatorId: 'xunity-autotranslator', variantId: 'bepinex-il2cpp', version: '5.6.4', includeFont: false };
 
 function supportsFreshInstall(plan: TranslatorPlan): boolean {
   return plan.translatorId === 'xunity-autotranslator' && plan.purpose !== 'font' &&
@@ -2132,10 +2212,20 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
   const managedTranslator = receiptsEvidence.records.some((record) => record.kind === 'translator' && record.componentId === 'xunity-autotranslator');
   const installEvidence = collectTranslatorEvidence(registry, profile, options);
   const translatorConfig = configTranslator ? await translatorConfigPayload(profile, configTranslator.translatorId) : null;
+  // Overlap bounded, read-only font inspection with plan and receipt checks.
   const font = await installedFontState(profile, options, receiptsEvidence, installEvidence, translatorConfig?.config);
+  const diagnostics = diagnoseFonts(profile, font.recommendation, translatorConfig?.config);
   const withoutFontOptions = { ...options, includeFont: false };
   const withoutFonts = cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, withoutFontOptions)), withoutFontOptions);
-  const plans = await Promise.all(cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, options)), options)
+  const candidates = cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, options)), options);
+  if (!profile.installedTranslators.length && !managedTranslator && profile.unity?.backend === 'il2cpp' &&
+      /^6000\./.test(profile.unity.version ?? '') && profile.unity.usesTextMeshPro === true && options.targetLanguage === 'ko') {
+    const optIn = { ...options, ...fontTrial };
+    const alternate = summarisePlans(resolvePlans(registry, profile, optIn)).filter(plan =>
+      plan.viable && plan.translatorId === optIn.translatorId && plan.version === optIn.version && plan.variantId === optIn.variantId);
+    candidates.push(...cachePlans(gameId, alternate, optIn));
+  }
+  const plans = await Promise.all(candidates
     .map(async (plan) => {
       const key = await fontWriteBlockKey(profile, plan, receiptsEvidence, installEvidence);
       const without = plan.fontBundle ? withoutFonts.find((candidate) => candidate.translatorId === plan.translatorId && candidate.variantId === plan.variantId && candidate.version === plan.version) : undefined;
@@ -2170,6 +2260,8 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
     hosts: modHosts(registry, profile).map((h) => ({ loaderId: h.loader.id, name: h.loader.name, dir: h.dir })),
     translatorConfig,
     translationFiles: (await resolveTranslationFiles(profile, registry, launchChoiceUnreadable ? null : launchChoice ?? undefined)).info,
+    fontDiagnostics: await diagnostics,
+    canReviewFontUpgrade: await canReviewFontUpgrade(profile, translatorConfig?.config, await diagnostics),
   };
 }
 
@@ -2277,13 +2369,18 @@ function requireDetectedGame(gameId: string): GameProfile {
 /** A read begun before a write cannot label its older files with a newer
  * revision. Wait for the writer, then retry if another write started while the
  * asynchronous receipt/mod/config snapshot was assembled. */
-async function stableGameRead<T>(gameId: string, read: () => Promise<T>): Promise<T> {
+async function stableGameRead<T>(gameId: string, read: () => Promise<T>, duringScan = false): Promise<T> {
   for (;;) {
     const barrier = mutationQueue;
-    await barrier;
+    // Discovery writes the index only. A known row can already be inspected
+    // while the rest of the drive is traversed. Never pass a game writer.
+    const concurrent = duringScan && pendingMutations === 1 && libraryScan.active && !operations.isActive();
+    if (!concurrent) await barrier;
+    const root = requireGamePath(gameId);
     const revision = gameRevisions.get(gameId) ?? 0;
     const snapshot = await read();
-    if (barrier === mutationQueue && revision === (gameRevisions.get(gameId) ?? 0) && !operations.isActive()) return snapshot;
+    if (barrier === mutationQueue && revision === (gameRevisions.get(gameId) ?? 0) && !operations.isActive() &&
+        root === requireGamePath(gameId)) return snapshot;
   }
 }
 
@@ -3024,7 +3121,7 @@ function register(): void {
 
   handle('game:detail', async (gameId: string, options: ResolveOptions) => {
     requireGamePath(gameId);
-    return stableGameRead(gameId, () => gameDetailPayload(gameId, safeResolveOptions(options)));
+    return stableGameRead(gameId, () => gameDetailPayload(gameId, safeResolveOptions(options)), true);
   });
 
   handle('game:thumbnail', async (gameId: string) => {
@@ -3151,6 +3248,21 @@ function register(): void {
   });
 
   handleMutation('game:refresh', async (gameId: string) => refreshGameState(gameId, () => {}));
+
+  handle('maintenance:previewFontUpgrade', (gameId: string) => stableGameRead(gameId, async () => {
+    const profile = requireDetectedGame(gameId);
+    const { config } = await translatorConfigPayload(profile, fontTrial.translatorId);
+    const options = installedFontOptions({ ...safeResolveOptions((await loadConfig()).defaults), ...fontTrial }, config);
+    const diagnostics = await diagnoseFonts(profile, recommendGameFont(registry, profile, options), config);
+    if (!await canReviewFontUpgrade(profile, config, diagnostics)) throw new Error(t('ui.maintenance.reason.stale'));
+    const preview = await previewTranslatorMaintenance(registry, profile, options);
+    if (!preview.reinstallEligible || preview.version !== fontTrial.version || preview.variantId !== fontTrial.variantId) {
+      throw new Error(t(preview.reinstallBlockReasonKey ?? 'ui.maintenance.reason.stale'));
+    }
+    // This review authorizes only the standard replacement, never removal.
+    preview.removeEligible = false;
+    return cacheTranslatorMaintenance(gameId, profile, preview);
+  }));
 
   handle('maintenance:previewForce', (gameId: string) => stableGameRead(gameId, async () => {
     const profile = requireDetectedGame(gameId);
@@ -3289,6 +3401,7 @@ function register(): void {
     const { schema, config, profile } = await configContext(gameId, translatorId);
     const plan = planConfigChanges(schema, config, sanitiseChanges(changes), {
       fontBundles: profile.installedFontBundles,
+      systemFallbacks: await koreanSystemFallback(profile, config),
     });
     return redactConfigPlan(plan);
   });
@@ -3302,6 +3415,7 @@ function register(): void {
     }
     const plan = planConfigChanges(schema, config, sanitiseChanges(changes), {
       fontBundles: profile.installedFontBundles,
+      systemFallbacks: await koreanSystemFallback(profile, config),
     });
     if (!plan.valid) return { plan: redactConfigPlan(plan), result: undefined };
     // The plan is rebuilt here from the current file rather than trusting one

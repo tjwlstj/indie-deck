@@ -153,6 +153,19 @@ is patched in that separate operation; other settings and comments are retained.
 Recommendations are not proof of rendering in a particular game. Non-TMP and
 unknown-version games do not get a forced TMP installation action.
 
+The **Font management** panel separates file integrity, the saved TMP fallback
+and recent XUnity load results. **Check again** rereads the selected game.
+For eligible Korean Unity 6 IL2CPP installations, the optional XUnity 5.6.4
+review and the Malgun Gothic settings draft are separate decisions. The default
+remains 5.6.1. RPG Maker MV/MZ, Ren'Py, Godot and Unreal expose read-only
+checks for loose resources. See the Korean [font guide](docs/font-engine-notes.ko.md)
+and [upgrade review](docs/xunity-564.ko.md).
+
+**Messages** in the footer keeps up to 20 recent results in this window.
+Select warnings and errors only to quiet routine feedback. Closing or reloading
+the window clears the history and restores the default sensitivity.
+See [refresh behavior and verification](docs/launcher-feedback.ko.md).
+
 **Gaming mode and external launchers.** F11 or the Gaming mode button opens a
 controller-friendly fullscreen library. Directional keys, a standard gamepad's
 D-pad/left stick, A/Enter and B/Escape navigate the current view and dialogs.
@@ -285,7 +298,8 @@ back to the same relative paths from the backup for that operation.
 
 After force cleanup, choose **Install a new translator…** in the game detail.
 The confirmation shows the selected XUnity build and whether it also installs a
-compatible BepInEx loader. A matching TMP fallback font is selected by default.
+compatible BepInEx loader. A matching TMP fallback font is selected by default
+except for the optional 5.6.4 system font trial.
 You can turn it off, including when reviewing conflicting files. The font step
 updates the fallback setting and has its own install record. If it fails, retry
 the font from the result or game detail. Games with an existing compatible

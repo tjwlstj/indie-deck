@@ -266,10 +266,30 @@ function fileList(files) {
   return list;
 }
 
-function confirmMaintenance(context, kind, forcePreview, opener) {
+export async function reviewFontUpgrade(context, button) {
+  if (button.disabled || mutationBlocked() || state.detail !== context) return;
+  button.disabled = true;
+  button.textContent = t('ui.fontHealth.checking');
+  try {
+    const preview = await api.maintenance.previewFontUpgrade(context.profile.id);
+    if (!button.isConnected || state.detail !== context || state.view !== 'library' || mutationBlocked()) return;
+    if (preview?.scope !== 'standard' || !preview.canReinstall || preview.targetVersion !== '5.6.4' ||
+        preview.variantId !== 'bepinex-il2cpp') throw new Error(t('ui.maintenance.reason.stale'));
+    confirmMaintenance(context, 'reinstall-translator', undefined, button, preview);
+  } catch (err) {
+    if (state.detail === context) setStatus(err.message, 'err');
+  } finally {
+    button.disabled = mutationBlocked();
+    button.textContent = t('ui.fontHealth.upgrade');
+  }
+}
+
+function confirmMaintenance(context, kind, forcePreview, opener, fontUpgrade) {
   if (mutationBlocked()) return;
-  const captured = captureTranslatorMaintenance(context, kind, false, forcePreview);
+  const reviewed = fontUpgrade ? { ...context, translatorMaintenance: fontUpgrade } : context;
+  const captured = captureTranslatorMaintenance(reviewed, kind, false, forcePreview);
   if (!captured) return;
+  if (fontUpgrade) captured.detailPreviewId = context.translatorMaintenance.previewId;
   const force = kind === 'force-remove-translator';
   document.getElementById('translatorMaintenanceConfirm')?.remove();
   const dialog = el('dialog', 'maintenance-confirm');
@@ -282,10 +302,11 @@ function confirmMaintenance(context, kind, forcePreview, opener) {
   heading.id = 'translatorMaintenanceConfirmTitle';
   dialog.setAttribute('aria-labelledby', heading.id);
   dialog.append(heading);
+  if (fontUpgrade) dialog.append(el('p', 'maintenance-safety', t('ui.fontHealth.upgradeHelp')));
   for (const warning of captured.warnings ?? []) dialog.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   if (kind === 'reinstall-translator') dialog.append(el('p', null,
     t('ui.maintenance.reinstallScope', { version: captured.targetVersion ?? '?' }, 'After cleanup, install the compatible registered translator build {version}. Existing settings are retained.')),
-    renderOptionComparison(structuredClone(context.translatorMaintenance.optionComparison)));
+    renderOptionComparison(structuredClone(reviewed.translatorMaintenance.optionComparison)));
   dialog.append(el('p', null, t('ui.maintenance.confirmScope', { count: captured.files.length }, 'Only these {count} recognized translator files will be backed up and removed.')));
   if (kind === 'reinstall-translator') {
     const candidates = el('details', 'maintenance-cleanup-files');
@@ -405,7 +426,7 @@ export function freshInstallControls(context, { plan: requestedPlan, conflictRev
         const label = el('label', 'font-choice');
         const checkbox = el('input', 'include-font fresh-include-font');
         checkbox.type = 'checkbox';
-        captured.includeFont = previousIncludeFont !== false;
+        captured.includeFont = previousIncludeFont ?? preview.targetVersion !== '5.6.4';
         checkbox.checked = captured.includeFont;
         checkbox.addEventListener('change', () => { captured.includeFont = checkbox.checked; });
         const help = el('p', 'font-choice-help', t('ui.font.choiceHelp', { file: font.bundle.file }));

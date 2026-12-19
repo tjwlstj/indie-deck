@@ -50,8 +50,7 @@ export function openGameLibraryOptions(game) {
   const previous = $('gameLibraryOptions');
   if (previous) { previous.close(); previous.remove(); }
   const list = $('gameList');
-  const returnFocus = { id: game.id, action: '.library-options',
-    index: Math.max(0, [...list.children].findIndex(row => row.dataset.gameId === game.id)) };
+  const returnFocus = { id: game.id, action: '.library-options', index: lists.get(list)?.rows.get(game.id)?.index ?? 0 };
   const dialog = el('dialog', 'library-options-dialog');
   dialog.id = 'gameLibraryOptions'; dialog.dataset.gameId = game.id;
   dialog.setAttribute('aria-labelledby', 'gameLibraryOptionsTitle');
@@ -106,15 +105,21 @@ export function openGameLibraryOptions(game) {
   document.body.append(dialog); dialog.showModal();
   return dialog;
 }
+function syncOptions(select, choices) {
+  const options = select.children;
+  if (options.length === choices.length && choices.every(([value, label], i) =>
+    options[i].value === value && options[i].textContent === label)) return;
+  select.replaceChildren(...choices.map(([value, label]) => {
+    const option = el('option', null, label); option.value = value; return option;
+  }));
+}
+
 function renderLibraryControls() {
   loadPreferences();
   const gamingEngineFilter = $('gamingEngineFilter');
   if (gamingEngineFilter) {
-    gamingEngineFilter.replaceChildren();
-    for (const entry of [{ id: 'all', title: t('ui.sidebar.allEngines', undefined, 'All engines') },
-      ...(state.stats?.byEngine ?? []).map(value => ({ id: value.engineId, title: value.engineName }))]) {
-      const option = el('option', null, entry.title); option.value = entry.id; gamingEngineFilter.append(option);
-    }
+    syncOptions(gamingEngineFilter, [['all', t('ui.sidebar.allEngines', undefined, 'All engines')],
+      ...(state.stats?.byEngine ?? []).map(value => [value.engineId, value.engineName])]);
     gamingEngineFilter.value = state.engineFilter;
     gamingEngineFilter.onchange = () => { state.engineFilter = gamingEngineFilter.value; emit('library'); };
   }
@@ -140,12 +145,11 @@ function renderLibraryControls() {
   }
   const purchase = $('libraryPurchaseFilter');
   if (purchase) {
-    purchase.replaceChildren();
-    for (const value of ['all', 'unassigned', ...LIBRARY_PURCHASE_STORES]) {
+    syncOptions(purchase, ['all', 'unassigned', ...LIBRARY_PURCHASE_STORES].map(value => {
       const name = value === 'all' ? libraryText('purchaseAll', '모든 구매처', 'All purchase sites')
         : value === 'unassigned' ? libraryText('purchaseUnassigned', '구매처 미지정', 'No purchase site set') : purchaseName(value);
-      const option = el('option', null, name); option.value = value; purchase.append(option);
-    }
+      return [value, name];
+    }));
     purchase.disabled = disabled; purchase.value = preferences.purchaseFilter;
     purchase.onchange = () => { void updatePreferences({ purchaseFilter: purchase.value }); };
   }
@@ -195,7 +199,8 @@ function operationBadge(gameId) {
   if (operation.outcome.status === 'failed') {
     return el('span', 'pill operation-badge err', t('ui.operation.failedShort', undefined, 'Failed'));
   }
-  if (operation.outcome.status === 'needs-user-action') {
+  if (operation.outcome.status === 'needs-user-action' ||
+      ['failed', 'needs-user-action'].includes(operation.outcome.result?.fontStatus)) {
     return el('span', 'pill operation-badge warn', t('ui.operation.actionShort', undefined, 'Action needed'));
   }
   if (operation.outcome.refreshStatus === 'failed' && operation.outcome.mutationStatus === 'committed') {
@@ -217,8 +222,11 @@ function healthDot(game) {
 // only the control that was removed, and respect an intervening focus change.
 function restoreLibraryFocus(target, reveal = false) {
   if (!target || state.view !== 'library' || $('libraryView')?.hidden || document.hidden ||
-      document.querySelector?.('dialog[open]') || (document.activeElement && document.activeElement !== document.body)) return;
-  target.focus({ preventScroll: true });
+      document.querySelector?.('dialog[open]')) return;
+  if (document.activeElement !== target) {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    target.focus({ preventScroll: true });
+  }
   if (reveal) target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
@@ -230,17 +238,17 @@ function captureListFocus(container) {
   const row = active.closest('.game');
   return {
     id: row?.dataset.gameId,
-    index: row ? [...container.children].indexOf(row) : 0,
+    index: lists.get(container)?.rows.get(row?.dataset.gameId)?.index ?? 0,
     action: rowActions.find(selector => active.matches(selector)),
   };
 }
 
 function restoreListFocus(container, focus) {
   if (!focus) return;
-  const rows = [...container.querySelectorAll('.game')];
-  const sameGame = rows.find(row => row.dataset.gameId === focus.id);
+  const rows = container.children;
+  const sameGame = lists.get(container)?.rows.get(focus.id)?.row;
   const action = focus.action && sameGame?.querySelector(focus.action);
-  const neighbor = rows[Math.min(focus.index, rows.length - 1)];
+  const neighbor = lists.get(container)?.rows.size ? rows[Math.min(focus.index, rows.length - 1)] : null;
   const clearFilters = $('clearLibraryFilters');
   const fallback = clearFilters && !clearFilters.hidden && !clearFilters.disabled ? clearFilters : $('search');
   const target = action && !action.disabled ? action : sameGame ?? neighbor ?? container.querySelector('button:not(:disabled)') ?? fallback;
@@ -296,19 +304,211 @@ export function renderSidebar(onSelectGame) {
   void onSelectGame;
 }
 
+// Only visible rows are retained. Selection can skip filtering and sorting
+// when the renderer still holds the same immutable library snapshots.
+const lists = new WeakMap();
+function listInputs() {
+  return [state.games, state.audits, state.stats, state.libraryPreferences, state.libraryPreferencesLoaded,
+    state.libraryPreferencesError, state.engineFilter, state.statusFilter, state.query, currentLocale(),
+    state.operation, mutationBlocked(), state.archiveRecords, state.archiveCatalog, state.storeConnections?.snapshot];
+}
+
+export function syncGameSelection() {
+  const container = $('gameList');
+  const list = lists.get(container);
+  if (!list || !list.rows.size || listInputs().some((value, i) => value !== list.inputs[i])) return false;
+  const next = list.rows.get(state.selected);
+  if (state.selected && next?.row.parentNode !== container) return false;
+  if (state.selected !== list.selected) {
+    const previous = list.rows.get(list.selected);
+    if (previous) { previous.row.classList.toggle('selected', false); previous.selected = false; }
+    if (next) { next.row.classList.toggle('selected', true); next.selected = true; }
+    list.selected = state.selected;
+  }
+  return true;
+}
+
+function createRow(game, displayName, showThumbnail) {
+  const id = game.id;
+  const row = el('div', 'game');
+  row.tabIndex = 0;
+  row.setAttribute('role', 'button');
+  row.setAttribute('aria-label', displayName);
+  row.dataset.gameId = game.id;
+  row.addEventListener('keydown', (event) => {
+    if (event.target !== row || !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    if (!event.repeat) entry.select(id);
+  });
+
+  if (showThumbnail) row.append(thumbnailElement(game));
+  else {
+    // Do not create an image or register an observer while preferences are
+    // unknown/failed or the game explicitly hides its list artwork.
+    const hidden = el('span', 'thumbnail thumbnail-list thumbnail-list-hidden', '▧');
+    hidden.setAttribute('aria-label', libraryText('listThumbnailHidden', '목록 섬네일 숨김', 'List thumbnail hidden'));
+    row.append(hidden);
+  }
+
+  row.append(el('div', 'name', displayName));
+  const dot = el('span');
+
+  const favorite = el('button', 'favorite-toggle'); favorite.type = 'button';
+  favorite.addEventListener('click', event => {
+    event.stopPropagation();
+    const existing = state.libraryPreferences.favorites;
+    updatePreferences({ favorites: existing.includes(id) ? existing.filter(value => value !== id) : [...existing, id] });
+  });
+  const options = el('button', 'library-options', '⋯'); options.type = 'button';
+  options.title = libraryText('options', '표시·분류 설정', 'Display and labels');
+  options.setAttribute('aria-label', `${options.title}: ${game.title || game.name}`);
+  options.addEventListener('click', event => { event.stopPropagation(); openGameLibraryOptions(entry.game); });
+  const meta = el('div', 'meta');
+  row.append(dot, favorite, options, meta);
+  const entry = { row, dot, favorite, options, meta, displayName, showThumbnail };
+  row.addEventListener('click', () => entry.select(id));
+  return entry;
+}
+
+function renderMetadata(meta, game, display, duplicates) {
+  clear(meta);
+  meta.append(el('span', `badge engine-${game.engineId}`, game.engineName));
+  if (display.adult === 'adult') meta.append(el('span', 'pill warn library-adult-badge', libraryText('adultBadge', '성인용 (직접 지정)', 'Adult (manual label)')));
+  for (const provider of display.purchaseStores) meta.append(el('span', 'pill library-purchase-badge', libraryText('purchaseBadge', '구매처: {site}', 'Purchased at: {site}', { site: purchaseName(provider) })));
+  const connected = new Set(storeLinksForGame(state.archiveCatalog, state.archiveRecords, state.storeConnections?.snapshot, game.id)
+    .map(link => link.provider).filter(provider => Object.hasOwn(STORE_NAMES, provider)));
+  for (const provider of connected) {
+    const badge = el('span', 'pill library-linked-store-badge', libraryText('linkedStoreBadge', '연결: {site}', 'Linked: {site}', { site: purchaseName(provider) }));
+    badge.title = libraryText('linkedStoreHint', '상품 페이지 연결이에요. 구매 여부를 확인한 것은 아니에요.', 'A linked product page; purchase ownership has not been verified.');
+    meta.append(badge);
+  }
+  if (duplicates.has(game.id)) {
+    const badge = el('span', 'pill warn', t('ui.library.duplicateCount', { count: duplicates.get(game.id) }, 'Same-name candidates: {count}'));
+    badge.title = t('ui.library.duplicateHint', undefined, 'Names match; these may be different games or versions. No files are changed.');
+    meta.append(badge);
+    if (game.path) { const location = el('span', 'duplicate-path', game.path); location.title = game.path; meta.append(location); }
+  }
+  const runtime = [
+    game.unity?.backend && game.unity.backend !== 'unknown' ? game.unity.backend : '',
+    game.unity?.version ?? game.engineVersion ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (runtime) meta.append(el('span', null, runtime));
+  if (game.arch !== 'unknown') meta.append(el('span', null, game.arch));
+  const versionRecord = archiveRecordForGame(state.archiveRecords, game.id);
+  if (versionRecord) {
+    const versionLabel = versionRecord.label
+      ? t('ui.archive.listLabel', { label: versionRecord.label }, 'Copy: {label}')
+      : versionRecord.versionHint
+        ? t('ui.archive.listHint', { version: versionRecord.versionHint }, 'Filename: {version} (?)')
+        : t('ui.archive.importedCopy', undefined, 'Imported copy');
+    const badge = el('span', 'pill archive-version-label', versionLabel);
+    badge.title = versionRecord.archiveName;
+    meta.append(badge);
+    const managed = managedInstallationForGame(state.archiveCatalog, state.archiveRecords, game.id);
+    if (managed) meta.append(el('span', `pill ${managed.active ? 'ok' : 'archive-inactive'}`, managed.active
+      ? t('ui.archive.active', undefined, 'Active version')
+      : t('ui.archive.inactive', undefined, 'Retained version')));
+  }
+  const task = operationBadge(game.id);
+  if (task) meta.append(task);
+  for (const translator of game.installedTranslators) {
+    meta.append(
+      el(
+        'span',
+        'pill ok',
+        `${translator.translatorId.replace('xunity-autotranslator', 'XUAT')}${translator.version ? ` ${translator.version}` : ''}`,
+      ),
+    );
+  }
+}
+
+function updateRow(entry, game, display, duplicates, isFavorite, disabled, recordsChanged) {
+  const { row, dot, favorite, options, meta } = entry;
+  const selected = state.selected === game.id;
+  if (entry.selected !== selected) {
+    row.classList.toggle('selected', selected);
+    entry.selected = selected;
+  }
+  const health = healthDot(game);
+  if (entry.health !== health) { dot.className = `dot ${health}`; entry.health = health; }
+  if (entry.isFavorite !== isFavorite) {
+    const label = isFavorite ? t('ui.library.favoriteRemove', undefined, 'Remove from favorites') : t('ui.library.favoriteAdd', undefined, 'Add to favorites');
+    favorite.textContent = isFavorite ? '★' : '☆';
+    favorite.title = label;
+    favorite.setAttribute('aria-label', `${label}: ${game.title || game.name}`);
+    favorite.setAttribute('aria-pressed', String(isFavorite));
+    entry.isFavorite = isFavorite;
+  }
+  if (favorite.disabled !== disabled) favorite.disabled = options.disabled = disabled;
+
+  // A rescan returns new game objects, even for unchanged rows. Compare only
+  // fields rendered in the metadata strip, never the complete game profiles.
+  const operation = state.operation?.gameId === game.id ? state.operation : null;
+  const key = JSON.stringify([game.engineId, game.engineName, game.arch, game.unity?.backend,
+    game.unity?.version ?? game.engineVersion, duplicates.get(game.id), duplicates.has(game.id) && game.path,
+    display.adult, display.purchaseStores, game.installedTranslators.map(t => [t.translatorId, t.version]),
+    operation?.kind, operation?.outcome?.status, operation?.outcome?.refreshStatus, operation?.outcome?.mutationStatus,
+    operation?.outcome?.result?.fontStatus]);
+  if (recordsChanged || key !== entry.metaKey) {
+    renderMetadata(meta, game, display, duplicates);
+    entry.metaKey = key;
+  }
+}
+
 export function renderGameList(onSelectGame, onHiddenSelection) {
   renderLibraryControls();
   const container = $('gameList');
   const focus = captureListFocus(container);
-  releaseThumbnails(container);
-  clear(container);
-  const duplicates = duplicateNameCounts(state.games);
+  if (focus && state.view !== 'library') document.activeElement.blur();
+  const previous = lists.get(container);
+  const duplicates = previous?.games === state.games ? previous.duplicates : duplicateNameCounts(state.games);
   const games = visibleGames(duplicates);
   if (state.selected && !games.some(game => game.id === state.selected)) {
     state.selected = null;
     state.detail = null;
     state.selectionRequestToken += 1;
     onHiddenSelection?.();
+  }
+  const rows = new Map();
+  const list = { rows, selected: state.selected, inputs: listInputs(), games: state.games, duplicates, locale: currentLocale(),
+    records: state.archiveRecords, catalog: state.archiveCatalog, links: state.storeConnections?.snapshot };
+  const recordsChanged = previous?.records !== list.records || previous?.catalog !== list.catalog || previous?.links !== list.links;
+  lists.set(container, list);
+  if (!previous?.rows.size) clear(container);
+  const ready = state.libraryPreferencesLoaded && !state.libraryPreferencesError;
+  const disabled = !ready || mutationBlocked();
+  const favorites = new Set(state.libraryPreferences.favorites);
+  for (const game of games) {
+    const display = gameLibrarySettings(state.libraryPreferences, game.id);
+    const showThumbnail = ready && !display.hideThumbnail;
+    const displayName = game.title && game.title !== game.name ? `${game.title} — ${game.name}` : game.name;
+    let entry = previous?.rows.get(game.id);
+    if (!entry || entry.displayName !== displayName || entry.showThumbnail !== showThumbnail ||
+        previous.locale !== list.locale || entry.game.path !== game.path) {
+      entry = createRow(game, displayName, showThumbnail);
+    }
+    entry.game = game;
+    entry.select = onSelectGame;
+    entry.index = rows.size;
+    updateRow(entry, game, display, duplicates, favorites.has(game.id), disabled, recordsChanged);
+    rows.set(game.id, entry);
+  }
+
+  // Release only obsolete bindings. Kept rows retain their loaded image,
+  // pending observer, open preview and focused action across redraws.
+  for (const [id, entry] of previous?.rows ?? []) {
+    if (rows.get(id) === entry) continue;
+    releaseThumbnails(entry.row);
+    entry.row.remove();
+  }
+  for (const { row, index } of rows.values()) {
+    if (index === container.children.length) { container.append(row); continue; }
+    const before = container.children[index];
+    if (before === row) continue;
+    if (row.parentNode === container && container.moveBefore) container.moveBefore(row, before);
+    else container.insertBefore(row, before);
   }
 
   if (state.games.length === 0) {
@@ -324,111 +524,7 @@ export function renderGameList(onSelectGame, onHiddenSelection) {
     return;
   }
 
-  const favorites = new Set(state.libraryPreferences.favorites);
   if (games.length === 0) container.append(el('p', 'empty-library', t('ui.library.noMatches', undefined, 'No games match these filters.')));
-  for (const game of games) {
-    const row = el('div', 'game');
-    row.tabIndex = 0;
-    row.setAttribute('role', 'button');
-    const displayName = game.title && game.title !== game.name ? `${game.title} — ${game.name}` : game.name;
-    row.setAttribute('aria-label', displayName);
-    row.dataset.gameId = game.id;
-    row.addEventListener('keydown', (event) => {
-      if (event.target !== row || !['Enter', ' '].includes(event.key)) return;
-      event.preventDefault();
-      if (!event.repeat) onSelectGame(game.id);
-    });
-    row.classList.toggle('selected', state.selected === game.id);
-
-    const display = gameLibrarySettings(state.libraryPreferences, game.id);
-    if (state.libraryPreferencesLoaded && !state.libraryPreferencesError && !display.hideThumbnail) row.append(thumbnailElement(game));
-    else {
-      // Do not create an image or register an observer while preferences are
-      // unknown/failed or the game explicitly hides its list artwork.
-      const hidden = el('span', 'thumbnail thumbnail-list thumbnail-list-hidden', '▧');
-      hidden.setAttribute('aria-label', libraryText('listThumbnailHidden', '목록 섬네일 숨김', 'List thumbnail hidden'));
-      row.append(hidden);
-    }
-
-    row.append(el('div', 'name', displayName));
-    row.append(el('span', `dot ${healthDot(game)}`));
-    const isFavorite = favorites.has(game.id);
-    const favoriteLabel = isFavorite ? t('ui.library.favoriteRemove', undefined, 'Remove from favorites') : t('ui.library.favoriteAdd', undefined, 'Add to favorites');
-    const favoriteButton = el('button', 'favorite-toggle', isFavorite ? '★' : '☆');
-    favoriteButton.type = 'button'; favoriteButton.title = favoriteLabel;
-    favoriteButton.setAttribute('aria-label', `${favoriteLabel}: ${game.title || game.name}`);
-    favoriteButton.setAttribute('aria-pressed', String(isFavorite));
-    favoriteButton.disabled = !state.libraryPreferencesLoaded || state.libraryPreferencesError || mutationBlocked();
-    favoriteButton.addEventListener('click', (event) => {
-      event.stopPropagation();
-      const existing = state.libraryPreferences.favorites;
-      updatePreferences({ favorites: existing.includes(game.id) ? existing.filter((id) => id !== game.id) : [...existing, game.id] });
-    });
-    row.append(favoriteButton);
-    const options = el('button', 'library-options', '⋯'); options.type = 'button';
-    options.title = libraryText('options', '표시·분류 설정', 'Display and labels');
-    options.setAttribute('aria-label', `${options.title}: ${game.title || game.name}`);
-    options.disabled = !state.libraryPreferencesLoaded || state.libraryPreferencesError || mutationBlocked();
-    options.addEventListener('click', event => { event.stopPropagation(); openGameLibraryOptions(game); });
-    row.append(options);
-
-    const meta = el('div', 'meta');
-    meta.append(el('span', `badge engine-${game.engineId}`, game.engineName));
-    if (display.adult === 'adult') meta.append(el('span', 'pill warn library-adult-badge', libraryText('adultBadge', '성인용 (직접 지정)', 'Adult (manual label)')));
-    for (const provider of display.purchaseStores) meta.append(el('span', 'pill library-purchase-badge', libraryText('purchaseBadge', '구매처: {site}', 'Purchased at: {site}', { site: purchaseName(provider) })));
-    const connected = new Set(storeLinksForGame(state.archiveCatalog, state.archiveRecords, state.storeConnections?.snapshot, game.id)
-      .map(link => link.provider).filter(provider => Object.hasOwn(STORE_NAMES, provider)));
-    for (const provider of connected) {
-      const badge = el('span', 'pill library-linked-store-badge', libraryText('linkedStoreBadge', '연결: {site}', 'Linked: {site}', { site: purchaseName(provider) }));
-      badge.title = libraryText('linkedStoreHint', '상품 페이지 연결이에요. 구매 여부를 확인한 것은 아니에요.', 'A linked product page; purchase ownership has not been verified.');
-      meta.append(badge);
-    }
-    if (duplicates.has(game.id)) {
-      const badge = el('span', 'pill warn', t('ui.library.duplicateCount', { count: duplicates.get(game.id) }, 'Same-name candidates: {count}'));
-      badge.title = t('ui.library.duplicateHint', undefined, 'Names match; these may be different games or versions. No files are changed.');
-      meta.append(badge);
-      if (game.path) { const location = el('span', 'duplicate-path', game.path); location.title = game.path; meta.append(location); }
-    }
-    const runtime = [
-      game.unity?.backend && game.unity.backend !== 'unknown' ? game.unity.backend : '',
-      game.unity?.version ?? game.engineVersion ?? '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    if (runtime) meta.append(el('span', null, runtime));
-    if (game.arch !== 'unknown') meta.append(el('span', null, game.arch));
-    const versionRecord = archiveRecordForGame(state.archiveRecords, game.id);
-    if (versionRecord) {
-      const versionLabel = versionRecord.label
-        ? t('ui.archive.listLabel', { label: versionRecord.label }, 'Copy: {label}')
-        : versionRecord.versionHint
-          ? t('ui.archive.listHint', { version: versionRecord.versionHint }, 'Filename: {version} (?)')
-          : t('ui.archive.importedCopy', undefined, 'Imported copy');
-      const badge = el('span', 'pill archive-version-label', versionLabel);
-      badge.title = versionRecord.archiveName;
-      meta.append(badge);
-      const managed = managedInstallationForGame(state.archiveCatalog, state.archiveRecords, game.id);
-      if (managed) meta.append(el('span', `pill ${managed.active ? 'ok' : 'archive-inactive'}`, managed.active
-        ? t('ui.archive.active', undefined, 'Active version')
-        : t('ui.archive.inactive', undefined, 'Retained version')));
-    }
-    const task = operationBadge(game.id);
-    if (task) meta.append(task);
-    for (const translator of game.installedTranslators) {
-      meta.append(
-        el(
-          'span',
-          'pill ok',
-          `${translator.translatorId.replace('xunity-autotranslator', 'XUAT')}${translator.version ? ` ${translator.version}` : ''}`,
-        ),
-      );
-    }
-    row.append(meta);
-
-    row.addEventListener('click', () => onSelectGame(game.id));
-    container.append(row);
-  }
-
   restoreListFocus(container, focus);
   $('counts').textContent = t('ui.app.counts', { shown: games.length, total: state.games.length }, '{shown} of {total} games');
 }

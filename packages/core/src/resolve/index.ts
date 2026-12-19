@@ -19,7 +19,7 @@ import type {
 } from '../types.ts';
 import { message, t, tRegistry, type Message } from '../i18n/index.ts';
 import { loadersProviding } from '../registry/index.ts';
-import { compareVersions, gte, lt, satisfiesRange } from '../util/version.ts';
+import { compareVersions, gte, lt, satisfiesRange, unityMajor } from '../util/version.ts';
 
 /**
  * Whether an endpoint talks to a remote HTTPS service - which is what makes the
@@ -290,6 +290,10 @@ function buildAssetSource(translator: TranslatorDef, variant: TranslatorVariant,
   const source: AssetSource = { type: 'github-release', repo: translator.repo, tag: version.tag };
   if (asset) source.asset = asset;
   else if (variant.assetPattern) source.assetPattern = variant.assetPattern;
+  if (version.optIn) {
+    source.size = version.optIn.size;
+    source.sha256 = version.optIn.sha256;
+  }
   return source;
 }
 
@@ -514,6 +518,41 @@ function buildConfig(
 
 /* -------------------------------------------------------------------- public */
 
+/** The normal update ceiling must not move when a troubleshooting package is registered. */
+export function latestDefaultVersion(translator: TranslatorDef): TranslatorVersion | undefined {
+  return translator.versions.filter((v) => v.optIn === undefined)
+    .sort((a, b) => compareVersions(b.version, a.version))[0];
+}
+
+/** A pin covers exactly one archive. Do not guess the backend, architecture or host. */
+function supportsOptIn(translator: TranslatorDef, version: TranslatorVersion, profile: GameProfile): boolean {
+  const pin = version.optIn;
+  if (!pin || !translator.repo || !version.asset || version.variants.length !== 1 ||
+      !Number.isSafeInteger(pin.size) || pin.size < 1 || !/^[0-9a-f]{64}$/.test(pin.sha256)) return false;
+  const variant = translator.variants.find((item) => item.id === version.variants[0]);
+  if (profile.engineId !== 'unity' || !profile.unity?.version || !/^\d+\.\d+\.\d+(?:[abfpcx]\d+(?:c\d+)?)?$/i.test(profile.unity.version) ||
+      unityMajor(profile.unity.version) !== pin.unityMajor ||
+      !variant?.constraints?.backend?.includes(profile.unity.backend) ||
+      variant.assetTemplate?.replace('{version}', version.version) !== version.asset ||
+      (profile.arch !== 'x86' && profile.arch !== 'x64')) return false;
+  const installed = profile.installedTranslators.filter((item) => item.translatorId === translator.id);
+  if (installed.length > 1 || (installed.length === 1 && installed[0]?.variantId !== variant.id)) return false;
+  const hosts = profile.installedLoaders;
+  return hosts.length === 0 || (hosts.length === 1 && variant.requiresLoader?.prefer?.includes(hosts[0]!.loaderId) === true);
+}
+
+/** Preserve the pin even when the host is now unsupported. Reinstall should then
+ * fail closed instead of falling back to an older release or another variant. */
+function detectedOptInVersion(translator: TranslatorDef, profile: GameProfile): TranslatorVersion | undefined {
+  return translator.versions.find((v) => v.optIn && profile.installedTranslators.some((item) =>
+    item.translatorId === translator.id && (item.version === v.version || item.version === v.version + '.0')));
+}
+
+export function installedOptInVersion(translator: TranslatorDef, profile: GameProfile): TranslatorVersion | undefined {
+  const pin = detectedOptInVersion(translator, profile);
+  return pin && supportsOptIn(translator, pin, profile) ? pin : undefined;
+}
+
 export function resolvePlans(reg: Registry, profile: GameProfile, options: ResolveOptions = {}): TranslatorPlan[] {
   const plans: TranslatorPlan[] = [];
   const translators = reg.translators.filter(
@@ -524,7 +563,9 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
   );
 
   for (const translator of translators) {
-    const latestVersion = [...translator.versions].sort((a, b) => compareVersions(b.version, a.version))[0];
+    const installedPin = detectedOptInVersion(translator, profile);
+    const latestVersion = installedPin ?? latestDefaultVersion(translator);
+    const requestedVersion = options.version || installedPin?.version;
 
     for (const variant of translator.variants) {
       if (options.variantId && variant.id !== options.variantId) continue;
@@ -533,8 +574,9 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
       if (c.engine && !c.engine.includes(profile.engineId)) continue;
       if (c.arch && profile.arch !== 'unknown' && !c.arch.includes(profile.arch)) continue;
 
-      const versions = translator.versions.filter(
-        (v) => v.variants.includes(variant.id) && (!options.version || v.version === options.version),
+      const versions = translator.versions.filter((v) =>
+        v.variants.includes(variant.id) && (!requestedVersion || v.version === requestedVersion) &&
+        (v.optIn === undefined || (v.version === requestedVersion && supportsOptIn(translator, v, profile))),
       );
 
       for (const version of versions) {

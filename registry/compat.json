@@ -255,7 +255,7 @@
         ],
         "gameUsesTextMeshPro": true
       },
-      "message": "TextMeshPro cannot render Korean/Japanese/Chinese glyphs with the game's built-in font atlas - translated text shows as blank boxes. Install a TMP fallback font bundle matching the game's Unity version and set FallbackFontTextMeshPro.",
+      "message": "If the game's TextMeshPro font lacks the translated glyphs, text may appear as boxes. Check the fallback font and its load result before changing settings.",
       "suggestFontBundle": true
     },
     {

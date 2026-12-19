@@ -415,7 +415,7 @@ export function planConfigChanges(
   schema: ConfigSchema,
   current: GameConfig,
   changes: ConfigChange[],
-  context: { fontBundles?: string[] } = {},
+  context: { fontBundles?: string[]; systemFallbacks?: string[] } = {},
 ): ConfigPlan {
   const issues: ValidationIssue[] = [];
   const patch: IniData = {};
@@ -432,6 +432,8 @@ export function planConfigChanges(
   const targetEndpoint = endpointChange?.value ?? current.values.find((v) => v.id === 'xunity.endpoint')?.value ?? '';
   const fallbackChange = changes.find((c) => c.id === 'xunity.fallbackEndpoint');
   const fallbackEndpoint = fallbackChange?.value ?? current.values.find((v) => v.id === 'xunity.fallbackEndpoint')?.value ?? '';
+  const targetLanguage = changes.findLast(c => c.id === 'xunity.targetLanguage')?.value ??
+    current.values.find(v => v.id === 'xunity.targetLanguage')?.value;
 
   for (const change of changes) {
     const providerRef = parseProviderChangeId(change.id);
@@ -493,7 +495,10 @@ export function planConfigChanges(
       continue;
     }
 
-    const problem = validateSetting(setting, change.value, schema, context);
+    const koreanFallback = setting.id === 'xunity.fallbackFontTextMeshPro' && context.systemFallbacks?.includes(change.value);
+    const problem = koreanFallback && targetLanguage?.toLowerCase() !== 'ko'
+      ? message('core.config.invalid.system-language', {}, 'This system font option requires Korean as the target language.')
+      : validateSetting(setting, change.value, schema, context);
     if (problem) {
       issues.push(issueFrom(change.id, 'error', problem));
       continue;
@@ -593,7 +598,7 @@ function validateSetting(
   setting: SettingDef,
   value: string,
   schema: ConfigSchema,
-  context: { fontBundles?: string[] },
+  context: { fontBundles?: string[]; systemFallbacks?: string[] },
 ): Message | undefined {
   const ui = setting.ui;
 
@@ -619,10 +624,12 @@ function validateSetting(
   }
   if (ui.type === 'font-bundle') {
     if (value === '') return undefined;
-    if (context.fontBundles && context.fontBundles.length > 0 && !context.fontBundles.includes(value)) {
+    if (setting.id === 'xunity.fallbackFontTextMeshPro' && context.systemFallbacks?.includes(value)) return undefined;
+    const bundles = context.fontBundles ?? [];
+    if ((bundles.length > 0 || context.systemFallbacks !== undefined) && !bundles.includes(value)) {
       return message(
         'core.config.invalid.font-bundle',
-        { value, bundles: context.fontBundles.join(', ') },
+        { value, bundles: bundles.join(', ') },
         '"{value}" is not among the font bundles present in the game folder ({bundles}).',
       );
     }

@@ -22,6 +22,14 @@ export function isOperationActive(operation) {
   return Boolean(operation && (!operation.outcome || operation.refreshing));
 }
 
+/** A committed translator with unfinished font work still needs attention. */
+export function outcomeTone(outcome) {
+  if (outcome?.status === 'failed') return 'err';
+  if (outcome?.status !== 'success' || outcome.refreshStatus !== 'complete' ||
+      ['failed', 'needs-user-action'].includes(outcome.result?.fontStatus)) return 'warn';
+  return 'ok';
+}
+
 export function createProvisionalOperation({ requestId, gameId, kind, planId }) {
   return {
     requestId,

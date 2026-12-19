@@ -12,6 +12,14 @@ class Element {
     this.classList = { toggle: () => {} };
   }
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
+  insertBefore(child, before) {
+    child.remove(); child.parent = this;
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+  }
+  remove() {
+    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }

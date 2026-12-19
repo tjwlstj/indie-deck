@@ -13,6 +13,18 @@ class Element {
     this.className = [...all].join(' '); return enabled;
   }, contains: (name: string) => this.className.split(/\s+/).includes(name), add: (name: string) => this.classList.toggle(name, true), remove: (name: string) => this.classList.toggle(name, false) };
   constructor(tag = 'div') { this.tagName = tag.toUpperCase(); }
+  get parentNode() { return this.parent; }
+  insertBefore(child: Element, before: Element | null) {
+    if (child === before) return;
+    if (child.parent) child.remove();
+    child.parent = this; child.connect(this.isConnected);
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+  }
+  moveBefore(child: Element, before: Element | null) {
+    assert.equal(child.parent, this);
+    this.children.splice(this.children.indexOf(child), 1);
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+  }
   append(...children: Element[]) { for (const child of children) { child.parent = this; child.connect(this.isConnected); this.children.push(child); } }
   connect(value: boolean) {
     this.isConnected = value;
@@ -41,16 +53,18 @@ class Element {
   closest(selector: string): Element | null {
     return matches(this, selector) ? this : this.parent?.closest(selector) ?? null;
   }
-  remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); this.connect(false); }
+  remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; this.connect(false); }
   showModal() { this.open = true; }
   close() { this.open = false; this.event('close'); }
   focus() { (globalThis as any).document.activeElement = this; }
+  blur() { (globalThis as any).document.activeElement = (globalThis as any).document.body; }
   scrollIntoView() {}
   getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 }; }
 }
 function descendants(node: Element): Element[] { return node.children.flatMap(child => [child, ...descendants(child)]); }
 function matches(node: Element, selector: string) {
   if (selector === '[data-thumbnail-game-id]') return Boolean(node.dataset.thumbnailGameId);
+  if (selector === '[data-thumbnail-preview]') return Boolean(node.dataset.thumbnailPreview);
   if (selector === ':disabled') return node.disabled;
   if (selector === 'button:not(:disabled)') return node.tagName === 'BUTTON' && !node.disabled;
   if (selector === 'dialog[open]') return node.tagName === 'DIALOG' && node.open;
@@ -71,22 +85,22 @@ test('library labels and visibility controls keep hidden artwork inert and prese
     'libraryPreferencesStatus', 'libraryPreviewMode', 'libraryAdultFilter', 'libraryPurchaseFilter', 'search', 'engineFilters', 'issueCount']) {
     const node = new Element(); node.id = id; body.append(node);
   }
-  const observed: Element[] = [], saves: any[] = []; let selections = 0, thumbnailRequests = 0;
+  const observed: Element[] = [], released: Element[] = [], saves: any[] = []; let selections = 0, thumbnailRequests = 0, created = 0;
   const read = deferred<any>();
   let saveResponse: (value: any) => Promise<any> = async value => value;
-  const get = (id: string) => descendants(body).find(node => node.id === id)!;
+  const get = (id: string) => body.children.find(node => node.id === id) ?? body.children.find(node => node.open)?.querySelector('#' + id)!;
   (globalThis as any).document = { body, hidden: false, activeElement: body, hasFocus: () => true,
-    getElementById: get, createElement: (tag: string) => new Element(tag), addEventListener() {}, removeEventListener() {},
+    getElementById: get, createElement: (tag: string) => { created += 1; return new Element(tag); }, addEventListener() {}, removeEventListener() {},
     querySelectorAll: (selector: string) => body.querySelectorAll(selector), querySelector: (selector: string) => body.querySelector(selector) };
   (globalThis as any).window = { addEventListener() {}, removeEventListener() {}, innerWidth: 1000, innerHeight: 800,
     setTimeout, clearTimeout, Event,
     indiedeck: { libraryPreferences: { read: () => read.promise,
       save: async (value: any) => { saves.push(structuredClone(value)); return saveResponse(value); } },
     game: { thumbnail: async () => { thumbnailRequests += 1; return null; } } } };
-  (globalThis as any).IntersectionObserver = class { observe(node: Element) { observed.push(node); } unobserve() {} };
+  (globalThis as any).IntersectionObserver = class { observe(node: Element) { observed.push(node); } unobserve(node: Element) { released.push(node); } };
   const { state, subscribe, visibleGames } = await import('../../desktop/renderer/store.js');
   const { defaultLibraryPreferences } = await import('../../desktop/renderer/library-preferences.js');
-  const { renderGameList, renderSidebar, openGameLibraryOptions } = await import('../../desktop/renderer/panels/library.js');
+  const { renderGameList, renderSidebar, openGameLibraryOptions, syncGameSelection } = await import('../../desktop/renderer/panels/library.js');
   const store: any = state;
   const games = [a, b, c].map((id, index) => ({ id, name: ['Adult fixture', 'General fixture', 'Unclassified fixture'][index],
     engineName: 'Unity', engineId: 'unity', arch: 'unknown', installedTranslators: [] }));
@@ -206,6 +220,62 @@ test('library labels and visibility controls keep hidden artwork inert and prese
       renderFilters(); buttons()[1].focus(); renderFilters(); assert.equal(document.activeElement, buttons()[1]);
       store.stats.byEngine = []; renderFilters(); assert.equal(document.activeElement, buttons()[0]);
       get('search').focus(); renderFilters(); assert.equal(document.activeElement, get('search'));
+    });
+    await context.test('selection updates only valid visible rows and reused controls observe new callbacks and state', () => {
+      const first = row(a), second = row(b), thumbnail = first.querySelector('[data-thumbnail-game-id]')!;
+      const toggle = first.querySelector('.thumbnail-preview-toggle')!;
+      let selected = '';
+      renderGameList(id => { selected = id; });
+      first.click(); assert.equal(selected, a);
+      store.selected = a; assert.equal(syncGameSelection(), true); assert.equal(first.classList.contains('selected'), true);
+      store.selected = b; assert.equal(syncGameSelection(), true); assert.equal(first.classList.contains('selected'), false);
+      assert.equal(second.classList.contains('selected'), true);
+      toggle.click();
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+      store.securityBusy = true; assert.equal(syncGameSelection(), false); render();
+      assert.equal(first.querySelector('.favorite-toggle')!.disabled, true);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true'); assert.equal(released.includes(thumbnail), false);
+      store.securityBusy = false;
+      store.games = [{ ...games[0], engineName: 'New engine', installedTranslators: [{ translatorId: 'test', version: '2' }] }, ...games.slice(1)];
+      assert.equal(syncGameSelection(), false); render();
+      assert.equal(first.querySelector('.badge')!.textContent, 'New engine');
+      assert.ok(first.querySelectorAll('.pill').some(node => node.textContent === 'test 2'));
+      assert.equal(first.querySelector('.favorite-toggle')!.disabled, false);
+      store.query = 'General'; assert.equal(syncGameSelection(), false); render();
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(released.filter(node => node === thumbnail).length, 1);
+      assert.equal(second === row(b), true);
+      store.games = games; store.query = ''; store.selected = null; render();
+    });
+    await context.test('1,000 games reuse rows and observers across selection, favorites, search and refreshed snapshots', t => {
+      const original = store.libraryPreferences;
+      store.libraryPreferences = defaultLibraryPreferences();
+      store.games = Array.from({ length: 1000 }, (_, index) => ({ ...games[0], id: index.toString(16).padStart(16, '0'), name: 'Demo ' + String(index).padStart(3, '0') }));
+      const counts = () => [created, observed.length, released.length];
+      const measure = (run: () => void) => {
+        const before = counts();
+        run();
+        return counts().map((value, index) => value - before[index]!);
+      };
+      try {
+        render();
+        const first = rows()[0]!, image = first.querySelector('img');
+        const selection = measure(() => { store.selected = store.games[0].id; if (!syncGameSelection?.()) render(); });
+        const favorite = measure(() => { store.libraryPreferences = { ...store.libraryPreferences, favorites: [store.selected] }; render(); });
+        const refresh = measure(() => { store.games = structuredClone(store.games); render(); });
+        const search = measure(() => { store.query = 'Demo 0'; render(); });
+        t.diagnostic('DOM creations / observe / unobserve ' + JSON.stringify({ selection, favorite, refresh, search }));
+        assert.equal(rows().length, 100);
+        assert.equal(rows()[0] === first, true); assert.equal(first.querySelector('img') === image, true);
+        assert.equal(first.classList.contains('selected'), true);
+        assert.equal(first.querySelector('.favorite-toggle')?.getAttribute('aria-pressed'), 'true');
+        assert.deepEqual(selection, [0, 0, 0]);
+        assert.deepEqual(favorite, [0, 0, 0]);
+        assert.deepEqual(refresh, [0, 0, 0]);
+        assert.deepEqual(search, [0, 0, 900]);
+      } finally {
+        store.games = games; store.libraryPreferences = original; store.query = ''; store.selected = null; render();
+      }
     });
     await context.test('a failed save keeps the dialog draft and suppresses all list image creation', async () => {
       saveResponse = async () => { throw new Error('private failure'); };

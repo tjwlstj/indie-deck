@@ -4,8 +4,50 @@ import { compareVersions } from '@indiedeck/core';
 import type { GameConfig, GameProfile, InstallReceipt, ReceiptEvidence, TranslatorInstallEvidence, TranslatorPlan } from '@indiedeck/core';
 import { inspectLaunchDirectory } from './launch-target-guard.ts';
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
+import type { FontDiagnostics } from './font-diagnostics.ts';
 
 export type FontBlockKey = 'receipt' | 'payload' | 'config' | 'linkedPath' | 'existingFont' | 'managedFont' | 'ownedPath';
+
+// XUnity checks a same-named asset bundle before consulting Windows. Never
+// derive a path from a configured family name or a renderer-supplied value.
+export const KOREAN_SYSTEM_FONT = 'Malgun Gothic';
+export async function koreanSystemFallback(profile: GameProfile, config: GameConfig): Promise<string[]> {
+  return windowsFontCandidate(profile, config, /^5\.6\.4(?:\.0)?$/);
+}
+
+/** Showing an upgrade review does not grant the older translator a new
+ * config value. Only a fresh detection of 5.6.4 enables that field. */
+export async function canReviewFontUpgrade(profile: GameProfile, config: GameConfig | undefined, d: FontDiagnostics) {
+  if (!config || d.override || d.fallback !== 'recommended' || !['failed', 'unity6-interop'].includes(d.runtime) ||
+      !['receipt-match', 'unverified'].includes(d.integrity) || !['x86', 'x64'].includes(profile.arch)) return false;
+  return (await windowsFontCandidate(profile, config, /^5\.6\.1(?:\.0)?$/)).length === 1;
+}
+
+async function windowsFontCandidate(profile: GameProfile, config: GameConfig, version: RegExp): Promise<string[]> {
+  const installed = profile.installedTranslators.filter(item => item.translatorId === 'xunity-autotranslator');
+  if (process.platform !== 'win32' || profile.engineId !== 'unity' || profile.unity?.backend !== 'il2cpp' ||
+      !/^6000\./.test(profile.unity.version ?? '') || profile.unity.usesTextMeshPro !== true ||
+      profile.installedLoaders.length !== 1 || profile.installedLoaders[0]?.loaderId !== 'bepinex6-il2cpp' ||
+      installed.length !== 1 || installed[0]?.variantId !== 'bepinex-il2cpp' ||
+      (installed[0].version && !version.test(installed[0].version)) ||
+      config.translatorId !== 'xunity-autotranslator' || !config.location.exists ||
+      config.location.path.replace(/\\/g, '/').toLowerCase() !== 'bepinex/config/autotranslatorconfig.ini' ||
+      config.location.variant !== installed[0].variantId || !version.test(config.detected.version ?? '') ||
+      !['assembly', 'receipt'].includes(config.detected.source) ||
+      !config.values.some(entry => entry.id === 'xunity.targetLanguage' && entry.value.toLowerCase() === 'ko') ||
+      !config.values.some(entry => entry.id === 'xunity.fallbackFontTextMeshPro' && !entry.assumed &&
+        entry.section === 'Behaviour' && entry.key === 'FallbackFontTextMeshPro')) return [];
+  try {
+    await inspectLaunchDirectory(profile.path);
+    if (await safeFile(profile.path, config.location.path) !== 'file' ||
+        await safeFile(profile.path, 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll') !== 'file' ||
+        await safeFile(profile.path, KOREAN_SYSTEM_FONT) !== 'missing') return [];
+    const windows = process.env['SystemRoot'];
+    if (!windows || !path.isAbsolute(windows)) return [];
+    const font = await fsp.lstat(path.join(windows, 'Fonts', 'malgun.ttf'));
+    return font.isFile() && font.size > 0 && !font.isSymbolicLink() ? [KOREAN_SYSTEM_FONT] : [];
+  } catch { return []; }
+}
 
 /** Do not follow a junction, even when its lexical path is inside the game. */
 async function safeFile(root: string, relative: string): Promise<'missing' | 'file' | 'unsafe'> {

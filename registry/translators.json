@@ -1,7 +1,7 @@
 {
   "$schema": "./schema/translators.schema.json",
   "schemaVersion": 1,
-  "updated": "2026-12-05",
+  "updated": "2026-12-19",
   "notes": "A translator has `variants` (which build of it) and `versions` (which release). A resolver picks one (variant, version, loader version) triple that satisfies the detected game profile. `assetTemplate` is expanded with {version}; `tag` is the GitHub release tag, which does not always equal the asset version (e.g. tag v5.6 ships assets named 5.6.0).",
   "translators": [
     {
@@ -489,6 +489,22 @@
           ],
           "notes": [
             "NGUI support in TextGetterCompatibilityMode."
+          ]
+        },
+        {
+          "version": "5.6.4",
+          "tag": "v5.6.4",
+          "channel": "stable",
+          "released": "2026-12-01",
+          "variants": ["bepinex-il2cpp"],
+          "asset": "XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
+          "optIn": {
+            "unityMajor": 6000,
+            "size": 764228,
+            "sha256": "0f3419c7c68bb0aa664bb594efeae15ad7c557e912f9d079f59d184282e7af6d"
+          },
+          "notes": [
+            "Optional Unity 6 BepInEx IL2CPP package for testing TMP system fonts. Preserve 5.6.1 as the default."
           ]
         }
       ],

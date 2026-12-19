@@ -179,6 +179,8 @@ export interface TranslatorVersion {
   channel: Channel;
   released?: string;
   asset?: string;
+  /** An explicit Unity package pin, outside the default recommendation channel. */
+  optIn?: { unityMajor: number; size: number; sha256: string };
   variants: string[];
   notes?: string[];
 }

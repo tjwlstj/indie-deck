@@ -27,7 +27,9 @@ test('library boundary accepts drive roots, trailing separators and UNC shares w
 test('scan snapshots are main-owned and sequence increases across progress and new tasks', () => {
   const events: LibraryScanTask[] = [];
   const controller = new LibraryScanController((task) => events.push(task));
+  assert.equal(controller.active, false);
   const signal = controller.start(6);
+  assert.equal(controller.active, true);
   const first = controller.snapshot()!;
   assert.equal(signal.aborted, false);
   first.current = 'renderer-controlled';
@@ -38,6 +40,7 @@ test('scan snapshots are main-owned and sequence increases across progress and n
   assert.ok(progressed.sequence > first.sequence);
   assert.equal(progressed.visited, 10);
   controller.finish('complete', { result: { index: { games: [] } } });
+  assert.equal(controller.active, false);
   const terminal = controller.snapshot()!;
   assert.equal(terminal.canCancel, false);
   assert.ok(terminal.sequence > progressed.sequence);

@@ -133,7 +133,8 @@
         "max": "{max} 이하여야 합니다",
         "engine": "\"{value}\"은(는) 알려진 번역 엔진이 아닙니다.",
         "language": "\"{value}\"은(는) 언어 코드가 아닙니다 (예: ko, ja, zh-CN).",
-        "font-bundle": "\"{value}\"은(는) 게임 폴더에 있는 폰트 번들이 아닙니다 ({bundles})."
+        "system-language": "이 시스템 폰트는 번역 대상 언어가 한국어일 때만 선택할 수 있어요.",
+        "font-bundle": "현재 설정에서 ‘{value}’을 사용할 수 없어요. 폰트 파일과 번역기 버전을 다시 확인해 주세요."
       },
       "error": {
         "invalid-plan": "유효하지 않은 설정 변경은 저장하지 않습니다.",
@@ -168,6 +169,22 @@
     }
   },
   "ui": {
+    "messages": {
+      "open": "알림",
+      "heading": "최근 알림",
+      "hint": "최근 알림 20개를 이 창에서만 보관해요. 창을 닫거나 새로고침하면 사라져요.",
+      "mode": "알림 수준",
+      "all": "모든 알림",
+      "important": "경고와 오류만",
+      "dismiss": "확인",
+      "clear": "모두 지우기",
+      "close": "닫기",
+      "empty": "표시할 알림이 없어요.",
+      "warning": "경고",
+      "error": "오류",
+      "success": "완료",
+      "repeated": "{count}회"
+    },
     "scan": {
       "depth": "하위 폴더 탐색 깊이",
       "depthHint": "등록한 각 폴더부터 깊이를 셉니다. 드라이브 전체는 6단계를 권장하며, 게임을 찾으면 그 게임의 데이터 폴더를 더 탐색하지 않습니다.",
@@ -783,6 +800,55 @@
       "font": "폰트 {file}",
       "noLoaderNeeded": "로더 불필요"
     },
+    "fontHealth": {
+      "upgrade": "XUnity 5.6.4 변경안 보기",
+      "upgradeHelp": "기존 번역기를 백업하고 5.6.4로 교체하는 선택 사항이에요. 현재 폰트 설정은 유지돼요. 교체 후 맑은 고딕을 별도로 시험할 수 있지만, 이 게임에서 작동 여부는 아직 몰라요.",
+      "title": "폰트 관리",
+      "check": "다시 확인",
+      "checking": "확인 중…",
+      "bundle": "추천 번들",
+      "files": "폰트 파일",
+      "config": "설정 단서",
+      "found": "발견",
+      "unknown": "미확인",
+      "fallback": "TMP 폴백",
+      "runtime": "실행 로그",
+      "not-applicable": "해당 없음",
+      "missing": "파일 없음",
+      "unverified": "파일 있음",
+      "receipt-match": "설치 기록과 일치",
+      "mismatch": "설치 기록과 다름",
+      "unsafe": "확인 불가",
+      "unset": "미설정",
+      "recommended": "추천 번들 연결",
+      "custom": "사용자 지정",
+      "system": "맑은 고딕",
+      "stale": "이전 기록",
+      "loaded": "불러옴",
+      "failed": "불러오기 실패",
+      "unity6-interop": "Unity 연동 오류",
+      "range": "추천 근거와 출처",
+      "interopHelp": "XUnity가 Unity 6에서 폴백 폰트를 불러오지 못했어요. 로그에 IL2CPP 연동 오류가 있어요. 같은 번들을 다시 설치하기 전에 번역기와 로더 조합을 확인해 주세요.",
+      "failedHelp": "XUnity가 현재 폴백 폰트를 불러오지 못했어요. 폰트와 번역기 버전을 확인한 뒤 게임을 다시 실행해 주세요.",
+      "unsafeHelp": "추천 파일을 확인할 수 없거나 설치 기록과 달라요. 파일을 보존하고 원본과 설치 기록을 확인해 주세요.",
+      "loadedHelp": "로그에서 폴백 로드를 확인했어요. 실제 글자 모양은 게임에서 확인해 주세요.",
+      "unknownHelp": "현재 설정에 해당하는 최근 로드 결과가 없어요. 게임을 실행한 뒤 다시 확인해 주세요.",
+      "overrideHelp": "폰트 강제 교체 설정이 있어요. 번역 설정의 ‘UI와 폰트’에서 먼저 확인해 주세요.",
+      "customHelp": "현재 폴백을 유지했어요. 변경하려면 번역 설정에서 ‘UI와 폰트’를 열어 주세요.",
+      "limited": "일부 파일은 안전하게 읽을 수 없거나 확인 범위를 넘었어요.",
+      "readOnly": "읽기 전용 점검이에요. 압축된 리소스와 실제 글자 출력은 확인할 수 없어요.",
+      "rpgmaker-mv": "MV의 fonts 폴더와 gamefont.css에서 웹 폰트 선언을 찾아요.",
+      "rpgmaker-mz": "MZ의 fonts 폴더와 System.json에서 본문·숫자·대체 폰트 설정을 찾아요.",
+      "renpy": "game 폴더의 폰트와 gui.rpy 설정을 살펴봐요. 언어별 번역 스타일이 우선할 수 있어요.",
+      "godot": "외부 폰트와 project.godot의 기본 폰트 설정을 살펴봐요. 테마별 지정은 다를 수 있어요.",
+      "unreal": "Content/Fonts와 Slate 폴더의 외부 폰트만 확인해요.",
+      "draft": "편집 중인 번역 설정을 저장하거나 취소한 뒤 다시 확인해 주세요.",
+      "staged": "맑은 고딕을 변경안에 추가했어요. 미리보기 후 저장할 수 있어요.",
+      "systemName": "{name} · Windows 시스템 폰트",
+      "trySystem": "맑은 고딕 변경안 보기",
+      "systemHelp": "이 PC에서 맑은 고딕 파일을 찾았어요. 시스템 폰트 사용은 실험적이며 게임마다 다를 수 있어요.",
+      "optIn": "선택 설치 · 추천 번들 제외. 설치 후 폰트 관리에서 맑은 고딕을 시험할 수 있어요. 이 게임에서 작동 여부는 미확인이에요."
+    },
     "font": {
       "title": "추천 TMP 폰트",
       "registeredRange": "등록된 호환 범위 기준",
@@ -1289,7 +1355,7 @@
       "message": "Unity 5.3 미만에서는 이미지 번역이 동작하려면 AutoTranslatorConfig.ini의 레거시 텍스처 로딩 경로가 필요한 경우가 많습니다."
     },
     "cjk-needs-tmp-font": {
-      "message": "TextMeshPro는 게임 자체 폰트 아틀라스로 한글·일본어·중국어 글자를 그리지 못해 번역문이 빈 네모로 나옵니다. 게임의 Unity 버전에 맞는 TMP 폴백 폰트 번들을 설치하고 FallbackFontTextMeshPro를 설정하세요."
+      "message": "게임의 TextMeshPro 폰트에 번역할 글자가 없으면 네모로 보일 수 있어요. 폴백 설정과 실행 로그를 먼저 확인해 주세요."
     },
     "mono-tls-warning": {
       "message": "구버전 Mono 런타임은 TLS 1.2 문제로 번역 요청이 멈출 수 있습니다. 오류 없이 번역이 멈춘다면 다른 엔드포인트나 ReiPatcher 방식을 시도해 보세요."

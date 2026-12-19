@@ -1,8 +1,8 @@
 import type { GameProfile, Registry, Severity } from '../types.ts';
 import { message, type Message } from '../i18n/index.ts';
 import { isNativeLoader } from '../registry/index.ts';
-import { pickFontBundle } from '../resolve/index.ts';
-import { compareVersions, lt, satisfiesRange } from '../util/version.ts';
+import { latestDefaultVersion, pickFontBundle } from '../resolve/index.ts';
+import { lt, satisfiesRange } from '../util/version.ts';
 import { collectTranslatorEvidence } from '../health/index.ts';
 
 export type AuditCode =
@@ -381,7 +381,8 @@ export function auditGame(reg: Registry, profile: GameProfile, options: AuditOpt
     if (evidencedIds.has(installed.translatorId)) continue; // disk evidence owns this translator now
     const def = reg.translators.find((t) => t.id === installed.translatorId);
     if (!def || !installed.version || def.versions.length === 0) continue;
-    const latest = [...def.versions].sort((a, b) => compareVersions(b.version, a.version))[0]!;
+    const latest = latestDefaultVersion(def);
+    if (!latest) continue;
 
     if (lt(installed.version, latest.version)) {
       issues.push(

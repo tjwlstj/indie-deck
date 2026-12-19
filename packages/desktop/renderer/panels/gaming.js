@@ -47,9 +47,14 @@ export async function refreshGamingSettings() {
   if (token === request) renderGamingSettings();
 }
 
-export function bindGamingSettingsEvents() {
+export function bindGamingSettingsEvents(onExit) {
   if (typeof api.gaming?.onState === 'function') api.gaming.onState(value => {
-    if (accept(value)) { request += 1; renderGamingSettings(); }
+    const previous = snapshot?.runningGameIds ?? [];
+    if (accept(value)) {
+      request += 1;
+      renderGamingSettings();
+      for (const id of previous) if (!snapshot.runningGameIds.includes(id)) onExit?.(id);
+    }
   });
   void refreshGamingSettings();
 }

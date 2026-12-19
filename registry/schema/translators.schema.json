@@ -124,12 +124,31 @@
         "channel": { "enum": ["stable", "prerelease", "bleeding-edge"] },
         "released": { "type": "string" },
         "asset": { "type": "string" },
+        "optIn": {
+          "type": "object",
+          "description": "Single-variant, explicitly selected release for a specific Unity major. The digest covers the complete named archive.",
+          "additionalProperties": false,
+          "required": ["unityMajor", "size", "sha256"],
+          "properties": {
+            "unityMajor": { "type": "integer", "minimum": 1 },
+            "size": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
         "variants": {
           "type": "array",
           "items": { "type": "string" },
           "description": "Which variants this release actually publishes an asset for."
         },
         "notes": { "type": "array", "items": { "type": "string" } }
+      },
+      "if": { "required": ["optIn"] },
+      "then": {
+        "required": ["asset"],
+        "properties": {
+          "variants": { "type": "array", "minItems": 1, "maxItems": 1 },
+          "asset": { "type": "string", "minLength": 1 }
+        }
       }
     }
   }

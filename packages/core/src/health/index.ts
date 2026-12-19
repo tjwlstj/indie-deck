@@ -24,7 +24,7 @@ import type {
 import { FsProbe } from '../util/fsx.ts';
 import { peVersionString } from '../util/pe.ts';
 import { compareVersions } from '../util/version.ts';
-import { resolvePlans } from '../resolve/index.ts';
+import { installedOptInVersion, latestDefaultVersion, resolvePlans } from '../resolve/index.ts';
 import { isSafeReceiptComponentId } from '../install/apply.ts';
 
 export const RECEIPT_DIR = '.indiedeck/receipts';
@@ -466,8 +466,13 @@ export function collectTranslatorEvidence(
     let bestViable: string | undefined;
     let installedIsViable: boolean | undefined;
     if (authoritative) {
-      const registryNewest = [...def.versions].sort((a, b) => compareVersions(b.version, a.version))[0]?.version;
-      if (registryNewest && compareVersions(authoritative, registryNewest) > 0) {
+      const registryNewest = latestDefaultVersion(def)?.version;
+      // A single supported opt-in must not grant trust to other builds above
+      // the default ceiling, even those numerically between the two versions.
+      const pin = installedOptInVersion(def, profile);
+      const matchesPin = pin && compareVersions(authoritative, pin.version) === 0 &&
+        hitsWithPayload.length === 1 && pin.variants.includes(hitsWithPayload[0]!.variantId);
+      if (!matchesPin && registryNewest && compareVersions(authoritative, registryNewest) > 0) {
         issues.add('newer-than-registry');
       } else {
         try {

@@ -57,6 +57,27 @@ export function hideConfigPanel() {
   setStatus(t('ui.config.hiddenUnsaved', undefined, 'Translation edits are still open. Show this game again to resume editing.'));
 }
 
+export function hasConfigDraft(gameId) {
+  return config.gameId === gameId && (config.busy || config.pending.size > 0);
+}
+
+/** The font card only stages one reviewed option. Saving still goes through
+ * the same config preview, main-side checks and backup as a manual edit. */
+export function reviewSystemFallback(gameId) {
+  const id = 'xunity.fallbackFontTextMeshPro';
+  const field = config.data?.config?.values.find(entry => entry.id === id);
+  const font = config.data?.systemFallbacks?.[0];
+  if (state.selected !== gameId || gameId !== config.gameId || !field || !font || mutationBlocked()) return;
+  if (hasConfigDraft(gameId)) { setStatus(t('ui.fontHealth.draft'), 'warn'); return; }
+  config.open.add(field.category);
+  stage(id, font, field.value);
+  config.outcome = { kind: 'draft', text: t('ui.fontHealth.staged') };
+  render();
+  const control = $('cfg-setting-' + encodeURIComponent(id));
+  control?.focus({ preventScroll: true });
+  control?.scrollIntoView({ block: 'center' });
+}
+
 function currentValue(id, fallback) {
   return config.pending.has(id) ? config.pending.get(id) : fallback;
 }
@@ -134,6 +155,9 @@ function control(id, type, value, original, options = {}) {
   if (type === 'font-bundle') {
     const entries = [{ value: '', label: t('ui.config.none', undefined, '(none)') }];
     for (const bundle of config.data.fontBundles ?? []) entries.push({ value: bundle, label: bundle });
+    if (id === 'xunity.fallbackFontTextMeshPro') {
+      for (const name of config.data.systemFallbacks ?? []) entries.push({ value: name, label: t('ui.fontHealth.systemName', { name }) });
+    }
     if (value && !entries.some(option => option.value === value)) {
       entries.push({ value, label: t('ui.config.inFileNotInFolder', { value }, '{value} (in file, not in folder)') });
     }

@@ -9,13 +9,15 @@
 import { el, setStatus, severityMark, severityTone } from '../dom.js';
 import { retranslate, t } from '../i18n.js';
 import { api, mutationBlocked, state } from '../store.js';
-import { fontChoiceKey, selectedFontPlan } from '../font-options.js';
+import { fontChoiceKey, fontPresentation, selectedFontPlan } from '../font-options.js';
+import { hasConfigDraft, reviewSystemFallback } from './config.js';
 import { thumbnailElement } from '../thumbnail.js';
 import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { appendTranslationFilesButton } from '../translation-files.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
-import { freshInstallControls, openOptionComparisonDialog } from './maintenance.js';
+import { freshInstallControls, openOptionComparisonDialog, reviewFontUpgrade } from './maintenance.js';
+import { outcomeTone } from '../state-model.js';
 import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
@@ -116,13 +118,7 @@ export function updateOperationProgress(card, operation) {
 /** State-derived card: it survives detail re-renders, view switches and reload. */
 export function operationCard(operation, context, onInstall) {
   const outcome = operation.outcome;
-  const tone = !outcome
-    ? 'active'
-    : outcome.status === 'failed'
-      ? outcome.rollbackStatus === 'complete' ? 'warn' : 'err'
-      : outcome.status === 'needs-user-action' || outcome.refreshStatus === 'failed'
-        ? 'warn'
-        : 'ok';
+  const tone = outcome ? outcomeTone(outcome) : 'active';
   const card = el('section', `operation-card ${tone}`);
   card.dataset.requestId = operation.requestId;
   card.setAttribute('role', 'status');
@@ -438,14 +434,65 @@ function fontRangeText(range) {
 }
 
 /** An evidence-labelled recommendation, not a promise of runtime rendering. */
-export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
+export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
+  const health = fontPresentation(ctx);
+  if (!health) return;
+  const d = ctx.fontDiagnostics;
   const recommendation = ctx.fontRecommendation;
-  if (!recommendation || ctx.profile.engineId !== 'unity' ||
-      ![...ctx.plans, ...ctx.profile.installedTranslators].some((entry) => entry.translatorId === 'xunity-autotranslator')) return;
-  panel.append(el('h3', null, t('ui.font.title', undefined, 'Recommended TMP font')));
-  const card = el('section', `font-recommendation ${recommendation.status}`);
+  const gameId = ctx.profile.id;
+  const label = (key) => t('ui.fontHealth.' + key);
+  const heading = el('div', 'font-heading');
+  const check = el('button', 'ghost font-recheck', label('check'));
+  check.disabled = mutationBlocked();
+  check.addEventListener('click', async () => {
+    if (state.selected !== gameId || check.disabled || mutationBlocked()) return;
+    if (hasConfigDraft(gameId)) { setStatus(label('draft'), 'warn'); return; }
+    check.disabled = true;
+    check.textContent = label('checking');
+    try { await refresh({ background: true }); }
+    finally {
+      check.textContent = label('check');
+      check.disabled = mutationBlocked();
+      if (state.selected === gameId) panel.querySelector('.font-recheck')?.focus({ preventScroll: true });
+    }
+  });
+  heading.append(el('h3', null, label('title')), check);
+  const card = el('section', 'font-recommendation ' + (health.readOnly ? 'readonly' : recommendation.status));
+  card.dataset.tone = health.tone;
+  card.dataset.runtime = d.runtime;
+  const facts = el('dl', 'font-stages');
+  const add = (key, value, tone = '') => {
+    const stage = el('div', tone);
+    stage.append(el('dt', null, label(key)), el('dd', null, label(value)));
+    facts.append(stage);
+  };
+  if (health.readOnly) {
+    add('files', d.hasFontFiles ? 'found' : 'unknown');
+    if (d.engine !== 'unreal') add('config', d.hasFontConfig ? 'found' : 'unknown');
+    card.append(facts, el('p', 'font-description', label(d.engine)), el('p', 'font-help', label('readOnly')));
+    if (d.limited) card.append(el('p', 'font-help', label('limited')));
+    panel.append(heading, card);
+    return;
+  }
+  if (!recommendation || ![...ctx.plans, ...ctx.profile.installedTranslators].some(entry =>
+    entry.translatorId === 'xunity-autotranslator')) return;
   const { bundle } = recommendation;
+  if (bundle || d.hasFontConfig) {
+    if (bundle) add('bundle', d.integrity, health.unsafe ? 'warn' : '');
+    add('fallback', health.activeSystem ? 'system' : d.fallback);
+    add('runtime', d.runtime, health.failed ? 'warn' : d.runtime === 'loaded' ? 'ok' : '');
+    card.append(facts);
+    if (health.failed) card.append(el('p', 'font-alert', label(d.runtime === 'unity6-interop' ? 'interopHelp' : 'failedHelp')));
+    if (health.unsafe) card.append(el('p', 'font-alert', label('unsafeHelp')));
+    if (health.custom) card.append(el('p', 'font-description', label(d.override ? 'overrideHelp' : 'customHelp')));
+    if (!health.failed && !health.unsafe && (d.hasFontConfig || recommendation.configured)) {
+      card.append(el('p', 'font-description', label(d.runtime === 'loaded' ? 'loadedHelp' : 'unknownHelp')));
+    }
+    if (d.limited) card.append(el('p', 'font-help', label('limited')));
+  }
 
+  const more = el('details', 'font-more');
+  more.append(el('summary', null, bundle ? label('range') + ' · ' + bundle.file : label('range')));
   if (bundle) {
     const head = el('div', 'font-head');
     head.append(el('strong', 'font-file', bundle.file));
@@ -459,12 +506,12 @@ export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
           : t('ui.font.registeredRange', undefined, 'Registered compatibility range'),
       ),
     );
-    card.append(head);
+    more.append(head);
     const range = fontRangeText(bundle.unityRange);
-    if (range) card.append(el('div', 'plan-sub', range));
+    if (range) more.append(el('div', 'plan-sub', range));
   }
 
-  card.append(
+  (bundle ? more : card).append(
     el(
       'p',
       'font-description',
@@ -474,35 +521,36 @@ export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
     ),
   );
 
-  if (bundle) {
-    card.append(
-      el('p', 'font-help', t('ui.font.fallbackOnly', undefined, 'Uses TMP fallback only: the game keeps its original font and uses this bundle for missing glyphs.')),
-      el('p', 'font-help', t('ui.font.runtimeCaveat', undefined, 'Chosen from detected Unity version and registered ranges. Font rendering in this game has not been tested.')),
-    );
-    if (recommendation.alreadyPresent) {
-      card.append(
-        el(
-          'div',
-          `font-state ${recommendation.configured ? 'configured' : ''}`,
-          recommendation.configured
-            ? t('ui.font.configured', undefined, 'Font file present · TMP fallback linked')
-            : t('ui.font.presentNotConfigured', undefined, 'Font file present · TMP fallback is not linked'),
-        ),
-      );
-    }
-  }
-
   const actions = el('div', 'font-actions');
-  if (recommendation.sourceUrl) {
+  if (bundle && recommendation.sourceUrl) {
     const source = el('a', null, t('ui.font.source', undefined, 'Font bundle source'));
     source.href = '#';
     source.addEventListener('click', (event) => {
       event.preventDefault();
       void api.open.url(recommendation.sourceUrl).catch((err) => setStatus(err.message, 'err'));
     });
-    actions.append(source);
+    more.append(source);
   }
-  if (ctx.fontPlan) {
+  if (bundle) card.append(more);
+  if (ctx.canReviewFontUpgrade && ctx.translatorMaintenance?.canReinstall) {
+    const button = el('button', 'ghost font-upgrade', label('upgrade'));
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.disabled = mutationBlocked();
+    button.addEventListener('click', () => {
+      if (hasConfigDraft(gameId)) { setStatus(label('draft'), 'warn'); return; }
+      void reviewFontUpgrade(ctx, button);
+    });
+    actions.append(button);
+    card.append(el('p', 'font-help', label('upgradeHelp')));
+  }
+  if (health.canStage) {
+    const button = el('button', 'ghost font-system', label('trySystem'));
+    button.disabled = mutationBlocked();
+    button.addEventListener('click', () => reviewSystemFallback(gameId));
+    actions.append(button);
+    card.append(el('p', 'font-help', label('systemHelp')));
+  }
+  if (ctx.fontPlan && health.allowInstall) {
     const fontPlan = ctx.fontPlan;
     const install = el(
       'button',
@@ -514,7 +562,8 @@ export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
     const blockReason = fontPlan.installBlockReason ?? recommendation.blockReason;
     install.disabled = mutationBlocked() || !recommendation.installable || Boolean(blockReason);
     install.addEventListener('click', () => {
-      if (mutationBlocked() || !recommendation.installable || blockReason) return;
+      if (mutationBlocked() || !recommendation.installable || blockReason || state.detail !== ctx) return;
+      if (hasConfigDraft(gameId)) { setStatus(label('draft'), 'warn'); return; }
       onInstall(ctx.profile.id, fontPlan);
     });
     actions.append(install);
@@ -522,7 +571,7 @@ export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
     card.append(el('p', 'font-help', t('ui.font.standalone', undefined, 'Adds only the recommended font and fallback setting; the installed translator is not reinstalled.')));
   } else if (recommendation.status === 'recommended' && !ctx.profile.installedTranslators.length) {
     card.append(el('p', 'font-help', t('ui.font.withTranslator', undefined, 'Choose “Install recommended TMP font too” in a translator option below.')));
-  } else if (recommendation.blockReason) {
+  } else if (recommendation.blockReason && health.allowInstall) {
     card.append(
       el(
         'p',
@@ -534,7 +583,7 @@ export function renderFontRecommendation(panel, ctx, _refresh, onInstall) {
     );
   }
   if (actions.childNodes.length > 0) card.append(actions);
-  panel.append(card);
+  panel.append(heading, card);
 }
 
 function finding(node, item) {
@@ -639,7 +688,13 @@ function planCard(plan, context, onInstall) {
     card.append(label, help);
   }
 
-  for (const item of plan.findings) finding(card, item);
+  if (plan.translatorId === 'xunity-autotranslator' && plan.version === '5.6.4' && !plan.fontBundle) {
+    card.append(el('p', 'font-description', t('ui.fontHealth.optIn')));
+  }
+  for (const item of plan.findings) {
+    if (item.ruleId === 'cjk-needs-tmp-font' && context.fontDiagnostics?.engine === 'unity' && item.severity !== 'block') continue;
+    finding(card, item);
+  }
   return card;
 }
 

@@ -13,3 +13,22 @@ export function selectedFontPlan(plan, includeFont) {
     installBlockReason: plan.withoutFontInstallBlockReason,
   };
 }
+
+/** A matching receipt and INI do not establish a successful runtime load.
+ * A different fallback or override is a deliberate user choice by default. */
+export function fontPresentation({ fontDiagnostics: d, translatorConfig }) {
+  if (!d || d.engine === 'unsupported') return null;
+  if (d.engine !== 'unity') return { readOnly: true, tone: 'info' };
+  const failed = ['failed', 'unity6-interop'].includes(d.runtime);
+  const unsafe = ['mismatch', 'unsafe'].includes(d.integrity);
+  const custom = d.fallback === 'custom' || d.override;
+  const system = translatorConfig?.systemFallbacks?.[0];
+  const canStage = Boolean(system && !unsafe && !custom && ['unset', 'recommended'].includes(d.fallback));
+  const activeSystem = Boolean(system && translatorConfig.config.values.some(v =>
+    v.id === 'xunity.fallbackFontTextMeshPro' && v.value === system));
+  return {
+    failed, unsafe, custom, canStage, activeSystem,
+    allowInstall: !custom && !unsafe && !failed,
+    tone: failed || unsafe ? 'warn' : d.runtime === 'loaded' && !d.override ? 'ok' : 'info',
+  };
+}

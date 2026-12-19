@@ -403,7 +403,8 @@ async function gameIdentity(root: string, profile: GameProfile) {
 }
 
 function registeredPluginPlan(registry: Registry, profile: GameProfile, options: ResolveOptions, allowNewLoader = false) {
-  const plans = resolvePlans(registry, { ...profile, installedTranslators: [] }, { ...options, translatorId: COMPONENT, includeFont: false });
+  // Keep the detected version so an opt-in package is not silently downgraded on reinstall.
+  const plans = resolvePlans(registry, profile, { ...options, translatorId: COMPONENT, includeFont: false });
   return plans.find((plan) => {
     if (!plan.viable || !plan.loader || !['bepinex', 'bepinex-il2cpp', 'melonmod', 'melonmod-il2cpp'].includes(plan.variantId)) return false;
     const newLoader = !plan.loader.alreadyInstalled;
