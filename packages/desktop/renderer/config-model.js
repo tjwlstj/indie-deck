@@ -28,11 +28,24 @@ export function credentialProviderGroups(current, pending = new Map()) {
   return [...groups.values()];
 }
 
-export function comparisonRowGroups(report) {
+export function comparisonRowGroups(report, hiddenValueIds = []) {
   const rows = Array.isArray(report?.rows) ? report.rows : [];
-  const important = (row) => row.category === 'basic' || row.customValue === true || row.introduced === true ||
-    row.status === 'relocated' || row.status === 'unsupported';
-  return { main: rows.filter(important), advanced: rows.filter((row) => !important(row)) };
+  const main = [], matching = [], advanced = [];
+  for (const row of rows) {
+    const needsReview = row.introduced === true || row.status === 'relocated' || row.status === 'unsupported';
+    // Only compare actual, visible file values. Two absent values or two
+    // redaction labels do not establish that an option matches its reference.
+    if (!needsReview && !row.isSecret && !hiddenValueIds.includes(row.id) && report.configFile?.exists !== false &&
+        row.currentPresent === true && typeof row.currentValue === 'string' && row.currentValue === row.targetDefault &&
+        (row.status === 'retained' || row.status === 'unmapped')) {
+      matching.push(row);
+    } else if (needsReview || row.customValue === true || (row.category === 'basic' && row.currentPresent !== false)) {
+      main.push(row);
+    } else {
+      advanced.push(row);
+    }
+  }
+  return { main, matching, advanced };
 }
 
 /** Defensive presentation: even an accidentally populated secret DTO cannot

@@ -11,6 +11,7 @@ import { renderGameList as drawGameList, renderSidebar, syncGameSelection } from
 import { SECTIONS } from './panels/index.js';
 import { hasConfigDraft, hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
 import { operationCard, updateOperationProgress } from './panels/detail.js';
+import { openKeyLibrary, closeKeyLibrary } from './panels/deepl.js';
 import { freshFontOutcomeKey } from './maintenance-model.js';
 import { refreshMToolStatus, syncMToolIntegrationControls } from './panels/mtool.js';
 import { archiveProgressLabel, bindArchiveEvents, recoverArchiveProgress, refreshArchiveRecords } from './panels/archives.js';
@@ -733,6 +734,7 @@ async function changeLocale(locale) {
   gamingMode?.render();
   renderGamingSettings();
   populateLocaleSelect();
+  if (state.view === 'settings') openKeyLibrary();
   const depthDraft = $('scanDepth').value;
   populateScanSettings();
   if (depthDraft !== '' && validScanDepth(Number(depthDraft))) $('scanDepth').value = depthDraft;
@@ -757,6 +759,7 @@ function jumpToSettingsSection(id) {
 }
 
 function populateSettingsForms() {
+  openKeyLibrary();
   renderAbout();
   renderRoots();
   populateLocaleSelect();
@@ -785,6 +788,7 @@ function openSettings(sectionId, opener = document.activeElement) {
 
 function closeSettings() {
   if (state.view !== 'settings') return;
+  closeKeyLibrary();
   state.view = 'library';
   renderView();
   emit('all');
@@ -924,6 +928,7 @@ async function boot() {
     }
     const gameId = state.operation?.gameId;
     if (!gameId || !state.games.some((game) => game.id === gameId)) return;
+    closeKeyLibrary();
     state.view = 'library';
     renderView();
     void selectGame(gameId, { keepScroll: true });

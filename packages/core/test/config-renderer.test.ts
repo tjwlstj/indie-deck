@@ -39,6 +39,21 @@ test('reinstall comparison prioritizes common and customized options without los
   assert.deepEqual(groups.advanced.map((row) => row.id), ['debug']);
 });
 
+test('only matching, visible file values fold, and changes to the mapping stay prominent', () => {
+  const base = { id: 'basic', category: 'basic', currentPresent: true, currentValue: '', targetDefault: '', status: 'retained' };
+  const rows = [base, { ...base, id: 'unconfirmed', status: 'unmapped' },
+    { ...base, id: 'moved', status: 'relocated' }, { ...base, id: 'gone', status: 'unsupported' },
+    { ...base, id: 'introduced', status: 'new-default', introduced: true, currentPresent: false },
+    { ...base, id: 'private', isSecret: true }, { ...base, id: 'redacted' },
+    { ...base, id: 'unknown', currentValue: undefined, targetDefault: undefined },
+    { ...base, id: 'missing', currentPresent: false }];
+  const groups = comparisonRowGroups({ rows }, ['redacted']);
+  assert.deepEqual(groups.matching.map((row) => row.id), ['basic', 'unconfirmed']);
+  assert.deepEqual(groups.main.map((row) => row.id), ['moved', 'gone', 'introduced', 'private', 'redacted', 'unknown']);
+  assert.deepEqual(groups.advanced.map((row) => row.id), ['missing']);
+  assert.equal(comparisonRowGroups({ rows, configFile: { exists: false } }, ['redacted']).matching.length, 0);
+});
+
 test('comparison never displays populated secret fields and distinguishes absent settings from defaults', () => {
   const secret = { isSecret: true, configured: true, currentValue: 'synthetic-private-value', targetDefault: 'private-default' };
   assert.deepEqual(comparisonValue(secret), { key: 'secretConfigured' });

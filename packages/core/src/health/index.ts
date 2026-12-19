@@ -326,6 +326,15 @@ function collectAssemblyVersions(probe: FsProbe, hits: VariantHit[]): { path: st
   return out;
 }
 
+/** Use the same release equivalence for classification and audit messages. */
+export function distinctAssemblyVersions(assemblies: readonly { version?: string }[]): string[] {
+  const versions: string[] = [];
+  for (const { version } of assemblies) {
+    if (version && !versions.some((existing) => compareVersions(existing, version) === 0)) versions.push(version);
+  }
+  return versions;
+}
+
 export interface EvidenceOptions {
   endpoint?: string;
   targetLanguage?: string;
@@ -376,10 +385,7 @@ export function collectTranslatorEvidence(
 
     /* ---- assembly version evidence ---- */
     const assemblies = collectAssemblyVersions(probe, variantHits);
-    const distinctVersions: string[] = [];
-    for (const { version } of assemblies) {
-      if (version && !distinctVersions.some((existing) => compareVersions(existing, version) === 0)) distinctVersions.push(version);
-    }
+    const distinctVersions = distinctAssemblyVersions(assemblies);
     const authoritative = distinctVersions.length === 1 ? distinctVersions[0] : undefined;
 
     /* ---- ownership hashes from active receipts ---- */

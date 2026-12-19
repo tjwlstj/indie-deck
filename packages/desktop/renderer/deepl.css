@@ -1,0 +1,80 @@
+#deeplSettings h2 {
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 15px;
+}
+.deepl-panel {
+  min-width: 0;
+  color: var(--text);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.deepl-panel fieldset {
+  border: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.deepl-panel fieldset:disabled { opacity: .68; }
+.deepl-panel summary {
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 4px 0;
+}
+.deepl-panel summary::marker { color: var(--accent); }
+.deepl-panel summary:hover { color: var(--text); }
+.deepl-panel .deepl-note, .deepl-panel .deepl-feedback {
+  margin: 6px 0 10px;
+  color: #b4bed5;
+  font-size: 13px;
+}
+.deepl-panel .deepl-feedback { color: var(--ok); }
+.deepl-panel .deepl-feedback.error { color: var(--err); }
+.deepl-panel .deepl-feedback:empty { display: none; }
+.deepl-panel .deepl-list { display: grid; gap: 8px; }
+.deepl-entry, .deepl-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.deepl-entry {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: var(--radius);
+}
+.deepl-meta { display: grid; gap: 2px; flex: 1 1 140px; min-width: 0; }
+.deepl-meta span { color: var(--text-dim); font-size: 12px; }
+.deepl-default { color: var(--ok); font-weight: 600; font-size: 12px; margin-inline: 5px; }
+.deepl-entry .deepl-remove { color: var(--text-dim); }
+.deepl-entry .deepl-remove:hover { color: var(--err); }
+.deepl-field {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  color: var(--text-dim);
+  font-size: 13px;
+  margin: 8px 0;
+}
+.deepl-field input, .deepl-field select { width: 100%; min-width: 0; }
+.deepl-row .deepl-field { flex: 1 1 115px; }
+.deepl-row .deepl-field:first-child { flex-grow: 2; }
+.deepl-game, .deepl-add {
+  background: var(--bg-raised);
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  margin: 8px 0;
+  padding: 9px 12px;
+}
+.deepl-add { background: var(--bg); margin: 0; }
+.deepl-game[open] > summary { padding-bottom: 10px; }
+.deepl-import { border-top: 1px solid var(--line); padding-top: 8px; }
+.deepl-panel .deepl-manage { justify-self: start; }
+.deepl-panel .deepl-apply { width: 100%; }
+.deepl-panel .deepl-picker .deepl-note { color: var(--warn); }
+.deepl-panel .deepl-save { margin: 3px 0; }

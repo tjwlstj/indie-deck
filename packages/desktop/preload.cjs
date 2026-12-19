@@ -69,6 +69,14 @@ contextBridge.exposeInMainWorld('indiedeck', {
     get: () => call('i18n:get'),
   },
 
+  deepl: {
+    list: () => call('deepl:list'),
+    add: (name, key, free) => call('deepl:add', name, key, free),
+    setDefault: (id) => call('deepl:default', id),
+    remove: (id) => call('deepl:remove', id),
+    importGame: (gameId, name) => call('deepl:import', gameId, name),
+    apply: (gameId, id, role) => call('deepl:apply', gameId, id, role),
+  },
   config: {
     get: () => call('config:get'),
     set: (config) => call('config:set', config),

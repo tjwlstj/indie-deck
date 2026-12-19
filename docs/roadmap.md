@@ -82,8 +82,9 @@ The feature that removes the last hand-editing step. How it works:
 - [x] Advanced categories, expert view listing every undescribed key
 - [x] Unknown keys preserved verbatim; plan + diff before save; automatic backup
 - [x] Credentials redacted on read, in diffs and in logs
-- [ ] Credentials in OS secure storage (blocked on the translation broker: the
-      plugin itself reads the key from the game's config file)
+- [x] Windows DeepL key library with OS encryption, user-selected import,
+      default key and reviewed per-game application. Direct XUnity settings
+      and their backups can still contain plaintext.
 - [ ] Schemas for BepInEx, MelonLoader and UE4SS configs (the engine is already
       translator-agnostic - these are data files, not code)
 
@@ -205,6 +206,17 @@ Browser/OAuth research and the current connection scope are recorded in
 - [ ] Generalised store metadata and product identity
 - [ ] Custom tags and recently played games
 
+## P2 — Key library follow-up
+
+See [DeepL keys and Windows Hello review](deepl-library.ko.md) for scope and tests.
+
+- [ ] Optional Windows Hello verification on sensitive actions. Check availability,
+      bind a native prompt to the owner window and cancel on any unverified result.
+      Test packaged builds on supported Windows 11 devices and document Windows 10 limits.
+- [ ] Opt-in DeepL authentication and usage checks with separate account/key limits.
+- [ ] Explicit game associations, per-game conflict previews, reviewed rotation
+      and optional first-install application. Never scan games for credentials on startup.
+
 ## P2 — Translation Broker
 
 A local endpoint that XUnity's `CustomTranslate` points at, so IndieDeck owns the
@@ -215,6 +227,8 @@ provider instead of the game's config file.
 - [ ] Credentials never leave IndieDeck — the game config holds a localhost URL
 - [ ] Shared translation cache keyed by text + languages + provider + glossary
 - [ ] Per-game glossary
+- [ ] Per-game metering and spending limits, opt-in fallback routing,
+      broker startup/shutdown lifecycle and protected local client sessions
 
 ## P3
 

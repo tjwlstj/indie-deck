@@ -117,6 +117,10 @@ test('receipt and DLL version disagreement is managed-drift, not silent trust', 
   const ev = evidence(root);
   assert.equal(ev.primaryStatus, 'managed-drift');
   assert.ok(ev.receipts[0]?.version === '5.6.1');
+  const issue = auditGame(reg, monoGame(root)).issues.find((item) => item.code === 'translator-managed-drift');
+  assert.equal(issue?.messageKey, 'core.audit.translator-managed-drift.message');
+  assert.equal(issue.messageParams?.receipt, '5.6.1');
+  assert.equal(issue.messageParams?.found, '5.4.2');
 });
 
 test('payloads from two loader families are duplicate-variants', () => {
@@ -197,6 +201,46 @@ test('hand edits to owned files surface as modifiedOwnedPaths and drift', () => 
   assert.equal(ev.primaryStatus, 'managed-drift');
   assert.deepEqual(ev.modifiedOwnedPaths, [iniRel]);
   assert.equal(ev.uninstallable, false);
+  const issue = auditGame(reg, monoGame(root)).issues.find((item) => item.code === 'translator-managed-drift');
+  assert.equal(issue?.messageKey, 'core.audit.translator-managed-drift.config');
+  assert.equal(issue.fixKey, 'core.audit.translator-managed-drift.config-fix');
+  assert.equal(issue.severity, 'warn');
+  assert.doesNotMatch(issue.message, /5\.6\.1/);
+});
+
+test('same release metadata never hides changed DLL bytes or a missing file', () => {
+  const root = makeGame('health-hash-without-version-drift', xunityFiles('5.6.1.0'));
+  writeReceiptFile(root, { version: '5.6.1', variantId: 'bepinex',
+    entries: [PLUGIN_DLL, COMMON_DLL].map((file) => ({ path: file, operation: 'create', sha256: sha256(dllWithVersion('5.6.1.0')) })) });
+  fs.appendFileSync(path.join(root, PLUGIN_DLL), 'changed');
+  fs.unlinkSync(path.join(root, COMMON_DLL));
+  const issue = auditGame(reg, monoGame(root)).issues.find((item) => item.code === 'translator-managed-drift');
+  assert.equal(issue?.messageKey, 'core.audit.translator-managed-drift.files');
+  assert.equal(issue.messageParams?.count, 2);
+  assert.equal(issue.severity, 'warn');
+  assert.deepEqual(issue.detail?.modifiedOwnedPaths, [PLUGIN_DLL, COMMON_DLL]);
+  assert.equal(evidence(root).uninstallable, false);
+
+  fs.writeFileSync(path.join(root, PLUGIN_DLL), dllWithVersion('5.5.2'));
+  const both = auditGame(reg, monoGame(root)).issues.find((item) => item.code === 'translator-managed-drift');
+  assert.equal(both?.messageKey, 'core.audit.translator-managed-drift.version-files');
+  assert.equal(both.messageParams?.receipt, '5.6.1');
+  assert.equal(both.messageParams?.found, '5.5.2');
+  assert.equal(both.messageParams?.count, 2);
+});
+
+test('a real mixed release never selects the first DLL as the sole version for a hash warning', () => {
+  const root = makeGame('health-ambiguous-and-changed', {
+    ...xunityFiles('5.6.1'),
+    'BepInEx/plugins/XUnity.AutoTranslator.Plugin.Core.dll': dllWithVersion('5.6.1.0'),
+    'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll': dllWithVersion('5.5.2'),
+  });
+  writeReceiptFile(root, { version: '5.6.1', variantId: 'bepinex',
+    entries: [{ path: PLUGIN_DLL, operation: 'create', sha256: sha256('original') }] });
+  const issues = auditGame(reg, monoGame(root)).issues;
+  assert.equal(issues.find((item) => item.code === 'translator-multi-version')?.messageParams?.versions, '5.6.1, 5.5.2');
+  assert.equal(issues.find((item) => item.code === 'translator-managed-drift')?.messageKey, 'core.audit.translator-managed-drift.files');
+  assert.equal(evidence(root).uninstallable, false);
 });
 
 test('a damaged receipt is preserved as evidence and blocks automation', () => {

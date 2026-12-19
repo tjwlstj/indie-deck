@@ -13,6 +13,7 @@ import { loadRegistry } from '../src/registry/index.ts';
 import { resolveFontPlan, recommendGameFont } from '../src/resolve/index.ts';
 import type { InstallReceipt, TranslatorPlan } from '../src/types.ts';
 import { fontWriteBlockKey } from '../../desktop/src/font-guard.ts';
+import { buildTranslationConfigComparison } from '../../desktop/src/translation-config-comparison.ts';
 import { legacyFreshReplacements } from '../../desktop/src/legacy-fresh-replacements.ts';
 import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance } from '../../desktop/src/translator-maintenance.ts';
 import { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
@@ -123,6 +124,54 @@ function own(profile: ReturnType<typeof game>, entries: InstallReceipt['entries'
 function createEntries(root: string, names: string[]): InstallReceipt['entries'] {
   return names.map((rel) => ({ path: rel, operation: 'create', sha256: sha256(bytes(root, rel)) }));
 }
+
+test('maintenance uses only release DLLs for version comparison and retains helper integrity evidence', async () => {
+  const dir = 'BepInEx/plugins/XUnity.AutoTranslator';
+  const helper = dir + '/XUnity.AutoTranslator.Plugin.ExtProtocol.dll';
+  const host = dir + '/XUnity.AutoTranslator.Plugin.BepInEx.dll';
+  const json = dir + '/Translators/FullNET/Newtonsoft.Json.dll';
+  const profile = game('independent-library-versions', {
+    [PLUGIN]: dllWithVersion('5.6.1'), [host]: dllWithVersion('5.6.1.0'),
+    [helper]: dllWithVersion('1.0.1'), [json]: dllWithVersion('13.0.1'),
+    [dir + '/ExIni.dll']: dllWithVersion('1.0.2.1'),
+    [dir + '/Translators/DeepLTranslate.dll']: dllWithVersion('5.4.0'),
+    [dir + '/XUnity.AutoTranslator.Plugin.Core.pdb']: dllWithVersion('9.9.9'),
+  });
+  writeReceiptFile(profile.path, { version: '5.6.1', variantId: 'bepinex',
+    entries: createEntries(profile.path, [PLUGIN, host, COMMON, helper, json]) });
+  const preview = await previewTranslatorMaintenance(reg, profile);
+  assert.equal(preview.eligible, true, preview.blockReasonKey);
+  assert.deepEqual(preview.currentVersions, ['5.6.1']);
+  assert.ok(preview.files.some((file) => file.path === json && file.managed));
+  const report = await buildTranslationConfigComparison(reg, profile, preview);
+  assert.equal(report.available, true);
+  assert.equal(report.currentVersion.ambiguous, false);
+
+  fs.appendFileSync(path.join(profile.path, helper), 'changed');
+  const next = await previewTranslatorMaintenance(reg, profile);
+  assert.deepEqual(next.currentVersions, ['5.6.1']);
+  assert.notEqual(next.fingerprint, preview.fingerprint);
+  const evidence = collectTranslatorEvidence(reg, profile)[0]!;
+  assert.deepEqual(evidence.modifiedOwnedPaths, [helper]);
+  assert.equal(evidence.primaryStatus, 'managed-drift');
+  assert.equal(evidence.uninstallable, false);
+
+  fs.writeFileSync(path.join(profile.path, host), Buffer.from('FileVersion\x00\x005.5.2.0', 'utf16le'));
+  const conflict = await previewTranslatorMaintenance(reg, profile);
+  assert.deepEqual(conflict.currentVersions.sort(), ['5.5.2', '5.6.1']);
+  assert.equal((await buildTranslationConfigComparison(reg, profile, conflict)).currentVersion.ambiguous, true);
+  assert.equal(collectTranslatorEvidence(reg, profile)[0]?.primaryStatus, 'multiple-versions');
+});
+
+test('an unreadable release stays unknown even if a helper has a readable version', async () => {
+  const profile = game('unreadable-core-and-helper', {
+    [PLUGIN]: 'unreadable', 'BepInEx/plugins/XUnity.AutoTranslator/ExIni.dll': dllWithVersion('1.0.2.1'),
+  });
+  const preview = await previewTranslatorMaintenance(reg, profile);
+  assert.equal(preview.eligible, true, preview.blockReasonKey);
+  assert.deepEqual(preview.currentVersions, []);
+  assert.ok(collectTranslatorEvidence(reg, profile)[0]?.healthIssues.includes('version-unknown'));
+});
 
 test('a rejected replacement security scan preserves old translator files and receipts without creating a quarantine', async () => {
   const profile = game('security-gate');

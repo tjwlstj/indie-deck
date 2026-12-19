@@ -20,6 +20,8 @@ import { renderSecuritySettings } from './security.js';
 
 export function setSettingsMutationDisabled() {
   const disabled = mutationBlocked();
+  const keys = $('deeplLibrary')?.querySelector('fieldset');
+  if (keys) keys.disabled = disabled || keys.hasAttribute('aria-busy');
   for (const id of ['uiLocale', 'targetLanguage', 'sourceLanguage', 'endpoint', 'saveDefaults', 'scanDepth', 'saveScanSettings', 'addRoot', 'rescanRoots', 'importArchive']) {
     const node = $(id);
     if (node) node.disabled = disabled;

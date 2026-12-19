@@ -9,6 +9,7 @@
     <title>IndieDeck</title>
     <link rel="stylesheet" href="style.css" />
     <link rel="stylesheet" href="status.css" />
+    <link rel="stylesheet" href="deepl.css" />
   </head>
   <body>
     <!--
@@ -146,6 +147,7 @@
             <option value="launcherUpdates" data-i18n="ui.update.title">Launcher updates</option>
             <option value="gamingSettings" data-i18n="ui.gaming.settingsTitle">Gaming mode and launcher integration</option>
             <option value="translationSettings" data-i18n="ui.settings.translationDefaults">Translation defaults</option>
+            <option value="deeplSettings" data-i18n="ui.deepl.title">DeepL API keys</option>
             <option value="librarySettings" data-i18n="ui.settings.library">Library</option>
             <option value="securitySettings" data-i18n="ui.security.title">Security</option>
             <option value="mtoolSettings" data-i18n="ui.mtool.settingsTitle">Local MTool integration</option>
@@ -210,6 +212,11 @@
             <button id="saveDefaults" class="primary" data-i18n="ui.settings.save">Save</button>
             <span id="defaultsSaved" class="save-state" role="status"></span>
           </div>
+        </section>
+
+        <section id="deeplSettings" class="settings-section">
+          <h2 data-i18n="ui.deepl.title">DeepL API keys</h2>
+          <div id="deeplLibrary" class="deepl-panel"></div>
         </section>
 
         <section id="librarySettings" class="settings-section">

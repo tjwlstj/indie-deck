@@ -2,8 +2,8 @@ import type { GameProfile, Registry, Severity } from '../types.ts';
 import { message, type Message } from '../i18n/index.ts';
 import { isNativeLoader } from '../registry/index.ts';
 import { latestDefaultVersion, pickFontBundle } from '../resolve/index.ts';
-import { lt, satisfiesRange } from '../util/version.ts';
-import { collectTranslatorEvidence } from '../health/index.ts';
+import { compareVersions, lt, satisfiesRange } from '../util/version.ts';
+import { collectTranslatorEvidence, distinctAssemblyVersions } from '../health/index.ts';
 
 export type AuditCode =
   | 'font-bundle-mismatch'
@@ -134,7 +134,7 @@ export function auditGame(reg: Registry, profile: GameProfile, options: AuditOpt
             severity: 'warn',
             message: message(
               'core.audit.translator-multi-version.message',
-              { translator: name, versions: [...new Set(ev.assemblyVersions.map((a) => a.version))].join(', ') },
+              { translator: name, versions: distinctAssemblyVersions(ev.assemblyVersions).join(', ') },
               '{translator} files report several versions ({versions}); which one loads is not decidable from disk alone.',
             ),
             fix: message('core.audit.translator-multi-version.fix', {}, 'Clean up and reinstall a single version.'),
@@ -142,20 +142,37 @@ export function auditGame(reg: Registry, profile: GameProfile, options: AuditOpt
           }),
         );
       } else if (status === 'managed-drift') {
+        // An owned file may have changed without the translator version changing.
+        // When the payload is ambiguous, the separate multi-version issue reports it.
+        const versions = distinctAssemblyVersions(ev.assemblyVersions);
+        const receipt = ev.receipts.find((record) => record.status === 'active')?.version;
+        const found = versions.length === 1 ? versions[0] : undefined;
+        const mismatch = receipt && found && compareVersions(receipt, found) !== 0;
+        const count = ev.modifiedOwnedPaths.length;
+        const configOnly = !mismatch && count > 0 && ev.modifiedOwnedPaths.every((file) =>
+          def?.variants.some((variant) => variant.configCandidates?.includes(file.replace(/\\/g, '/'))));
+        let reason: Message;
+        if (mismatch && count > 0) {
+          reason = message('core.audit.translator-managed-drift.version-files', { translator: name, receipt, found, count },
+            '{translator} reports version {found}, but the receipt records {receipt}. {count} tracked file(s) also changed, are missing or could not be verified.');
+        } else if (mismatch) {
+          reason = message('core.audit.translator-managed-drift.message', { translator: name, receipt, found },
+            '{translator} reports version {found}, but the IndieDeck receipt records {receipt}.');
+        } else if (configOnly) {
+          reason = message('core.audit.translator-managed-drift.config', { translator: name },
+            'The {translator} configuration changed since installation, is missing or could not be verified.');
+        } else {
+          reason = message('core.audit.translator-managed-drift.files', { translator: name, count },
+            '{count} tracked {translator} file(s) changed since installation, are missing or could not be verified.');
+        }
         issues.push(
           issue({
             code: 'translator-managed-drift',
             severity: 'warn',
-            message: message(
-              'core.audit.translator-managed-drift.message',
-              {
-                translator: name,
-                receipt: ev.receipts[0]?.version ?? '?',
-                found: ev.assemblyVersions[0]?.version ?? '?',
-              },
-              '{translator} does not match its IndieDeck record (receipt {receipt}, files report {found}).',
-            ),
-            fix: message('core.audit.translator-managed-drift.fix', {}, 'Review the changed files, then run a repair install.'),
+            message: reason,
+            fix: configOnly
+              ? message('core.audit.translator-managed-drift.config-fix', {}, 'Check whether the game or your settings changed the configuration. Back it up before any repair.')
+              : message('core.audit.translator-managed-drift.fix', {}, 'Review the installation files and back up your settings before any repair.'),
             detail: {
               receipts: ev.receipts,
               modifiedOwnedPaths: ev.modifiedOwnedPaths,

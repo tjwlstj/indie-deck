@@ -1,4 +1,6 @@
-import { BrowserWindow, app, dialog, ipcMain, shell } from 'electron';
+import { BrowserWindow, app, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { DeepLVault } from './deepl-vault.ts';
+import { applyGameKey, importGameKey, type KeyReview } from './deepl-game.ts';
 import electronUpdater from 'electron-updater';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -2724,7 +2726,7 @@ function handleMutation<T>(channel: string, fn: (...args: never[]) => Promise<T>
     if (operations.isActive()) throw new Error(t('ui.operation.busy', undefined, 'Wait for the current file operation to finish.'));
     if (channel === 'library:scan' && pendingMutations > 0) throw new Error(t('ui.operation.busy'));
     return enqueueMutation(() => {
-      if (['mods:toggle', 'mods:add', 'config:write'].includes(channel) && typeof args[0] === 'string' && ownedGames.has(args[0])) {
+      if (['mods:toggle', 'mods:add', 'config:write', 'deepl:apply'].includes(channel) && typeof args[0] === 'string' && ownedGames.has(args[0])) {
         throw new Error('ui.gaming.error.gameRunning');
       }
       return fn(...args);
@@ -2770,7 +2772,60 @@ async function launchGame(gameId: string) {
   } catch (error) { ownedGames.finish(gameId, session); throw error; }
 }
 
+// Never serialize an arbitrary storage, provider or filesystem exception over IPC.
+async function withVault<T>(task: (vault: DeepLVault) => Promise<T>): Promise<T> {
+  try {
+    if (process.platform !== 'win32') throw new Error('unavailable');
+    return await task(new DeepLVault(defaultDataDir(), safeStorage));
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    const known = ['invalid', 'unavailable', 'corrupt', 'missing', 'game', 'ambiguous', 'version', 'stale', 'noKey', 'otherRole'];
+    throw new Error(t('ui.deepl.errors.' + (known.includes(code) ? code : 'failed')));
+  }
+}
+
+async function confirmKeyChange(review: KeyReview): Promise<boolean> {
+  const owner = mainWindow;
+  if (!owner || owner.isDestroyed()) return false;
+  const importing = review.action === 'import';
+  const detail = [
+    review.file, '',
+    importing ? t('ui.deepl.importNotice') : t('ui.deepl.applyNotice', { name: review.name }),
+    t(review.free ? 'ui.deepl.free' : 'ui.deepl.standard'),
+    review.replacesKey ? t('ui.deepl.overwrite') : '',
+  ].join('\n').trim();
+  const result = await dialog.showMessageBox(owner, {
+    type: importing ? 'question' : 'warning', title: t('ui.deepl.title'),
+    message: t('ui.deepl.confirm.' + review.action), detail,
+    buttons: [t('ui.deepl.cancel'), t(importing ? 'ui.deepl.import' : 'ui.deepl.apply')],
+    cancelId: 0, defaultId: 0, noLink: true,
+  });
+  return result.response === 1 && !owner.isDestroyed() && owner === mainWindow;
+}
+
 function register(): void {
+  handle('deepl:list', () => withVault(vault => vault.list()));
+  handleMutation('deepl:add', (name: string, key: string, free: boolean) => withVault(vault => vault.add(name, key, free)));
+  handleMutation('deepl:default', (id: string) => withVault(vault => vault.setDefault(id)));
+  handleMutation('deepl:remove', (id: string) => withVault(async vault => {
+    const item = (await vault.list()).find(value => value.id === id);
+    if (!item || !mainWindow) throw new Error('missing');
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: t('ui.deepl.title'), message: t('ui.deepl.removeTitle', { name: item.name }),
+      detail: t('ui.deepl.removeNotice'), buttons: [t('ui.deepl.cancel'), t('ui.deepl.remove')],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (choice.response !== 1) return false;
+    await vault.remove(id);
+    return true;
+  }));
+  handleMutation('deepl:import', (gameId: string, name: string) => withVault(vault =>
+    importGameKey(registry, requireDetectedGame(gameId), vault, name, confirmKeyChange)));
+  handleMutation('deepl:apply', (gameId: string, id: string, role: 'primary' | 'fallback') => withVault(async vault => {
+    const result = await applyGameKey(registry, requireDetectedGame(gameId), vault, id, role, confirmKeyChange);
+    if (result?.changed) markGameChanged(gameId);
+    return result;
+  }));
   handle('gaming:current', () => gamingSnapshot());
   handle('gaming:setFullscreen', (enabled: unknown) => {
     if (typeof enabled !== 'boolean' || !mainWindow || mainWindow.isDestroyed()) throw new Error('ui.gaming.failed');

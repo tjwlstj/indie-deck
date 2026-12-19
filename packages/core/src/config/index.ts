@@ -762,7 +762,7 @@ export async function writeGameConfig(
   profile: GameProfile,
   config: GameConfig,
   plan: ConfigPlan,
-  options: { dryRun?: boolean; repair?: boolean } = {},
+  options: { dryRun?: boolean; repair?: boolean; expectedOriginal?: Buffer } = {},
 ): Promise<WriteConfigResult> {
   if (!plan.valid) throw new Error(t('core.config.error.invalid-plan', {}, 'Refusing to write an invalid config plan.'));
   if (plan.changes.length === 0) {
@@ -770,15 +770,29 @@ export async function writeGameConfig(
   }
 
   const absolute = path.join(profile.path, config.location.path);
-  if (options.repair) {
+  const guarded = options.repair || options.expectedOriginal !== undefined;
+  if (guarded) {
     await checkRepairPath(absolute, true);
     await checkRepairPath(path.join(profile.path, BACKUP_DIR), false);
   }
-  const bytes = (await pathExists(absolute)) ? await fsp.readFile(absolute) : Buffer.alloc(0);
+  const bytes = options.expectedOriginal ? await readReviewedIni(absolute)
+    : (await pathExists(absolute)) ? await fsp.readFile(absolute) : Buffer.alloc(0);
+  if (options.expectedOriginal && !bytes.equals(options.expectedOriginal)) throw new Error(t('core.config.error.repair-stale'));
   const existing = bytes.toString('utf8');
-  if (options.repair && (!Buffer.from(existing, 'utf8').equals(bytes) || existing.includes('\0')
+  if (guarded && (!Buffer.from(existing, 'utf8').equals(bytes) || existing.includes('\0')
     || (existing.includes('\r\n') && /(?<!\r)\n/.test(existing)))) throw new Error(t('core.config.error.repair-file'));
   const updated = applyIni(existing, plan.patch);
+  if (options.expectedOriginal) {
+    const duplicates = new Set<string>();
+    const after = parseIni(updated, duplicates);
+    for (const [section, fields] of Object.entries(plan.patch)) {
+      for (const [key, value] of Object.entries(fields)) {
+        if (duplicates.has(JSON.stringify([section.toLowerCase(), key.toLowerCase()])) || after[section]?.[key] !== value) {
+          throw new Error(t('core.config.error.repair-stale'));
+        }
+      }
+    }
+  }
   if (options.repair) {
     const duplicates = new Set<string>();
     const before = parseIni(existing, duplicates), after = parseIni(updated);
@@ -796,7 +810,7 @@ export async function writeGameConfig(
   if (options.dryRun) return { path: config.location.path, changed: plan.changes.length, diff };
 
   const { entries } = await withTransaction({ root: profile.path, backupDir: BACKUP_DIR }, async (tx) => {
-    await tx.write(config.location.path, updated, options.repair
+    await tx.write(config.location.path, updated, guarded
       ? { expectedOriginal: bytes, conflictMessage: t('core.config.error.repair-stale') } : undefined);
     return undefined;
   });
@@ -805,6 +819,28 @@ export async function writeGameConfig(
   const backup = entries.find((e) => e.path === config.location.path.replace(/\\/g, '/'))?.backup;
   if (backup) result.backup = backup;
   return result;
+}
+
+/** Only use with a path derived from a registered game and the bundled schema. */
+export async function readReviewedIni(absolute: string): Promise<Buffer> {
+  await checkRepairPath(absolute, true);
+  const stat = await fsp.lstat(absolute);
+  const invalid = () => new Error(t('core.config.error.repair-file'));
+  if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > 1024 * 1024) throw invalid();
+  const same = (s: typeof stat) => s.isFile() && s.nlink === 1 && s.ino === stat.ino && s.dev === stat.dev &&
+    s.mtimeMs === stat.mtimeMs && s.ctimeMs === stat.ctimeMs && s.size === stat.size;
+  const handle = await fsp.open(absolute, 'r');
+  try {
+    if (!same(await handle.stat())) throw invalid();
+    const buffer = Buffer.alloc(stat.size + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    await checkRepairPath(absolute, true);
+    if (bytesRead !== stat.size || !same(await handle.stat()) || !same(await fsp.lstat(absolute))) throw invalid();
+    const bytes = buffer.subarray(0, bytesRead);
+    const text = bytes.toString('utf8');
+    if (!Buffer.from(text, 'utf8').equals(bytes) || text.includes('\0') || /\r(?!\n)/.test(text)) throw invalid();
+    return bytes;
+  } finally { await handle.close(); }
 }
 
 /** A repair needs an existing, singly linked INI and an ordinary backup directory. */

@@ -83,6 +83,16 @@ const fullNetStems = [
   'Lec.ExtProtocol', 'ezTransXP.ExtProtocol', 'Newtonsoft.Json',
 ];
 const extensions = ['dll', 'xml', 'pdb'];
+// Versions come from the AutoTranslator core and loader hosts, including flat
+// legacy layouts in PAYLOAD. Helpers, endpoints and debug files remain part of
+// the full maintenance inventory and fingerprint, with independent versions.
+function translatorReleaseVersion(canonical: string, content: Buffer): string | undefined {
+  if (!/^XUnity\.AutoTranslator\.Plugin\.(?:Core|BepInEx(?:[-_]IL2CPP)?|MelonMod)\.dll$/i.test(path.posix.basename(canonical))) return undefined;
+  const text = content.toString('utf16le');
+  const raw = /ProductVersion\0*(\d+(?:\.\d+){1,3})/.exec(text)?.[1] ?? /FileVersion\0*(\d+(?:\.\d+){1,3})/.exec(text)?.[1];
+  return raw?.replace(/^(\d+\.\d+\.\d+)\.0$/, '$1');
+}
+
 const key = (value: string): string => value.replace(/\\/g, '/').toLowerCase();
 const digest = (data: Buffer | string): string => crypto.createHash('sha256').update(data).digest('hex');
 const fail = (reason: string): never => { throw new Error(KEY + reason); };
@@ -535,7 +545,7 @@ export async function previewTranslatorMaintenance(
           receipt.entries.some((entry) => key(entry.path) === key(canonical)))) fail('ownership');
       preview.files.push({ path: canonical, size: content.length, sha256: digest(content), managed: owned.has(key(canonical)) });
       // DLL version resources are evidence only, never used as write authority.
-      const version = /ProductVersion\0*([0-9]+(?:\.[0-9]+){1,3})/.exec(content.toString('utf16le'))?.[1];
+      const version = translatorReleaseVersion(canonical, content);
       if (version) preview.currentVersions.push(version);
       fingerprintParts.push([canonical, digest(content)]);
     }

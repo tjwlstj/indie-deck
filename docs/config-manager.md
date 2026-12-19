@@ -119,11 +119,14 @@ Secrets are redacted on read (`••••••••1234`), redacted again in
 only returned in the clear when a caller explicitly asks — the CLI needs
 `--reveal`. They are never written to a log.
 
-What IndieDeck cannot fix: XUnity reads its API key out of the game's config
-file, so the key does end up on disk in plain text. The UI says so next to the
-field rather than implying a safety it cannot provide. The eventual answer is
-the translation broker on the roadmap, where the game holds a localhost URL and
-IndieDeck holds the credential.
+On Windows, **Settings → DeepL API keys** stores personal keys in an encrypted
+library. In **Translation settings → DeepL API keys**, import the selected
+game's key or choose a saved key for the primary or fallback slot. Confirm
+the destination before applying. The default only preselects an item.
+Direct XUnity integration writes the key in plaintext to the game INI.
+Previous settings may remain in backups. Deleting a library entry does not
+erase those copies or revoke the key at DeepL. See the
+[scope and security notes](deepl-library.ko.md).
 
 ## Using it
 

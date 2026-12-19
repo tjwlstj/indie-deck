@@ -19,53 +19,87 @@ function comparisonText(row, target = false, hiddenValueIds = []) {
   return presentation.key ? t(`ui.configComparison.${presentation.key}`, { value }, fallbacks[presentation.key]) : presentation.value;
 }
 
-function comparisonTable(rows, hiddenValueIds = []) {
+function comparisonTable(rows, hiddenValueIds, markUnmapped, providers = []) {
   const wrap = el('div', 'comparison-table-wrap');
   const table = el('table', 'comparison-table');
   const head = el('thead');
   const heading = el('tr');
-  for (const [key, fallback] of [['optionColumn', 'Option'], ['currentColumn', 'Current option'],
-    ['targetColumn', 'Registered schema default (reference)'], ['statusColumn', 'Reinstall behavior']]) {
+  for (const [key, fallback] of [['optionColumn', 'Option'], ['currentColumn', 'Current value'],
+    ['targetColumn', 'Reference default']]) {
     const cell = el('th', null, t(`ui.configComparison.${key}`, undefined, fallback));
     cell.scope = 'col'; heading.append(cell);
   }
   head.append(heading); table.append(head);
   const body = el('tbody');
-  const statuses = { retained: 'Existing value retained', relocated: 'Mapping changed · manual review', 'new-default': 'New target option · reference',
-    unsupported: 'Unavailable in target schema', unmapped: 'Mapping unconfirmed' };
+  const statuses = { relocated: 'Mapping changed · manual review', 'new-default': 'New target option · reference',
+    unsupported: 'Unavailable in target schema' };
   for (const row of rows) {
     const node = el('tr', 'comparison-row');
     node.dataset.optionId = row.id; node.dataset.status = row.status;
     const label = el('th', null, t(`configSchema.xunity-autotranslator.settings.${row.id}.label`, undefined, row.label || row.id)); label.scope = 'row';
-    if ([row.currentLocation, row.targetLocation].some((location) => location && (location.assumed || location.confidence !== 'verified'))) {
+    if (row.status === 'unmapped') {
+      if (markUnmapped) {
+        const marker = el('span', 'pill warn comparison-marker', '?');
+        marker.title = t('ui.configComparison.unmapped', undefined, 'Mapping unconfirmed');
+        marker.setAttribute('role', 'img'); marker.setAttribute('aria-label', marker.title);
+        label.append(marker);
+      }
+    } else if ([row.currentLocation, row.targetLocation].some((location) => location && (location.assumed || location.confidence !== 'verified'))) {
       label.append(el('span', 'pill warn', t('ui.config.assumed', undefined, 'assumed')));
     }
-    const statusKey = row.status === 'new-default' ? row.introduced === false ? 'missingOption' : 'newDefault' : row.status;
-    const statusText = statusKey === 'missingOption' ? 'Not in current file · default reference' : statuses[row.status] || row.status;
-    node.append(label, el('td', 'comparison-current', comparisonText(row, false, hiddenValueIds)), el('td', 'comparison-target', comparisonText(row, true, hiddenValueIds)),
-      el('td', 'comparison-status', t(`ui.configComparison.${statusKey}`, undefined, statusText)));
+    if (statuses[row.status]) {
+      const statusKey = row.status === 'new-default' ? row.introduced === false ? 'missingOption' : 'newDefault' : row.status;
+      const statusText = statusKey === 'missingOption' ? 'Not in current file · default reference' : statuses[row.status];
+      label.append(el('span', 'comparison-status', t(`ui.configComparison.${statusKey}`, undefined, statusText)));
+    }
+    node.append(label);
+    for (const target of [false, true]) {
+      const value = comparisonText(row, target, hiddenValueIds);
+      const cell = el('td', target ? 'comparison-target' : 'comparison-current', value);
+      if (row.id === 'xunity.endpoint' || row.id === 'xunity.fallbackEndpoint') {
+        const provider = providers.find(entry => entry.id === value);
+        if (provider?.label) {
+          cell.textContent = t(`configSchema.xunity-autotranslator.providers.${provider.id}.label`, undefined, provider.label);
+          cell.title = value;
+        }
+      }
+      node.append(cell);
+    }
     body.append(node);
   }
   table.append(body); wrap.append(table);
   return wrap;
 }
 
+// Match the assembly version convention used by the comparison report.
+function releaseVersion(value) {
+  return value?.replace(/^(\d+\.\d+\.\d+)\.0$/, '$1');
+}
+
+function versionSummary(current, target, ambiguous = false) {
+  const unknown = t('ui.configComparison.unknownValue', undefined, 'Unknown');
+  if (ambiguous) current = t('ui.configComparison.multipleVersions', undefined, 'Multiple versions');
+  const same = current && target && !ambiguous && releaseVersion(current) === releaseVersion(target);
+  return el('span', 'comparison-summary', same
+    ? t('ui.configComparison.sameVersion', { version: target }, 'Same version · {version}')
+    : t('ui.configComparison.versions', { current: current || unknown, target: target || unknown }, 'Current {current} → replacement {target}'));
+}
+
 /** Read-only report bound to the shown cleanup preview. Reinstall preserves
  * bytes; target defaults describe our schema rather than a simulated migration. */
 export function renderOptionComparison(report, info = {}) {
   const card = el('section', 'maintenance-option-comparison');
-  card.append(el('h4', null, t('ui.configComparison.title', undefined, 'Current options and replacement version')));
+  const heading = el('div', 'comparison-heading');
+  heading.append(el('h4', null, t('ui.configComparison.title', undefined, 'Option comparison')));
+  card.append(heading);
   if (!report?.available) {
     card.append(el('p', 'maintenance-help', report?.reasonKey ? t(report.reasonKey)
       : t('ui.configComparison.unavailable', undefined, 'Option comparison is unavailable. Existing settings are still preserved.')));
     return card;
   }
-  card.append(el('p', 'comparison-summary', t('ui.configComparison.versions', {
-    current: report.currentVersion?.version || t('ui.configComparison.unknownValue', undefined, 'Unknown'),
-    target: report.targetVersion || t('ui.configComparison.unknownValue', undefined, 'Unknown'),
-  }, 'Current {current} → registered replacement {target}')),
-  el('p', 'maintenance-help', t('ui.configComparison.scope', undefined,
-    'Reinstall keeps the existing settings file. The right column is a registered schema reference; plugin migration is not simulated.')));
+  heading.append(versionSummary(report.currentVersion?.version, report.targetVersion, report.currentVersion?.ambiguous));
+  card.append(el('p', 'maintenance-help', t('ui.configComparison.scope', undefined,
+    'Reinstall keeps the INI. Schema defaults are for reference only. Plugin migration is not simulated.')));
   if (report.currentVersion?.ambiguous) card.append(el('p', 'maintenance-safety', t('ui.configComparison.ambiguousVersion', undefined,
     'Multiple translator versions were detected, so the current option mapping cannot be confirmed.')));
   if (report.currentVersion?.source === 'config-tag' || report.currentVersion?.confidence !== 'verified') {
@@ -81,12 +115,30 @@ export function renderOptionComparison(report, info = {}) {
   }
   if (report.configFile?.exists === false) card.append(el('p', 'maintenance-help', t('ui.configComparison.configMissing', undefined,
     'The settings file has not been generated. Current values shown here are schema references.')));
-  const groups = comparisonRowGroups(report);
-  if (groups.main.length) card.append(comparisonTable(groups.main, info.hiddenValueIds));
+  const groups = comparisonRowGroups(report, info.hiddenValueIds);
+  const rows = [...groups.main, ...groups.matching, ...groups.advanced];
+  const unmapped = rows.filter((row) => row.status === 'unmapped').length;
+  const markUnmapped = unmapped > 0 && unmapped < rows.length;
+  if (unmapped) {
+    const warning = el('p', 'maintenance-safety comparison-unmapped');
+    if (markUnmapped) warning.append(el('span', 'pill warn comparison-marker', '?'));
+    warning.append(el('span', null, t('ui.configComparison.unmappedCount', { count: unmapped },
+      'Unconfirmed mappings ({count}) · review key locations.')));
+    card.append(warning);
+  }
+  if (groups.main.length) card.append(comparisonTable(groups.main, info.hiddenValueIds, markUnmapped, report.providers));
+  if (groups.matching.length) {
+    const matching = el('details', 'comparison-technical comparison-matching');
+    matching.append(el('summary', null, t('ui.configComparison.matching', { count: groups.matching.length },
+      'Values matching the reference default ({count})')), comparisonTable(groups.matching, info.hiddenValueIds, markUnmapped, report.providers));
+    card.append(matching);
+  }
   const advanced = el('details', 'comparison-technical');
-  advanced.append(el('summary', null, t('ui.configComparison.advanced', { count: groups.advanced.length }, 'More options and mapping details ({count})')));
-  if (groups.advanced.length) advanced.append(comparisonTable(groups.advanced, info.hiddenValueIds));
-  for (const row of [...groups.main, ...groups.advanced]) {
+  advanced.append(el('summary', null, groups.advanced.length
+    ? t('ui.configComparison.advanced', { count: groups.advanced.length }, 'More options and mapping details ({count})')
+    : t('ui.configComparison.mappingDetails', undefined, 'Mapping details and files')));
+  if (groups.advanced.length) advanced.append(comparisonTable(groups.advanced, info.hiddenValueIds, markUnmapped, report.providers));
+  for (const row of rows) {
     if (!row.currentLocation && !row.targetLocation) continue;
     const original = row.currentLocation ? `[${row.currentLocation.section}] ${row.currentLocation.key}` : '?';
     const target = row.targetLocation ? `[${row.targetLocation.section}] ${row.targetLocation.key}` : '?';
@@ -101,7 +153,7 @@ export function renderOptionComparison(report, info = {}) {
   if (report.coverage) advanced.append(el('p', 'plan-sub', t('ui.configComparison.coverage', {
     described: report.coverage.described, total: report.coverage.total, mapped: report.coverage.targetMapped,
   }, '{described}/{total} existing keys described; {mapped} target mappings known')));
-  card.append(advanced);
+  if (advanced.childElementCount > 1) card.append(advanced);
   const providers = (Array.isArray(report.providers) ? report.providers : []).filter((provider) => provider.selected);
   if (providers.length) {
     const credentials = el('details', 'comparison-technical');
@@ -481,9 +533,14 @@ export function renderTranslatorMaintenance(panel, context) {
   const presentation = translatorMaintenancePresentation(context, mutationBlocked());
   panel.append(el('h3', null, t('ui.maintenance.title', undefined, 'Existing Unity translator maintenance')));
   const card = el('section', 'translator-maintenance');
-  card.append(el('p', null, t('ui.maintenance.description', undefined, 'Review recognized XUnity.AutoTranslator files before cleanup or replacement. No files are deleted merely because a game was scanned.')));
+  card.append(el('p', 'maintenance-description', t('ui.maintenance.description', undefined, 'Scanning keeps files intact. Review XUnity.AutoTranslator files before cleanup.')));
   const versions = (preview.currentVersions ?? []).join(', ');
-  if (versions) card.append(el('p', 'plan-sub', t('ui.maintenance.versions', { versions, target: preview.targetVersion ?? '?' }, 'Detected: {versions} · Registered replacement: {target}')));
+  const comparison = preview.optionComparison;
+  if (versions && !comparison?.available) {
+    card.append(versionSummary(versions, preview.targetVersion));
+  } else if (versions && (comparison?.currentVersion?.ambiguous || releaseVersion(versions) !== releaseVersion(comparison?.currentVersion?.version))) {
+    card.append(el('p', 'plan-sub', t('ui.maintenance.detected', { versions }, 'Detected files · {versions}')));
+  }
   if (preview.canReinstall || preview.optionComparison) card.append(renderOptionComparison(preview.optionComparison));
   if (presentation.files.length > 0) {
     const details = el('details', 'maintenance-preview');

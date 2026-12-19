@@ -11,6 +11,7 @@ import { $, el, setStatus } from '../dom.js';
 import { retranslate, t } from '../i18n.js';
 import { api, mutationBlocked, state } from '../store.js';
 import { credentialProviderGroups, providerFieldControl } from '../config-model.js';
+import { renderGameKeys } from './deepl.js';
 
 const config = {
   data: null,
@@ -200,6 +201,7 @@ function settingRow(setting) {
 /* --------------------------------------------------------------- render */
 
 function renderFooterCount() {
+  syncGameKeys();
   const footer = $('cfgFooter');
   if (!footer) return;
   const count = config.pending.size;
@@ -231,7 +233,43 @@ function renderOutcome() {
   }
 }
 
+function syncGameKeys() {
+  const fields = $('deeplGameFields');
+  if (fields) fields.disabled = config.busy || mutationBlocked() || config.pending.size > 0;
+  const hint = $('deeplDraftHint');
+  if (hint) hint.hidden = config.pending.size === 0;
+}
+
+async function useGameKey(gameId, action) {
+  if (config.gameId !== gameId || state.selected !== gameId || hasConfigDraft(gameId) || mutationBlocked()) return;
+  const token = ++config.applyToken;
+  config.busy = true;
+  syncMutationControls();
+  try {
+    const result = await action();
+    if (result?.changed) {
+      state.translatorConfigs.delete(gameId);
+      if (config.applyToken === token && config.gameId === gameId && state.selected === gameId) {
+        const lines = [t('ui.deepl.applied')];
+        if (result.backup) lines.push(t('ui.config.backedUp', { path: result.backup }));
+        config.outcome = { kind: 'saved', text: lines.join('\n') };
+        setStatus(lines[0], 'ok');
+        await load(true);
+        window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'));
+      }
+    }
+    return result;
+  } finally {
+    if (config.applyToken === token) {
+      config.busy = false;
+      syncMutationControls();
+      renderFooterCount();
+    }
+  }
+}
+
 function syncMutationControls() {
+  syncGameKeys();
   const host = $('configPanel');
   if (!host) return;
   const disabled = config.busy || mutationBlocked();
@@ -353,6 +391,9 @@ function render() {
     ),
   );
   host.append(technical);
+  if (current.translatorId === 'xunity-autotranslator' && current.location.exists && api.deepl) {
+    host.append(renderGameKeys(current, config.gameId, useGameKey));
+  }
 
   for (const warning of current.warnings) {
     const row = el('div', 'issue');
