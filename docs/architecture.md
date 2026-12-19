@@ -318,9 +318,10 @@ exercised.
 
 ## Unity translator maintenance
 
-Existing managed translator installs cannot be reapplied through the desktop
-Install action: overwriting their fixed-name receipts would lose the original
-baseline. Duplicate/drifted payloads are also blocked with a visible reason.
+Desktop and CLI installation both protect the original XUnity receipt from
+replacement by another loader variant. The resolver blocks adding a competing
+BepInEx or MelonLoader host. Already installed hosts can still be selected.
+The desktop also checks duplicate and drifted payload evidence.
 The separate `translator-maintenance.ts` now offers bounded XUnity remove and
 reinstall actions. Main-owned previews enumerate exact recognised files with
 hashes, and confirmation is separate from scanning or the normal Install
@@ -328,7 +329,18 @@ action. Settings, translations, fonts, game executables and loaders are
 preserved. Shared Common/ResourceRedirector/MonoMod/Cecil copies need unchanged
 canonical translator ownership before maintenance can replace them; unknown
 copies are preserved. Unknown dedicated-tree files, ambiguous ownership,
-linked paths and ReiPatcher installations block maintenance.
+linked paths and ReiPatcher installations block combined maintenance.
+
+The combined preview uses the same bounded plugin search as manual-only
+cleanup. It includes the old double-prefixed IPA layout and checks foreign
+claims on both files and parent directories. `translator-recovery.ts` lists
+receipt-only IPA helpers and classifies missing loader records. Only the
+confirmed remove operation can retire those records. It rechecks the absence
+of the loader, archives exact receipt bytes and commits the backup manifest
+after the removals. Manual-only cleanup skips all receipt-owned files. A
+committed cleanup can offer a separately reviewed fresh install. Replacement
+of conflicting files still requires an intact backed-up plugin and a new
+approval for the inspected package destinations.
 
 Reinstall reuses a compatible existing BepInEx/MelonLoader host, validates the
 entire registered ZIP before mutation, then quarantines old files and metadata

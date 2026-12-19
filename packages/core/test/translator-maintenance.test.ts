@@ -1047,6 +1047,98 @@ test('fresh install keeps separate ownership and ReiPatcher gates after mixed cl
   assert.equal(fs.existsSync(path.join(managed.path, extra)), false);
 });
 
+function strandedInstall(name: string) {
+  const ipa = 'Plugins/Plugins/XUnity.AutoTranslator.Plugin.IPA.dll';
+  const melon = 'MelonLoader/net6/MelonLoader.dll';
+  const profile = game(name, {
+    [ipa]: dllWithVersion('5.6.1'), [melon]: 'removed loader', [COMMON]: dllWithVersion('5.6.1'),
+    'UserData/AutoTranslatorConfig.ini': USER_CONFIG, 'doorstop_config.ini': FRESH_LOADER_FILES['doorstop_config.ini'],
+  });
+  const root = profile.path;
+  writeReceiptFile(root, { variantId: 'ipa', entries: createEntries(root, [ipa, 'UserData/AutoTranslatorConfig.ini']) });
+  writeReceiptFile(root, { kind: 'loader', componentId: 'bepinex5', entries: createEntries(root, [LOADER, 'doorstop_config.ini']) });
+  writeReceiptFile(root, { kind: 'loader', componentId: 'melonloader', entries: createEntries(root, [melon]) });
+  writeReceiptFile(root, { kind: 'font', componentId: FONT, entries: createEntries(root, [FONT]) });
+  for (const rel of [LOADER, melon, PLUGIN]) fs.unlinkSync(path.join(root, rel));
+  return { root, ipa, melon, profile: detectGame(reg, root, { deep: true })! };
+}
+
+test('nested IPA and two missing loaders recover through one cleanup then a verified fresh install', async () => {
+  const { profile, root, ipa } = strandedInstall('stranded-ipa');
+  assert.equal(profile.installedLoaders.length, 0);
+  const preview = await previewTranslatorMaintenance(reg, profile);
+  assert.equal(preview.removeEligible, true, preview.blockReasonKey);
+  assert.equal(preview.reinstallEligible, false);
+  assert.deepEqual(preview.files.map((item) => item.path), [ipa]);
+  assert.ok(preview.warningKeys.includes('ui.maintenance.staleLoaderRecords'));
+  const records = [RECEIPT, '.indiedeck/receipts/loader-bepinex5.json', '.indiedeck/receipts/loader-melonloader.json'];
+  assert.deepEqual(preview.retiredRecords.slice().sort(), records.slice().sort());
+  const before = new Map(records.map((rel) => [rel, bytes(root, rel)]));
+  const preserved = [FONT, CONFIG, 'UserData/AutoTranslatorConfig.ini', 'doorstop_config.ini', OTHER,
+    '.indiedeck/receipts/font-' + FONT + '.json', TRANSLATION];
+  const unchanged = new Map(preserved.map((rel) => [rel, bytes(root, rel)]));
+  const cleanup = await runTranslatorMaintenance(preview, 'remove');
+  assert.equal(await hasCommittedForceCleanup(root), true);
+  for (const [rel, original] of before) {
+    assert.equal(fs.existsSync(path.join(root, rel)), false);
+    assert.deepEqual(bytes(cleanup.backupDirectory, 'files/' + rel), original);
+  }
+  const fresh = await freshPreview(root);
+  assert.equal(fresh.freshInstallEligible, true, fresh.freshBlockReasonKey);
+  assert.equal(fresh.context.plan?.loader?.loaderId, 'bepinex5');
+  const installed = await withDownload(fresh, { translator: freshPackage(), loader: zip(FRESH_LOADER_FILES) },
+    () => runTranslatorMaintenance(fresh, 'fresh-install', cache('stranded-ipa')));
+  assert.equal(installed.mutationStatus, 'committed');
+  assert.equal(detectGame(reg, root, { deep: true })!.installedTranslators[0]?.variantId, 'bepinex');
+  for (const [rel, original] of unchanged) assert.deepEqual(bytes(root, rel), original);
+});
+
+test('retiring missing loader records never drops changed settings, returned proxies or a modified install baseline', async () => {
+  for (const type of ['ini', 'proxy', 'baseline']) {
+    const { profile, root } = strandedInstall('stranded-' + type);
+    const record = '.indiedeck/receipts/loader-bepinex5.json';
+    const initial = await previewTranslatorMaintenance(reg, profile);
+    if (type === 'ini') fs.writeFileSync(path.join(root, 'doorstop_config.ini'), 'custom');
+    else {
+      const previous = JSON.parse(bytes(root, record).toString());
+      if (type === 'proxy') {
+        fs.writeFileSync(path.join(root, 'winhttp.dll'), 'proxy');
+        previous.entries.push(...createEntries(root, ['winhttp.dll']));
+      } else {
+        const backup = '.indiedeck/backups/original/base.dll';
+        fs.mkdirSync(path.dirname(path.join(root, backup)), { recursive: true });
+        fs.writeFileSync(path.join(root, backup), 'original');
+        Object.assign(previous.entries[0], { operation: 'modify', backup });
+      }
+      fs.writeFileSync(path.join(root, record), JSON.stringify(previous));
+    }
+    await assert.rejects(runTranslatorMaintenance(initial, 'remove'), /reason\.stale/);
+    const review = await previewTranslatorMaintenance(reg, profile);
+    assert.ok(review.warningKeys.includes('ui.maintenance.reason.loaderRecord'));
+    assert.ok(!review.retiredRecords.includes(record));
+    const original = bytes(root, record);
+    await runTranslatorMaintenance(review, 'remove');
+    assert.deepEqual(bytes(root, record), original);
+    assert.equal((await freshPreview(root)).freshBlockReasonKey, 'ui.maintenance.reason.loaderRecord');
+  }
+});
+
+test('loss of the last loader record write restores earlier records and translator payload together', async () => {
+  const { profile, root, ipa } = strandedInstall('stranded-rollback');
+  const review = await previewTranslatorMaintenance(reg, profile);
+  const last = review.retiredRecords.at(-1)!;
+  const before = new Map([ipa, ...review.retiredRecords].map((rel) => [rel, bytes(root, rel)]));
+  const original = fsp.unlink;
+  fsp.unlink = async (file) => {
+    if (file === path.join(root, last)) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+    return original(file);
+  };
+  try { await assert.rejects(runTranslatorMaintenance(review, 'remove'), /fixture lock/); }
+  finally { fsp.unlink = original; }
+  for (const [rel, saved] of before) assert.deepEqual(bytes(root, rel), saved);
+  assert.equal(await hasCommittedForceCleanup(root), false);
+});
+
 test('fresh install provisions a missing registered loader and keeps translator and loader ownership distinct', async () => {
   const profile = game('fresh-with-loader', { [COMMON]: dllWithVersion('5.6.1') });
   fs.unlinkSync(path.join(profile.path, LOADER));
@@ -1370,6 +1462,51 @@ function officialBepinexArchive(version: '5.5.2' | '5.6.1') {
   assert.equal(sha256(buffer), pinned[version], file);
   return { file, buffer, sha256: pinned[version] };
 }
+
+const ipaArchive = new URL('../../../out/ipa-561.zip', import.meta.url);
+const bepLoaderArchive = path.join(process.env.INDIEDECK_XUNITY_FIXTURE_DIR ?? '', 'BepInEx_win_x64_5.4.23.5.zip');
+test('official nested IPA package recovers to the complete BepInEx 5.4.23.5 + XUnity 5.6.1 pair', {
+  skip: !process.env.INDIEDECK_XUNITY_FIXTURE_DIR || !fs.existsSync(ipaArchive) || !fs.existsSync(bepLoaderArchive)
+    ? 'Optional pinned IPA and Windows BepInEx archives required' : false,
+}, async () => {
+  const { root, ipa } = strandedInstall('stranded-official-ipa');
+  const loader = fs.readFileSync(bepLoaderArchive);
+  const translator = officialBepinexArchive('5.6.1').buffer;
+  const ipaZip = fs.readFileSync(ipaArchive);
+  const ipaDigest = '7808187aa2609c8e7ee508cd13cacfa88f84e9b0caf33c8bccd370781eace1b4';
+  const loaderDigest = '82f9878551030f54657792c0740d9d51a09500eeae1fba21106b0c441e6732c4';
+  assert.equal(sha256(ipaZip), ipaDigest);
+  assert.equal(sha256(loader), loaderDigest);
+  for (const name of [ipa, COMMON, 'doorstop_config.ini']) fs.unlinkSync(path.join(root, name));
+  const ipaPath = path.join(root, 'test-ipa.zip');
+  fs.writeFileSync(ipaPath, ipaZip);
+  await extractZip(ipaPath, path.join(root, 'Plugins'), { expectedSha256: ipaDigest });
+  await extractZip(bepLoaderArchive, root, { expectedSha256: loaderDigest });
+  const old = readZipEntries(ipaZip).filter((item) => !item.isDirectory).map((item) => 'Plugins/' + item.name);
+  const original = readZipEntries(loader).filter((item) => !item.isDirectory).map((item) => item.name);
+  writeReceiptFile(root, { variantId: 'ipa', entries: createEntries(root, [...old, 'UserData/AutoTranslatorConfig.ini']) });
+  writeReceiptFile(root, { kind: 'loader', componentId: 'bepinex5', entries: createEntries(root, original) });
+  const passive = ['.doorstop_version', 'changelog.txt', 'doorstop_config.ini'];
+  for (const rel of original) if (!passive.includes(rel)) fs.unlinkSync(path.join(root, rel));
+  const preview = await previewTranslatorMaintenance(reg, detectGame(reg, root, { deep: true })!);
+  assert.equal(preview.removeEligible, true, preview.blockReasonKey);
+  assert.equal(preview.files.length, 34);
+  assert.equal(preview.retiredRecords.length, 3);
+  await runTranslatorMaintenance(preview, 'remove');
+  const fresh = await freshPreview(root);
+  assert.equal(fresh.freshInstallEligible, true, fresh.freshBlockReasonKey);
+  const installed = await withDownload(fresh, { loader, translator },
+    () => runTranslatorMaintenance(fresh, 'fresh-install', cache('stranded-official-ipa')));
+  assert.equal(installed.mutationStatus, 'committed');
+  const current = detectGame(reg, root, { deep: true })!;
+  assert.deepEqual(current.installedLoaders.map((item) => item.loaderId), ['bepinex5']);
+  assert.deepEqual(current.installedTranslators.map((item) => item.variantId), ['bepinex']);
+  assert.equal(bytes(root, 'UserData/AutoTranslatorConfig.ini').toString(), USER_CONFIG);
+  assert.equal(bytes(root, CONFIG).toString(), USER_CONFIG);
+  assert.equal(bytes(root, FONT).toString(), 'installed user font');
+  assert.equal(bytes(root, OTHER).toString(), 'another user-owned mod');
+  assert.ok(old.every((name) => !fs.existsSync(path.join(root, name))));
+});
 
 test('fresh install upgrades the full official 5.5.2 BepInEx package and restores its exact post-cleanup files', officialPackageFixture, async () => {
   const old = officialBepinexArchive('5.5.2');

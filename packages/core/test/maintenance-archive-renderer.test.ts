@@ -95,6 +95,20 @@ test('a committed and refreshed force cleanup offers installation only in the ga
   }
 });
 
+test('a standard or manual cleanup can offer fresh install only after refresh without any active or managed XUnity', () => {
+  const detail = context();
+  const outcome = { status: 'success', mutationStatus: 'committed', refreshStatus: 'complete' };
+  const translatorId = 'xunity-autotranslator';
+  for (const kind of ['remove-translator', 'force-remove-translator']) {
+    const op = { kind, gameId: detail.profile.id, outcome };
+    assert.equal(canReviewCompletedCleanup(detail, op), true);
+    assert.equal(canReviewCompletedCleanup(detail, { ...op, outcome: { ...outcome, refreshStatus: 'failed' } }), false);
+    assert.equal(canReviewCompletedCleanup({ ...detail, profile: { ...detail.profile, installedTranslators: [{ translatorId }] } }, op), false);
+    assert.equal(canReviewCompletedCleanup({ ...detail, receipts: [{ kind: 'translator', componentId: translatorId }] }, op), false);
+    assert.equal(canReviewCompletedCleanup({ ...detail, receipts: [{ kind: 'loader', componentId: 'bepinex' }] }, op), true);
+  }
+});
+
 test('fresh installation uses its own reviewed build and rejects a stale detail after switching or refreshing', () => {
   const detail = context();
   const fresh = { supported: true, scope: 'fresh', canInstallFresh: true, previewId: 'game-a:fresh',

@@ -280,8 +280,9 @@ download bytes and a collapsible log, then refreshes that game's badges,
 statistics, detail and redacted config together. Reloading the renderer recovers
 the active operation from main.
 
-Unity XUnity.AutoTranslator now has a separate **Clean up existing translator**
-and **Clean up and reinstall** preview. Only recognized component files are
+Open **Unity translator management** to review managed XUnity files and manual
+copies together. Choose **Clean up existing translator** to remove them, or
+**Clean up and reinstall** to replace them. Only recognized component files are
 eligible. The launcher retains exact pre-operation backups and install metadata,
 preserves loaders, unrelated mods, configuration, translations and fonts, and
 inherits a managed translator's original uninstall baseline. Reinstall uses a
@@ -291,8 +292,14 @@ Scanning alone never deletes anything. This is bounded payload maintenance,
 not universal loader replacement or durable crash recovery. Ordinary Install
 continues to block overwriting an existing managed install record.
 
-For manually installed copies, open the Unity game's maintenance card and choose
-**Review manual XUnity force cleanup…**. The preview checks known
+If an older IPA install landed under `Plugins/Plugins`, review its files and
+the install records listed for backup. When a loader has disappeared, cleanup
+can archive its obsolete record while leaving unchanged setup files in place.
+Use **Install a new translator…** after cleanup to restore a missing BepInEx
+loader. If multiple compatible loaders remain and ownership is unclear,
+select the desired loader in the translator options.
+
+To keep a managed installation, choose **Review manual files only…**. The preview checks known
 plugin names in BepInEx, MelonLoader, UnityInjector and IPA locations. It lists
 the files across those loaders that will be removed and highlights any managed
 copy or ReiPatcher traces that will remain. After confirmation, the launcher
@@ -300,7 +307,8 @@ stores the original files under `.indiedeck/backups/maintenance-<id>/files/`
 in the game folder. To undo the cleanup, close the game and copy those files
 back to the same relative paths from the backup for that operation.
 
-After force cleanup, choose **Install a new translator…** in the game detail.
+After cleanup, choose **Install a new translator…** in the game detail when
+no XUnity copy or active install record remains.
 The confirmation shows the selected XUnity build and whether it also installs a
 compatible BepInEx loader. A matching TMP fallback font is selected by default
 except for the optional 5.6.4 system font trial.

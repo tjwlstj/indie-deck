@@ -598,6 +598,16 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
         let viable = true;
         let wantsFont = false;
 
+        // A translator install must not bootstrap a competing Unity loader.
+        // Existing stacked hosts stay independently selectable for recovery.
+        const unityHost = (id: string) => id === 'melonloader' || id.startsWith('bepinex');
+        if (translator.id === 'xunity-autotranslator' && loader.def && !loader.installed &&
+            unityHost(loader.def.id) && profile.installedLoaders.some((item) => unityHost(item.loaderId))) {
+          viable = false;
+          findings.push(finding('loader-stacking', 'block', 'verified',
+            message('core.plan.loader-stacking', { loader: loader.def.name },
+              'Another Unity loader is installed. Choose its translator package before adding {loader}.')));
+        }
         // Static constraints declared on the variant itself.
         const backend = profile.unity?.backend;
         if (c.backend && backend && backend !== 'unknown' && !c.backend.includes(backend)) {

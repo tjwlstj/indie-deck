@@ -3,16 +3,34 @@ export function hasTranslatorMaintenance(context) {
   return context?.profile?.engineId === 'unity' && context?.translatorMaintenance?.supported === true;
 }
 
+function inspectionBlocked(preview) {
+  return ['receipt', 'linkedPath', 'busyFile', 'readDenied']
+    .some((reason) => preview?.blockReasonKey === 'ui.maintenance.reason.' + reason);
+}
+
+export function freshInstallBlockKey(context) {
+  if (!hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId) return 'ui.maintenance.reason.stale';
+  const preview = context.translatorMaintenance;
+  if (inspectionBlocked(preview) || preview.blockReasonKey === 'ui.maintenance.reason.host') return preview.blockReasonKey;
+  if (context.receipts?.some((item) => item.kind === 'translator' && item.componentId === 'xunity-autotranslator')) {
+    return 'ui.maintenance.reason.freshManaged';
+  }
+  if (context.profile.installedTranslators?.some((item) => item.translatorId === 'xunity-autotranslator')) {
+    return 'ui.maintenance.reason.freshActive';
+  }
+  return null;
+}
+
 export function canReviewCompletedCleanup(context, operation) {
-  return hasTranslatorMaintenance(context) && operation?.gameId === context.profile.id &&
-    operation.kind === 'force-remove-translator' && operation.outcome?.status === 'success' &&
+  return !freshInstallBlockKey(context) && operation?.gameId === context.profile.id &&
+    ['remove-translator', 'force-remove-translator'].includes(operation.kind) && operation.outcome?.status === 'success' &&
     operation.outcome.mutationStatus === 'committed' && operation.outcome.refreshStatus === 'complete';
 }
 
 export function freshConflictReviewId(context, operation) {
   const outcome = operation?.outcome;
   const id = outcome?.result?.conflictReviewId;
-  return hasTranslatorMaintenance(context) && operation?.gameId === context.profile.id &&
+  return !freshInstallBlockKey(context) && operation?.gameId === context.profile.id &&
     operation.kind === 'install-after-cleanup' && outcome?.status === 'failed' &&
     outcome.mutationStatus === 'rolled-back' && outcome.refreshStatus === 'complete' &&
     typeof id === 'string' && id.length > 0 ? id : null;
@@ -27,7 +45,7 @@ export function freshFontOutcomeKey(outcome) {
 }
 
 export function captureFreshInstall(context, preview, requestedPlan, scope = 'fresh') {
-  if (!hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
+  if (freshInstallBlockKey(context) ||
       !['fresh', 'fresh-conflicts'].includes(scope) || preview?.scope !== scope || !preview.supported || !preview.canInstallFresh ||
       !preview.previewId || !preview.targetVersion || !preview.variantId) return null;
   if (requestedPlan && (requestedPlan.variantId !== preview.variantId || requestedPlan.version !== preview.targetVersion)) return null;
@@ -50,11 +68,27 @@ export function translatorMaintenancePresentation(context, blocked = false) {
   const preview = context?.translatorMaintenance;
   const supported = hasTranslatorMaintenance(context);
   const hasPreview = typeof preview?.previewId === 'string' && preview.previewId.length > 0;
+  const ready = supported && hasPreview && (!preview.scope || preview.scope === 'standard') && !blocked;
+  const files = Array.isArray(preview?.files) ? preview.files : [];
+  const retiredRecords = Array.isArray(preview?.retiredRecords) ? preview.retiredRecords : [];
+  const warnings = new Set(preview?.warningKeys ?? []);
+  const issues = new Set(context?.audit?.issues?.map((issue) => issue.code));
+  const recordsOnly = !files.length && retiredRecords.length > 0;
   return {
     supported,
-    canRemove: supported && hasPreview && preview.canRemove === true && !blocked,
-    canReinstall: supported && hasPreview && preview.canReinstall === true && !blocked,
-    files: Array.isArray(preview?.files) ? preview.files : [],
+    canRemove: ready && preview.canRemove === true,
+    canReinstall: ready && preview.canReinstall === true,
+    canReviewManual: ready && !inspectionBlocked(preview),
+    recordsOnly,
+    removeKey: !recordsOnly ? 'ui.maintenance.remove'
+      : !warnings.has('ui.maintenance.recoverReceipt') ? 'ui.maintenance.removeLoaderRecords'
+      : retiredRecords.length === 1 ? 'ui.maintenance.removeReceipt' : 'ui.maintenance.removeRecords',
+    stacked: warnings.has('ui.maintenance.stackedLoaders') || issues.has('loaders-stacked'),
+    duplicate: warnings.has('ui.maintenance.mixedCopies') || issues.has('translator-duplicate-install') || issues.has('translator-multi-version'),
+    managed: files.filter((file) => file.managed === true).length,
+    manual: files.filter((file) => file.managed === false).length,
+    files,
+    retiredRecords,
     preservedPaths: Array.isArray(preview?.preservedPaths) ? preview.preservedPaths : [],
   };
 }
@@ -62,7 +96,7 @@ export function translatorMaintenancePresentation(context, blocked = false) {
 /** Capture the shown authority before opening confirmation; never rebuild it from DOM paths. */
 export function captureTranslatorMaintenance(context, kind, blocked = false, forcePreview) {
   if (kind === 'force-remove-translator') {
-    if (blocked || !hasTranslatorMaintenance(context) || !context.translatorMaintenance.previewId ||
+    if (!translatorMaintenancePresentation(context, blocked).canReviewManual ||
         forcePreview?.scope !== 'force' || !forcePreview.supported || !forcePreview.canRemove ||
         !forcePreview.previewId || !Array.isArray(forcePreview.files) || !forcePreview.files.length) return null;
     return {
@@ -83,6 +117,10 @@ export function captureTranslatorMaintenance(context, kind, blocked = false, for
     kind,
     planId: context.translatorMaintenance.previewId,
     files: presentation.files.map((file) => ({ ...file })),
+    retiredRecords: [...presentation.retiredRecords],
+    warnings: [...(context.translatorMaintenance.warnings ?? [])],
+    recordsOnly: presentation.recordsOnly,
+    removeKey: presentation.removeKey,
     preservedPaths: [...presentation.preservedPaths],
     targetVersion: context.translatorMaintenance.targetVersion,
   };

@@ -1202,11 +1202,32 @@ CWD, 도구만 열기, 실제 합성 marker의 targeted refresh, 파일 무효�
 
 ## 18. 후속 구현: Unity XUnity 번역기 정리·재설치
 
-게임을 스캔했다는 이유만으로 파일을 지우지 않는다. Unity 상세의 별도
-유지보수 카드에서 인식한 파일 목록을 확인하고 “기존 번역기 정리” 또는
+게임을 스캔했다는 이유만으로 파일을 지우지 않는다. 게임 상세의 **Unity 번역기 관리**에서
+관리 파일과 수동 설치 파일을 확인하고 “기존 번역기 정리” 또는
 “정리 후 재설치”를 선택한 뒤 확인해야 작업을 시작한다. main이 발급한
 previewId만 전달하며, renderer는 삭제 경로나 파일 내용·다운로드 주소를
 지정할 수 없다. 시작 전과 다운로드/백업 후 hash·소유권을 다시 확인한다.
+
+### 중복 설치와 제거 실패에 따른 선택
+
+| 확인된 상태 | 권장 작업과 자동 처리 범위 |
+|---|---|
+| 관리 중인 XUnity 외에 직접 설치한 복사본이 있음 | 관리본을 계속 쓰려면 **수동 설치 파일만 검토…**를 선택한다. 함께 정리할 때는 **기존 번역기 정리**를 사용한다. |
+| BepInEx와 MelonLoader가 모두 있음 | 기존 기록과 해당 로더용 플러그인의 해시가 일치하는지 확인한다. 대상이 불분명하면 먼저 정리하고 설치 선택지에서 로더를 고른다. 로더 자체와 다른 모드가 공존할 수 있는지는 별도 확인이 필요하다. |
+| IPA가 `Plugins/Plugins`에 설치됨 | 예전 IPA 설치 기록의 알려진 파일과 현재 해시가 일치할 때 함께 백업한다. 수동 복사본의 공용 라이브러리와 `Plugins/IPA.dll`은 유지한다. |
+| 번역기를 직접 지우고 설치 기록만 남음 | **XUnity 설치 기록 정리**에서 대상 기록을 확인한다. 다른 모드가 소유한 경로나 잘못된 기록은 자동으로 지우지 않는다. |
+| 로더 파일을 직접 지움 | 정리 화면에 표시된 기록을 확인한다. 설치 당시 새로 만든 파일뿐이고 로더 표식과 실행 파일이 사라졌을 때 기록을 보관한다. BepInEx의 변경되지 않은 `.doorstop_version`, `doorstop_config.ini`, `changelog.txt`는 유지한다. 완료 후 **새 번역기 설치…**에서 BepInEx 추가 여부를 확인한다. |
+| 로더 DLL 일부가 남거나 기존 파일을 덮어쓴 기록이 있음 | 복원에 필요한 기록을 유지한다. 로더 구성을 먼저 점검한다. 변경된 공용 파일을 새 패키지로 교체하려면 충돌 검토가 가능한지 확인한다. |
+| 사용 중인 파일, 접근 거부 또는 미리보기 이후 변경 | 게임과 외부 도구를 종료하고 폴더 권한을 확인한 뒤 새로고침한다. 부분 복원 경고가 있으면 백업과 실패 경로를 먼저 확인한다. |
+
+### 조사 근거와 한계
+
+[XUnity 5.6.1 공식 배포본](https://github.com/bbepis/XUnity.AutoTranslator/releases/tag/v5.6.1)의 IPA ZIP은 이미 `Plugins/`로 시작한다. 34개 파일을 게임 루트 기준으로 풀어야 한다.
+[BepInEx의 플러그인 탐색](https://github.com/BepInEx/BepInEx/blob/v5.4.23.5/BepInEx/Bootstrap/TypeLoader.cs#L101)과 [MelonLoader의 폴더 처리](https://github.com/LavaGang/MelonLoader/blob/v0.7.3/MelonLoader/Melons/MelonFolderHandler.cs)는 하위 폴더를 확인하는 방식이 다르다. 파일이 여러 곳에 존재한다는 사실만으로 실행 중인 번역기를 확정할 수 없다. IndieDeck은 제한된 위치와 파일명만 조사하며 임의로 개명한 DLL은 자동 정리하지 않는다.
+
+5.6.1의 [MelonMod 설정 경로](https://github.com/bbepis/XUnity.AutoTranslator/blob/v5.6.1/src/XUnity.AutoTranslator.Plugin.MelonMod/AutoTranslatorPlugin.cs#L32-L35)는 `AutoTranslator/Config.ini`, [IPA 설정 경로](https://github.com/bbepis/XUnity.AutoTranslator/blob/v5.6.1/src/XUnity.AutoTranslator.Plugin.IPA/AutoTranslatorPlugin.cs#L20-L24)는 `Plugins/AutoTranslatorConfig.ini`다. 기존 런처가 사용하는 `UserData/AutoTranslatorConfig.ini`도 함께 보존한다. 로더 사이의 설정·API 키 자동 이전은 이번 정리 범위에서 제외한다.
+
+### 백업과 복구
 
 정리 대상은 알려진 XUnity component 파일이다. 다른 모드의 파일·로더를
 통째로 지우지 않는다. 게임 EXE, 설정, 저장된 번역문과 폰트는 유지한다.

@@ -331,8 +331,7 @@
             ]
           },
           "install": {
-            "kind": "extract-into",
-            "dest": "Plugins"
+            "kind": "extract-root"
           },
           "configCandidates": [
             "UserData/AutoTranslatorConfig.ini"

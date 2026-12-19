@@ -27,6 +27,7 @@ import {
   loadLibrary,
   loadRegistry,
   modHosts,
+  readReceiptEvidence,
   readReceipts,
   refreshLibrary,
   removeRoot,
@@ -354,6 +355,19 @@ export async function cmdInstall(ctx: Ctx): Promise<number> {
   }
 
   const dryRun = bool(ctx.flags, 'dry-run');
+  if (!dryRun && plan.translatorId === 'xunity-autotranslator') {
+    // --yes can acknowledge warnings, never replace a prior restore baseline.
+    const evidence = readReceiptEvidence(profile.path);
+    if (evidence.issues.length || evidence.records.some((item) =>
+      (item.kind === 'translator' && item.componentId === plan.translatorId) ||
+      (item.kind === 'loader' && item.componentId === plan.loader?.loaderId && !plan.loader?.alreadyInstalled)) ||
+      profile.installedTranslators.some((item) => item.translatorId === plan.translatorId)) {
+      const error = t('core.plan.xunity-review', undefined, 'Review existing XUnity files and install records in Unity translator management first.');
+      if (ctx.json) console.log(JSON.stringify({ error, code: 'xunity-review' }));
+      else console.error(c.red(error));
+      return 1;
+    }
+  }
   const blocking = plan.findings.filter((f) => f.severity === 'warn');
   if (!ctx.json) {
     renderPlan(plan, 0);

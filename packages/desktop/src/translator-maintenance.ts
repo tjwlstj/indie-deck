@@ -12,6 +12,7 @@ import { readSafeRemovalReceipts } from './receipt-guard.ts';
 import { prospectiveFontBlockKey } from './font-guard.ts';
 import { freshLoaderEntries } from './fresh-loader-package.ts';
 import { legacyFreshReplacements } from './legacy-fresh-replacements.ts';
+import { ipaReceiptFiles, reviewMissingLoaders } from './translator-recovery.ts';
 
 const COMPONENT = 'xunity-autotranslator';
 const RECEIPT = `.indiedeck/receipts/translator-${COMPONENT}.json`;
@@ -37,6 +38,7 @@ export interface TranslatorMaintenancePreview {
   blockReasonKey?: string;
   reinstallBlockReasonKey?: string;
   warningKeys: string[];
+  retiredRecords: string[];
   files: TranslatorMaintenanceFile[];
   replacements: TranslatorMaintenanceFile[];
   currentVersions: string[];
@@ -87,7 +89,7 @@ const extensions = ['dll', 'xml', 'pdb'];
 // legacy layouts in PAYLOAD. Helpers, endpoints and debug files remain part of
 // the full maintenance inventory and fingerprint, with independent versions.
 function translatorReleaseVersion(canonical: string, content: Buffer): string | undefined {
-  if (!/^XUnity\.AutoTranslator\.Plugin\.(?:Core|BepInEx(?:[-_]IL2CPP)?|MelonMod)\.dll$/i.test(path.posix.basename(canonical))) return undefined;
+  if (!/^XUnity\.AutoTranslator\.Plugin\.(?:Core|BepInEx(?:[-_]IL2CPP)?|MelonMod|IPA|UnityInjector)\.dll$/i.test(path.posix.basename(canonical))) return undefined;
   const text = content.toString('utf16le');
   const raw = /ProductVersion\0*(\d+(?:\.\d+){1,3})/.exec(text)?.[1] ?? /FileVersion\0*(\d+(?:\.\d+){1,3})/.exec(text)?.[1];
   return raw?.replace(/^(\d+\.\d+\.\d+)\.0$/, '$1');
@@ -96,6 +98,12 @@ function translatorReleaseVersion(canonical: string, content: Buffer): string | 
 const key = (value: string): string => value.replace(/\\/g, '/').toLowerCase();
 const digest = (data: Buffer | string): string => crypto.createHash('sha256').update(data).digest('hex');
 const fail = (reason: string): never => { throw new Error(KEY + reason); };
+export function maintenanceFailureKey(error: unknown): string {
+  const { code, message } = error as NodeJS.ErrnoException;
+  if (code === 'EBUSY' || code === 'ETXTBSY') return KEY + 'busyFile';
+  if (code === 'EPERM' || code === 'EACCES') return KEY + 'readDenied';
+  return message?.startsWith(KEY) ? message : KEY + 'receipt';
+}
 const conflict = (rel: string, canReviewConflicts = false): never => {
   throw Object.assign(new Error(KEY + 'freshConflict'), { params: { path: rel }, ...(canReviewConflicts ? { canReviewConflicts } : {}) });
 };
@@ -140,6 +148,7 @@ function payloadNames(): Map<string, string> {
   return names;
 }
 const PAYLOAD = payloadNames();
+const IPA_FILES = ipaReceiptFiles(PAYLOAD);
 // These runtime libraries are also used by unrelated plugins. An unmanaged
 // copy is never cleanup authority; new copies may be installed only if absent.
 const SHARED = new Map(['MonoMod.RuntimeDetour', 'MonoMod.Utils', 'Mono.Cecil'].flatMap((stem) =>
@@ -290,6 +299,7 @@ function preservedNames(registry: Registry, profile: GameProfile): string[] {
     ...(translator?.variants.flatMap((variant) => variant.configCandidates ?? []) ?? []),
     ...registry.fonts.bundles.map((font) => font.file),
     'BepInEx/Translation', 'AutoTranslator/Translation', 'Translation', 'UserData/AutoTranslator',
+    'AutoTranslator/Config.ini', 'Plugins/AutoTranslatorConfig.ini', 'Plugins/Translation',
   ])];
 }
 
@@ -364,6 +374,7 @@ async function manualPluginFiles(root: string, owners: ReadonlySet<string>): Pro
   }
   await visit('BepInEx/plugins', 3, true);
   for (const host of ['Mods', 'UserLibs', 'UnityInjector', 'Sybaris/UnityInjector', 'Plugins']) await visit(host, 1, false);
+  await visit('Plugins/Plugins', 0, false);
   return files.sort();
 }
 
@@ -412,10 +423,10 @@ async function gameIdentity(root: string, profile: GameProfile) {
   return identity;
 }
 
-function registeredPluginPlan(registry: Registry, profile: GameProfile, options: ResolveOptions, allowNewLoader = false) {
+function registeredPluginPlans(registry: Registry, profile: GameProfile, options: ResolveOptions, allowNewLoader = false) {
   // Keep the detected version so an opt-in package is not silently downgraded on reinstall.
   const plans = resolvePlans(registry, profile, { ...options, translatorId: COMPONENT, includeFont: false });
-  return plans.find((plan) => {
+  return plans.filter((plan) => {
     if (!plan.viable || !plan.loader || !['bepinex', 'bepinex-il2cpp', 'melonmod', 'melonmod-il2cpp'].includes(plan.variantId)) return false;
     const newLoader = !plan.loader.alreadyInstalled;
     if (newLoader && !(allowNewLoader && plan.variantId.startsWith('bepinex') && !profile.installedLoaders.length &&
@@ -435,8 +446,10 @@ async function previewFreshInstall(root: string, preview: TranslatorMaintenanceP
   if (receipts.some((item) => item.kind === 'translator' && item.componentId === COMPONENT)) fail('freshManaged');
   if (profile.installedTranslators.some((item) => item.translatorId === COMPONENT) ||
       (await manualPluginFiles(root, new Set())).length) fail('freshActive');
-  const plan = registeredPluginPlan(registry, profile, options, true) ?? fail('freshHost');
-  if (!plan.loader!.alreadyInstalled && receipts.some((item) => item.kind === 'loader')) fail('freshHost');
+  const plans = registeredPluginPlans(registry, profile, options, true);
+  if (new Set(plans.map((item) => item.loader?.loaderId)).size > 1) fail('loaderChoice');
+  const plan = plans[0] ?? fail('freshHost');
+  if (!plan.loader!.alreadyInstalled && receipts.some((item) => item.kind === 'loader')) fail('loaderRecord');
   const configPath = plan.steps.find((step) => step.action === 'config')?.dest ?? fail('freshHost');
   const config = await readRegular(root, configPath);
   const legacy = legacyFreshReplacements(plan.variantId, plan.version);
@@ -485,7 +498,7 @@ export async function previewTranslatorMaintenance(
 ): Promise<TranslatorMaintenancePreview> {
   const preview: TranslatorMaintenancePreview = {
     scope, supported: profile.engineId === 'unity', eligible: false, removeEligible: false, reinstallEligible: false, freshInstallEligible: false,
-    files: [], replacements: [], currentVersions: [], warningKeys: [], preservedPaths: preservedNames(registry, profile), fingerprint: '',
+    files: [], replacements: [], currentVersions: [], warningKeys: [], retiredRecords: [], preservedPaths: preservedNames(registry, profile), fingerprint: '',
     context: { registry, profile, options: { ...options, includeFont: false }, receipts: [], fingerprintParts: [] },
   };
   try {
@@ -497,7 +510,7 @@ export async function previewTranslatorMaintenance(
     await noLinks(root, '.indiedeck/backups');
     let receipts: InstallReceipt[];
     try { receipts = await readSafeRemovalReceipts(root, profile.executable ? [profile.executable] : []); }
-    catch { fail('receipt'); }
+    catch (error) { throw new Error(maintenanceFailureKey(error)); }
     preview.context.receipts = receipts!;
     // ReiPatcher can modify game assemblies. Plugin removal cannot undo these patches.
     for (const rel of PATCH_MARKERS) {
@@ -519,12 +532,20 @@ export async function previewTranslatorMaintenance(
     }
     const own = receipts!.filter((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
     if (own.length > 1) fail('receipt');
+    if (own.length) preview.retiredRecords.push(RECEIPT);
+    const foreign = new Set(receipts!.filter((receipt) => !own.includes(receipt))
+      .flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
     const owned = new Set(own.flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
+    const ipa = own[0]?.variantId === 'ipa';
+    const ipaFiles = ipa ? [...IPA_FILES].filter(([name]) => owned.has(name)) : [];
+    if (ipaFiles.some(([name]) => name.startsWith('plugins/plugins/'))) preview.warningKeys.push('ui.maintenance.legacyIPA');
     const preserved = new Set(preview.preservedPaths.map(key));
     const protectedExe = profile.executable ? key(profile.executable) : undefined;
     for (const receipt of own) {
       for (const entry of receipt.entries) {
-        if (!PAYLOAD.has(key(entry.path)) && !SHARED.has(key(entry.path)) && !preserved.has(key(entry.path))) fail('ownership');
+        const name = key(entry.path);
+        if (!PAYLOAD.has(name) && !SHARED.has(name) && !(ipa && IPA_FILES.has(name)) && !preserved.has(name)) fail('ownership');
+        if (!preserved.has(name) && (foreign.has(name) || claimedParent(name, foreign))) fail('ownership');
         if (entry.operation === 'snapshot') fail('ownership');
         if (entry.backup) {
           const bytes = await readRegular(root, entry.backup, Boolean(entry.backupSha256));
@@ -534,15 +555,40 @@ export async function previewTranslatorMaintenance(
     }
     for (const tree of STRICT_TREES) await checkTree(root, tree);
     const fingerprintParts: unknown[] = [{ engine: profile.engineId, backend: profile.unity?.backend, arch: profile.arch, unity: profile.unity?.version, loaders: profile.installedLoaders }];
+    const recovery = await reviewMissingLoaders(registry, profile, receipts!, async (rel, hash) => {
+      await noLinks(root, rel);
+      const stat = await statOrMissing(path.join(root, rel));
+      if (!stat) return undefined;
+      if (!hash || !stat.isFile() || stat.size > MAX_FILE) return 'present';
+      return digest((await readRegular(root, rel, true)) ?? fail('stale'));
+    });
+    if (recovery.archive.length) {
+      preview.retiredRecords.push(...recovery.archive);
+      preview.preservedPaths.push(...recovery.retained);
+      preview.warningKeys.push('ui.maintenance.staleLoaderRecords');
+    }
+    if (recovery.blocked.length) preview.warningKeys.push(KEY + 'loaderRecord');
+    fingerprintParts.push(recovery);
+    // Manual-only and combined cleanup use the same bounded scanner. The
+    // normal path additionally accounts for exact receipt-owned package files.
+    const manual = await manualPluginFiles(root, new Set([...owned, ...foreign]));
+    const candidates = new Map(PAYLOAD);
+    for (const rel of manual) {
+      const name = key(rel);
+      if (!candidates.has(name) && !SHARED.has(name)) candidates.set(name, rel);
+    }
+    for (const [name, rel] of ipaFiles) candidates.set(name, rel);
     let observedPayloadBytes = 0;
-    for (const canonical of PAYLOAD.values()) {
-      const content = await readRegular(root, canonical);
+    for (const canonical of candidates.values()) {
+      const content = await readRegular(root, canonical, true);
       if (!content) continue;
       observedPayloadBytes += content.length;
       if (observedPayloadBytes > MAX_ARCHIVE) fail('unknownFile');
-      if (protectedExe === key(canonical)) fail('ownership');
-      if (receipts!.some((receipt) => !(receipt.kind === 'translator' && receipt.componentId === COMPONENT) &&
-          receipt.entries.some((entry) => key(entry.path) === key(canonical)))) fail('ownership');
+      const name = key(canonical);
+      if (protectedExe === name || preserved.has(name) || foreign.has(name) || claimedParent(name, foreign) ||
+          foreign.has(name.replace(/\.(?:pdb|xml)$/, '.dll'))) fail('ownership');
+      if (ipa && IPA_FILES.has(name) && owned.has(name) &&
+          own[0]!.entries.find((entry) => key(entry.path) === name)?.sha256 !== digest(content)) fail('ownership');
       preview.files.push({ path: canonical, size: content.length, sha256: digest(content), managed: owned.has(key(canonical)) });
       // DLL version resources are evidence only, never used as write authority.
       const version = translatorReleaseVersion(canonical, content);
@@ -562,13 +608,15 @@ export async function previewTranslatorMaintenance(
         preview.preservedPaths.push(canonical);
         continue; // Preserve standalone XUnity components and other shared runtime libraries.
       }
-      if (entry.sha256 !== digest(content) || receipts!.some((receipt) => !(receipt.kind === 'translator' && receipt.componentId === COMPONENT) &&
-          receipt.entries.some((item) => key(item.path) === key(canonical)))) fail('ownership');
+      if (entry.sha256 !== digest(content) || foreign.has(key(canonical)) || claimedParent(canonical, foreign)) fail('ownership');
       preview.files.push({ path: canonical, size: content.length, sha256: digest(content), managed: true });
     }
     for (const receipt of receipts!) {
       const rel = `.indiedeck/receipts/${receipt.kind}-${receipt.componentId}.json`;
       fingerprintParts.push([rel, digest((await readRegular(root, rel))!)]);
+      // A mod may have a directory snapshot or a large archive of its own.
+      // Its receipt (including all ownership claims) is already fingerprinted.
+      if (!own.includes(receipt)) continue;
       for (const entry of receipt.entries) if (entry.backup) {
         const baseline = await readRegular(root, entry.backup);
         fingerprintParts.push([entry.backup, baseline ? digest(baseline) : null]);
@@ -577,12 +625,23 @@ export async function previewTranslatorMaintenance(
     for (const rel of [...preview.preservedPaths, ...profile.installedLoaders.flatMap((loader) => loader.markers)]) {
       await noLinks(root, rel);
       const stat = await statOrMissing(path.join(root, rel));
-      if (stat?.isFile()) fingerprintParts.push([rel, digest((await readRegular(root, rel))!)]);
+      if (stat?.isFile()) fingerprintParts.push([rel, stat.size > MAX_FILE
+        ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs] : digest((await readRegular(root, rel))!)]);
     }
     preview.currentVersions = [...new Set(preview.currentVersions)];
     preview.files.sort((a, b) => a.path.localeCompare(b.path));
-    if (!preview.files.length) fail('absent');
-    const plan = registeredPluginPlan(registry, profile, options);
+    if (!preview.files.length) {
+      if (!own.length && !recovery.archive.length) fail(recovery.blocked.length ? 'loaderRecord' : 'absent');
+      if (own.length) preview.warningKeys.push('ui.maintenance.recoverReceipt');
+    }
+    if (own.length && preview.files.some((file) => !file.managed)) preview.warningKeys.push('ui.maintenance.mixedCopies');
+    const plans = registeredPluginPlans(registry, profile, options);
+    const multiple = new Set(plans.map((item) => item.loader?.loaderId)).size > 1;
+    if (profile.installedLoaders.length > 1) preview.warningKeys.push('ui.maintenance.stackedLoaders');
+    const plan = multiple ? plans.find((item) => item.variantId === own[0]?.variantId &&
+      preview.files.some((file) => file.managed && allowedForPlan(file.path, item) &&
+        own[0]!.entries.some((entry) => key(entry.path) === key(file.path) && entry.sha256 === file.sha256) &&
+        /XUnity\.AutoTranslator\.Plugin\.(?:MelonMod|BepInEx(?:[-_]IL2CPP)?)\.dll$/i.test(file.path))) : plans[0];
     preview.context.fingerprintParts = fingerprintParts;
     preview.context.plan = plan;
     const guaranteedShared = plan?.variantId.startsWith('bepinex') ? [
@@ -592,14 +651,13 @@ export async function previewTranslatorMaintenance(
     ] : plan?.variantId.startsWith('melonmod') ? ['UserLibs/XUnity.Common.dll', 'UserLibs/XUnity.ResourceRedirector.dll'] : [];
     const sharedConflict = guaranteedShared.some((name) => unmanagedShared.has(key(name)));
     if (plan) { preview.version = plan.version; preview.variantId = plan.variantId; }
-    else preview.reinstallBlockReasonKey = KEY + 'host';
+    else preview.reinstallBlockReasonKey = KEY + (multiple ? 'loaderChoice' : recovery.blocked.length ? 'loaderRecord' : 'host');
     if (sharedConflict) preview.reinstallBlockReasonKey = KEY + 'ownership';
-    preview.fingerprint = digest(JSON.stringify([fingerprintParts, plan?.variantId, plan?.version]));
+    preview.fingerprint = digest(JSON.stringify([scope, root, fingerprintParts, preview.files, preview.retiredRecords, plan?.variantId, plan?.version]));
     preview.eligible = preview.removeEligible = true;
     preview.reinstallEligible = Boolean(plan) && !sharedConflict;
   } catch (error) {
-    const message = (error as Error).message;
-    preview.blockReasonKey = message.startsWith(KEY) ? message : KEY + 'receipt';
+    preview.blockReasonKey = maintenanceFailureKey(error);
     preview.reinstallBlockReasonKey = preview.blockReasonKey;
     if (scope === 'fresh') preview.freshBlockReasonKey = preview.blockReasonKey;
   }
@@ -709,7 +767,7 @@ function inheritEntries(old: InstallReceipt | undefined, written: Map<string, Bu
   // Retain untouched config/font entries and original install baselines. Old payloads absent
   // from the new package are intentionally not retained, so uninstall cannot resurrect them.
   const entries = (old?.entries ?? []).filter((entry) =>
-    (!PAYLOAD.has(key(entry.path)) && !SHARED.has(key(entry.path))) ||
+    (!PAYLOAD.has(key(entry.path)) && !SHARED.has(key(entry.path)) && !IPA_FILES.has(key(entry.path))) ||
     (entry.operation === 'modify' && ![...written.keys()].some((name) => key(name) === key(entry.path))))
     .map((entry) => ({ ...entry }));
   for (const [name, data] of written) {
@@ -1085,8 +1143,13 @@ export async function runTranslatorMaintenance(
   const old = mode === 'force-remove' ? undefined : fresh.context.receipts.find((receipt) => receipt.kind === 'translator' && receipt.componentId === COMPONENT);
   const snapshots = new Map<string, Buffer | undefined>();
   let snapshotBytes = 0;
-  for (const rel of new Set([...fresh.files.map((file) => file.path), ...payload.keys(), ...(old ? [RECEIPT] : mode === 'reinstall' ? [RECEIPT] : [])])) {
-    const content = await readRegular(root, rel);
+  const claims = new Set(fresh.context.receipts.filter((receipt) => receipt !== old)
+    .flatMap((receipt) => receipt.entries.map((entry) => key(entry.path))));
+  const records = mode === 'remove' ? fresh.retiredRecords : mode === 'reinstall' ? [RECEIPT] : [];
+  for (const rel of new Set([...fresh.files.map((file) => file.path), ...payload.keys(), ...records])) {
+    if (payload.has(rel) && (claims.has(key(rel)) || claimedParent(rel, claims))) fail('ownership');
+    const content = await readRegular(root, rel, true);
+    if (mode === 'remove' && records.includes(rel) && !content) fail('stale');
     const approved = fresh.files.find((file) => key(file.path) === key(rel));
     if (approved && (!content || digest(content) !== approved.sha256)) fail('stale');
     if (payload.has(rel) && content && !approved) fail('ownership');
@@ -1104,6 +1167,7 @@ export async function runTranslatorMaintenance(
   const backupDirIdentity = await fsp.lstat(result.backupDirectory);
   const manifest = {
     schemaVersion: 1, id: path.basename(backupRel), componentId: COMPONENT, mode,
+    ...(mode === 'remove' ? { unifiedCleanup: true, retiredRecords: records } : {}),
     createdAt: new Date().toISOString(), gamePath: root, fingerprint: fresh.fingerprint,
     status: 'prepared', preservedPaths: fresh.preservedPaths,
     files: [...snapshots].map(([rel, content]) => ({ path: rel, existed: Boolean(content), sha256: content ? digest(content) : undefined, backup: content ? `files/${rel}` : undefined })),
@@ -1168,9 +1232,9 @@ export async function runTranslatorMaintenance(
     const beforeRemove = await revalidate();
     if (!beforeRemove.removeEligible || beforeRemove.fingerprint !== authorised.fingerprint) fail('stale');
     emit('extract', 'started', 'Remove only recognised translator payload files');
-    if (mode === 'force-remove') await verifyForceBackup();
+    await verifyForceBackup();
     for (const file of fresh.files) {
-      const current = await readRegular(root, file.path);
+      const current = await readRegular(root, file.path, true);
       if (!current || digest(current) !== file.sha256) fail('stale');
       await fsp.unlink(path.join(root, file.path));
       changed.add(file.path);
@@ -1203,15 +1267,21 @@ export async function runTranslatorMaintenance(
       await replaceReceipt(root, JSON.stringify(receipt, null, 2), expected, changed);
       await readSafeRemovalReceipts(root, profile.executable ? [profile.executable] : []);
       result.receipts.push(receipt);
-    } else if (old) {
-      // Archive, then drop only the canonical translator receipt. Loader/font/mod receipts stay.
-      await noLinks(root, RECEIPT);
-      const current = await readRegular(root, RECEIPT);
-      if (!current || digest(current) !== digest(snapshots.get(RECEIPT)!)) fail('stale');
-      await fsp.unlink(path.join(root, RECEIPT));
-      changed.add(RECEIPT);
+    } else if (mode === 'remove') {
+      // No loader files are targets. Recheck missing loader evidence even if
+      // the installation changed while the payload was being quarantined.
+      if (records.some((rel) => rel !== RECEIPT)) {
+        const remaining = await revalidate();
+        if (!remaining.removeEligible || JSON.stringify(remaining.retiredRecords) !== JSON.stringify(records)) fail('stale');
+      }
+      for (const rel of records) {
+        const current = await readRegular(root, rel, true);
+        if (!current || !current.equals(snapshots.get(rel)!)) fail('stale');
+        await fsp.unlink(path.join(root, rel));
+        changed.add(rel);
+      }
     }
-    if (mode === 'force-remove') {
+    if (mode !== 'reinstall') {
       await verifyForceBackup();
       await updateManifest({ ...manifest, status: 'committed' });
     }
@@ -1234,7 +1304,7 @@ export async function runTranslatorMaintenance(
           await fsp.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
           // A force removal only unlinks existing files. A newly occupied path
           // belongs to another writer; leave it in place and retain the backup.
-          await fsp.writeFile(path.join(root, rel), original, mode === 'force-remove' ? { flag: 'wx' } : undefined);
+          await fsp.writeFile(path.join(root, rel), original, mode !== 'reinstall' ? { flag: 'wx' } : undefined);
           if (digest((await readRegular(root, rel))!) !== digest(original)) fail('stale');
         } else {
           const stat = await statOrMissing(path.join(root, rel));
@@ -1254,7 +1324,7 @@ export async function runTranslatorMaintenance(
     throw Object.assign(error as Error, { maintenanceResult: result, applyResult: result });
   }
   // Manifest finalisation cannot turn a committed install into a false rollback claim.
-  try { if (mode !== 'force-remove') await updateManifest(manifest); }
+  try { if (mode === 'reinstall') await updateManifest(manifest); }
   catch (error) { result.pendingUserActions.push(`Maintenance committed but the backup manifest status could not be updated: ${(error as Error).message}`); }
   if (mode !== 'force-remove') await pruneEmptyPayloadFolders(root);
   return result;
@@ -1283,7 +1353,8 @@ async function forceCleanupWitness(root: string, verifyBackup: boolean): Promise
         if (!contents) continue;
         const record = JSON.parse(contents.toString('utf8'));
         if (record?.schemaVersion !== 1 || record.id !== entry.name || record.componentId !== COMPONENT ||
-            record.mode !== 'force-remove' || record.status !== 'committed' || typeof record.gamePath !== 'string' ||
+            !(record.mode === 'force-remove' || (record.mode === 'remove' && record.unifiedCleanup === true)) ||
+            record.status !== 'committed' || typeof record.gamePath !== 'string' ||
             path.relative(root, record.gamePath) !== '') continue;
         if (!verifyBackup) return entry.name;
         if (!/^[a-f0-9]{64}$/.test(record.fingerprint) || !Array.isArray(record.files)) continue;

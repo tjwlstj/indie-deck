@@ -11,8 +11,7 @@ import { renderAudit, renderFacts, renderFontRecommendation, renderHeader, rende
 import { renderConfigSection } from './config.js';
 import { renderMToolIntegration } from './mtool.js';
 import { hasMToolIntegration } from '../mtool-model.js';
-import { renderComparisonHistory, renderTranslatorMaintenance } from './maintenance.js';
-import { hasTranslatorMaintenance } from '../maintenance-model.js';
+import { renderComparisonHistory } from './maintenance.js';
 import { renderGameSecurity } from './security.js';
 import { renderDiagnostics } from './diagnostics.js';
 import { renderGameGamingActions } from './gaming.js';
@@ -32,7 +31,6 @@ export const SECTIONS = [
   { id: 'audit', render: renderAudit, when: (ctx) => ctx.audit.issues.length > 0 },
   { id: 'comparison-history', render: renderComparisonHistory,
     when: (ctx) => Boolean(ctx.comparisonHistory?.record) || ctx.comparisonHistory?.state === 'unavailable' },
-  { id: 'translator-maintenance', render: renderTranslatorMaintenance, when: hasTranslatorMaintenance },
   { id: 'mtool', render: renderMToolIntegration, when: hasMToolIntegration },
   { id: 'plans', render: renderPlans },
   { id: 'mods', render: renderMods },

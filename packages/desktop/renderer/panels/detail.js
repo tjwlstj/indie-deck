@@ -16,9 +16,9 @@ import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { appendTranslationFilesButton } from '../translation-files.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
-import { freshInstallControls, openOptionComparisonDialog, reviewFontUpgrade } from './maintenance.js';
+import { freshInstallControls, openOptionComparisonDialog, renderTranslatorMaintenance, reviewFontUpgrade } from './maintenance.js';
 import { outcomeTone } from '../state-model.js';
-import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey } from '../maintenance-model.js';
+import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey, freshInstallBlockKey, hasTranslatorMaintenance } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
 // choice by game/build identity instead, so progress renders do not reset it.
@@ -202,7 +202,7 @@ export function operationCard(operation, context, onInstall) {
 
   if (outcome?.error) card.append(el('div', 'operation-error', outcome.error));
   if (outcome?.result?.fontError) card.append(el('p', 'operation-error', outcome.result.fontError));
-  if (operation.kind === 'force-remove-translator' && Array.isArray(outcome?.result?.warnings)) {
+  if (['remove-translator', 'reinstall-translator', 'force-remove-translator'].includes(operation.kind) && Array.isArray(outcome?.result?.warnings)) {
     for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   }
   const backup = outcome?.result?.backupDirectory ?? outcome?.result?.quarantine ?? outcome?.result?.backupPath ?? outcome?.result?.backup;
@@ -661,7 +661,11 @@ function planCard(plan, context, onInstall) {
     reason.hidden = !selected.installBlockReason;
   };
 
-  if (plan.afterForceCleanup && plan.viable) {
+  const freshBlock = plan.afterForceCleanup && freshInstallBlockKey(context);
+  if (freshBlock) {
+    head.append(el('span', 'pill err install', t('ui.plan.blocked', undefined, 'blocked')));
+    head.append(el('span', 'plan-sub install-block-reason', t(freshBlock)));
+  } else if (plan.afterForceCleanup && plan.viable) {
     head.append(...freshInstallControls(context, { plan }));
   } else if (plan.viable) {
     install = el('button', 'primary install', t('ui.plan.install', undefined, 'Install'));
@@ -731,13 +735,20 @@ function planCard(plan, context, onInstall) {
 }
 
 export function renderPlans(panel, ctx, refresh, onInstall, onUninstall) {
-  panel.append(el('h3', null, t('ui.detail.translatorOptions', undefined, 'Translator options')));
+  const maintenance = hasTranslatorMaintenance(ctx) ? renderTranslatorMaintenance(panel, ctx) : null;
+  const options = maintenance ? el('details', 'maintenance-install-options') : panel;
+  if (maintenance) {
+    options.open = ctx.plans.some((plan) => plan.viable && (plan.afterForceCleanup ? !freshInstallBlockKey(ctx)
+      : !plan.installBlockReason || (plan.withoutFontPlanId && !plan.withoutFontInstallBlockReason)));
+    maintenance.append(options);
+  }
+  options.append(el(maintenance ? 'summary' : 'h3', null, t('ui.detail.translatorOptions', undefined, 'Translator options')));
   if (ctx.plans.length === 0) {
-    panel.append(el('div', 'plan-sub', t('ui.detail.noTranslator', undefined, 'No translator in the registry targets this engine.')));
+    options.append(el('div', 'plan-sub', t('ui.detail.noTranslator', undefined, 'No translator in the registry targets this engine.')));
   } else {
     for (const plan of ctx.plans) {
       const gameId = ctx.profile.id;
-      panel.append(planCard(plan, ctx, (selectedPlan) => onInstall(gameId, selectedPlan)));
+      options.append(planCard(plan, ctx, (selectedPlan) => onInstall(gameId, selectedPlan)));
     }
   }
 
@@ -747,7 +758,14 @@ export function renderPlans(panel, ctx, refresh, onInstall, onUninstall) {
     const remove = el('button', 'ghost uninstall', t('ui.detail.uninstall', undefined, 'Uninstall IndieDeck changes'));
     remove.disabled = mutationBlocked();
     remove.addEventListener('click', () => onUninstall(ctx.profile.id));
-    panel.append(remove);
+    if (maintenance) {
+      const whole = el('div', 'maintenance-actions maintenance-uninstall');
+      const help = el('span', 'maintenance-help', t('ui.maintenance.wholeUninstall'));
+      help.id = 'maintenanceUninstallHelp';
+      remove.setAttribute('aria-describedby', help.id);
+      whole.append(remove, help);
+      maintenance.append(whole);
+    } else panel.append(remove);
   }
 }
 

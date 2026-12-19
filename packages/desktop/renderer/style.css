@@ -1307,7 +1307,28 @@ select {
   border-radius: var(--radius);
   background: var(--bg-raised);
 }
-.translator-maintenance { border-left: 3px solid var(--warn); min-width: 0; overflow-wrap: anywhere; }
+.translator-maintenance { border-left: 3px solid var(--accent); min-width: 0; overflow-wrap: anywhere; }
+.translator-maintenance:has(.maintenance-overview .warn, .maintenance-warning) { border-left-color: var(--warn); }
+.maintenance-overview { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 8px; }
+.maintenance-overview .pill { padding: 2px 7px; }
+.maintenance-loader { font-size: 12px; margin: 6px 0; color: var(--text); }
+.maintenance-counts { color: var(--text-dim); font-size: 11.5px; margin-inline-start: 8px; }
+.maintenance-records .maintenance-files { margin: 4px 0; font-size: 11.5px; }
+.maintenance-records > p, .maintenance-warning { margin: 6px 0; }
+.maintenance-manual, .maintenance-install-options, .maintenance-uninstall {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+  align-items: center;
+}
+.maintenance-manual .maintenance-help, .maintenance-uninstall .maintenance-help {
+  flex: 1 1 180px;
+  color: var(--text-dim);
+}
+.maintenance-uninstall button.uninstall { margin-top: 0; }
+.maintenance-install-options > summary { cursor: pointer; font-weight: 600; }
+.maintenance-install-options .plan { padding-inline: 10px; }
+.maintenance-install-options button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .maintenance-description { margin: 0 0 8px; font-size: 12px; color: var(--text-dim); }
 .translator-maintenance > .maintenance-help, .maintenance-option-comparison .maintenance-help { color: var(--text-dim); }
 .maintenance-preview summary { cursor: pointer; color: var(--accent); }
