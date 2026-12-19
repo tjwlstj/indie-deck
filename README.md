@@ -227,8 +227,9 @@ On Windows 10 or 11 x64, download the current version from
   restart while a game-file change is pending or Windows is ending the session;
   it then opens the assisted NSIS update wizard and is configured to relaunch
   after the wizard finishes. This is not an unattended or install-on-exit update.
-  The Setup wizard uses Malgun Gothic 10pt with system DPI awareness for clearer
-  Korean text. Hosted Windows checks inspect the compiled manifest, actual
+  Setup shows the current stage, destination folder and live file log under
+  an illustrated header. It uses Malgun Gothic 10pt with system DPI awareness
+  for clearer Korean text. Hosted Windows checks inspect the compiled manifest, actual
   control font descriptors and local font resolution; mixed-monitor scaling
   remains a manual check.
 - **`IndieDeck-Portable-…-x64.exe`** — a single-file launcher that does not

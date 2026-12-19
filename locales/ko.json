@@ -1093,6 +1093,9 @@
       }
     },
     "operation": {
+      "usingCache": "캐시 파일 사용 중",
+      "writingFont": "폰트 파일 작성 중…",
+      "fileProgress": "현재 파일 다운로드",
       "openTarget": "이 작업의 게임 열기",
       "installing": "번역기 설치",
       "installingFont": "추천 폰트 설치",
@@ -1106,7 +1109,7 @@
       "step": "{current}/{total}단계",
       "unknownSize": "다운로드 크기 불명",
       "fromCache": "캐시에서 사용",
-      "folderNote": "폴더는 열 수 있지만, 작업이 끝날 때까지 파일을 수정하지 마세요.",
+      "folderNote": "폴더는 열어도 돼요. 파일 수정은 작업이 끝난 뒤에 해 주세요.",
       "busy": "현재 파일 작업이 끝날 때까지 기다려 주세요.",
       "receiptBlocked": "설치 기록이 손상됐거나 지원하지 않는 형식입니다. 관리 파일을 바꾸기 전에 기록을 확인하세요.",
       "reinstallBlocked": "이 구성 요소의 설치 기록이 이미 있어요. Unity 번역기는 일반 설치를 덮어쓰기보다 기존 번역기 관리 카드에서 정리·재설치를 확인해 주세요.",

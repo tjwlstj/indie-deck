@@ -114,6 +114,25 @@ public static class IndieDeckInstallerNative {
  }
 }
 '@
+function Save-IndieDeckWizardImage([IntPtr]$Window, [string]$Path) {
+  $rect = New-Object IndieDeckInstallerNative+RECT
+  [void][IndieDeckInstallerNative]::GetWindowRect($Window,[ref]$rect)
+  $width = $rect.Right - $rect.Left
+  $height = $rect.Bottom - $rect.Top
+  if ($width -le 0 -or $height -le 0 -or $width -gt 4096 -or $height -gt 4096) { throw 'Invalid wizard dimensions.' }
+  $bitmap = [Drawing.Bitmap]::new($width,$height)
+  try {
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+      $hdc = $graphics.GetHdc()
+      try { $captured = [IndieDeckInstallerNative]::PrintWindow($Window,$hdc,2) }
+      finally { $graphics.ReleaseHdc($hdc) }
+    } finally { $graphics.Dispose() }
+    if ($captured) { $bitmap.Save($Path,[Drawing.Imaging.ImageFormat]::Png) }
+    return $captured
+  } finally { $bitmap.Dispose() }
+}
+
 try {
   # Loading as data/resource never executes the installer entry point.
   $taskModule = [IndieDeckInstallerNative]::LoadLibraryEx($taskExe, [IntPtr]::Zero, 0x22)
@@ -206,18 +225,7 @@ try {
     $taskFace = [IndieDeckInstallerNative]::ResolveLocalFont([ref]$taskFont)
     $taskResult.controls += @{ class=$taskClass.ToString(); declaredFace=$taskFont.FaceName; resolvedFace=$taskFace; localFontSelectionVerified=$true; pixelHeight=[Math]::Abs($taskFont.Height); pointSize=[Math]::Round([Math]::Abs($taskFont.Height)*72.0/$taskResult.dpi,2) }
   }
-  $taskRect = New-Object IndieDeckInstallerNative+RECT
-  [void][IndieDeckInstallerNative]::GetWindowRect($taskWindow,[ref]$taskRect)
-  $taskWidth=$taskRect.Right-$taskRect.Left; $taskHeight=$taskRect.Bottom-$taskRect.Top
-  if ($taskWidth -le 0 -or $taskHeight -le 0 -or $taskWidth -gt 4096 -or $taskHeight -gt 4096) { throw 'Invalid wizard dimensions.' }
-  $taskBitmap = [Drawing.Bitmap]::new($taskWidth,$taskHeight)
-  $taskGraphics = [Drawing.Graphics]::FromImage($taskBitmap)
-  try {
-    $taskHdc=$taskGraphics.GetHdc()
-    try { $taskResult.printWindowSucceeded=[IndieDeckInstallerNative]::PrintWindow($taskWindow,$taskHdc,2) }
-    finally { $taskGraphics.ReleaseHdc($taskHdc) }
-    if ($taskResult.printWindowSucceeded) { $taskBitmap.Save((Join-Path $taskEvidence 'wizard.png'),[Drawing.Imaging.ImageFormat]::Png) }
-  } finally { $taskGraphics.Dispose(); $taskBitmap.Dispose() }
+  $taskResult.printWindowSucceeded = Save-IndieDeckWizardImage $taskWindow (Join-Path $taskEvidence 'wizard.png')
   foreach ($taskRequiredClass in @('Button','Static')) {
     $taskMatches = @($taskResult.controls | Where-Object { $_.class -eq $taskRequiredClass -and $_.resolvedFace -eq 'Malgun Gothic' -and [Math]::Abs($_.pointSize-10) -lt 0.6 })
     if ($taskMatches.Count -eq 0) {
@@ -246,6 +254,15 @@ try {
       # LVM_GETITEMCOUNT returns a scalar and takes no cross-process pointer.
       if ([IndieDeckInstallerNative]::SendMessageTimeout($taskList,0x1004,[IntPtr]::Zero,[IntPtr]::Zero,2,500,[ref]$taskRows) -ne [IntPtr]::Zero) {
         $taskResult.maxVisibleDetailRows=[Math]::Max($taskResult.maxVisibleDetailRows,$taskRows.ToInt32())
+        # Capture the live page once. The control checks remain authoritative if capture fails.
+        if ($taskRows.ToInt32() -ge 3 -and -not $taskResult.ContainsKey('progressPrintWindowSucceeded')) {
+          try {
+            $taskResult.progressPrintWindowSucceeded = Save-IndieDeckWizardImage $taskWindow (Join-Path $taskEvidence 'progress.png')
+          } catch {
+            $taskResult.progressPrintWindowSucceeded = $false
+            $taskResult.progressCaptureError = $_.Exception.Message
+          }
+        }
       }
     }
     if ($taskResult.sawProgressBar -and [IndieDeckInstallerNative]::IsWindowEnabled($taskNext) -and

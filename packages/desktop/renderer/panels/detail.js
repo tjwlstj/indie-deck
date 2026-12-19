@@ -25,8 +25,11 @@ import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey }
 const fontChoices = new Map();
 
 function operationText(operation) {
-  if (operation.descriptionKey) return t(operation.descriptionKey, operation.descriptionParams, operation.description ?? operation.phase);
-  return t(`ui.operation.phase.${operation.phase}`, operation.descriptionParams, operation.description ?? operation.phase);
+  if (operation.phase === 'download' && operation.fromCache) return t('ui.operation.usingCache', undefined, 'Using cached file');
+  if (operation.phase === 'extract' && (operation.kind === 'install-font' || operation.descriptionKey === 'core.step.copy-font')) {
+    return t('ui.operation.writingFont', undefined, 'Writing font files…');
+  }
+  return t(`ui.operation.phase.${operation.phase}`, undefined, operation.description ?? operation.phase);
 }
 
 function terminalText(operation) {
@@ -73,8 +76,40 @@ function formatBytes(value) {
   const bytes = Number(value ?? 0);
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
+}
+
+// Only the current asset has a byte denominator. Backups, verification and
+// the post-install refresh have no measurable fraction of the whole job.
+function operationDisplay(operation) {
+  const { phase, received, total, fromCache, stepIndex, stepCount } = operation;
+  const transfer = phase === 'download' || phase === 'verify';
+  const numbered = !['queued', 'redetect', 'audit'].includes(phase) && Number.isSafeInteger(stepIndex) &&
+    Number.isSafeInteger(stepCount) && stepIndex > 0 && stepIndex <= stepCount;
+  const step = numbered ? t('ui.operation.step', { current: stepIndex, total: stepCount }, 'Step {current}/{total}') : '';
+  const bytes = Number.isSafeInteger(received) && received >= 0 ? received : null;
+  const known = Number.isSafeInteger(total) && total > 0 && bytes !== null && bytes <= total;
+  const percent = phase === 'download' && !fromCache && known ? bytes / total * 100 : null;
+  let amount = '';
+  if (transfer && fromCache) amount = [bytes ? formatBytes(bytes) : '', t('ui.operation.fromCache', undefined, 'from cache')].filter(Boolean).join(' · ');
+  else if (phase === 'download') {
+    amount = known ? `${formatBytes(bytes)} / ${formatBytes(total)}` :
+      [bytes ? formatBytes(bytes) : '', t('ui.operation.unknownSize', undefined, 'Size unknown')].filter(Boolean).join(' · ');
+  } else if (phase === 'verify' && bytes) amount = formatBytes(bytes);
+
+  // Optional fields from an earlier step can remain in a reduced snapshot.
+  // Never show an old asset during backup or an old plan during the final scan.
+  let item = '';
+  if (transfer) item = operation.assetId || operation.descriptionParams?.asset || '';
+  else if (numbered && operation.descriptionKey) item = t(operation.descriptionKey, operation.descriptionParams, operation.description);
+  else if (operation.kind === 'uninstall' && phase === 'backup') item = operation.description;
+  return { step, percent, amount, item: item || '' };
+}
+
+function updateLabel(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+  node.hidden = !text;
 }
 
 export function updateOperationProgress(card, operation) {
@@ -82,37 +117,18 @@ export function updateOperationProgress(card, operation) {
   const bar = card.querySelector('.operation-progress');
   if (!bar) return;
   const label = operationText(operation);
-  const phase = card.querySelector('.operation-phase');
-  if (phase.textContent !== label) phase.textContent = label;
-  if (Number(operation.total) > 0) {
-    bar.value = Math.max(0, Math.min(100, (Number(operation.received ?? 0) / Number(operation.total)) * 100));
-  } else {
-    bar.removeAttribute('value');
-  }
-  bar.setAttribute('aria-label', label);
-
-  const meta = [];
-  if (Number(operation.stepCount) > 0) {
-    meta.push(
-      t(
-        'ui.operation.step',
-        {
-          current: Math.max(1, Math.min(Number(operation.stepIndex ?? 1), Number(operation.stepCount))),
-          total: operation.stepCount,
-        },
-        'Step {current}/{total}',
-      ),
-    );
-  }
-  if (Number(operation.total) > 0) {
-    meta.push(`${formatBytes(operation.received)} / ${formatBytes(operation.total)}`);
-  } else if (operation.phase === 'download') {
-    meta.push(t('ui.operation.unknownSize', undefined, 'download size unknown'));
-  }
-  if (operation.fromCache) meta.push(t('ui.operation.fromCache', undefined, 'from cache'));
-  const info = card.querySelector('.operation-meta');
-  info.hidden = !meta.length;
-  info.textContent = meta.join(' · ');
+  const { step, percent, amount, item } = operationDisplay(operation);
+  card.dataset.phase = operation.phase;
+  updateLabel(card.querySelector('.operation-phase'), label);
+  updateLabel(card.querySelector('.operation-step'), step);
+  updateLabel(card.querySelector('.operation-percent'), percent === null ? '' : `${Math.floor(percent)}%`);
+  if (percent === null) bar.removeAttribute('value');
+  else bar.value = percent;
+  bar.setAttribute('aria-label', percent === null ? label : t('ui.operation.fileProgress', undefined, 'Current file download'));
+  const asset = card.querySelector('.operation-item');
+  updateLabel(asset, item); asset.title = item;
+  updateLabel(card.querySelector('.operation-amount'), amount);
+  card.querySelector('.operation-meta').hidden = !item && !amount;
 }
 
 /** State-derived card: it survives detail re-renders, view switches and reload. */
@@ -121,8 +137,7 @@ export function operationCard(operation, context, onInstall) {
   const tone = outcome ? outcomeTone(outcome) : 'active';
   const card = el('section', `operation-card ${tone}`);
   card.dataset.requestId = operation.requestId;
-  card.setAttribute('role', 'status');
-  card.setAttribute('aria-live', 'polite');
+  card.setAttribute('role', outcome ? 'status' : 'group');
 
   const head = el('div', 'operation-head');
   head.append(
@@ -140,15 +155,22 @@ export function operationCard(operation, context, onInstall) {
           ? t('ui.operation.installingFont', undefined, 'Installing recommended font')
           : t('ui.operation.installing', undefined, 'Installing translator'),
     ),
-    el('span', 'operation-phase', terminalText(operation)),
   );
   card.append(head);
 
-  if (!outcome) {
+  const phase = el('span', 'operation-phase', terminalText(operation));
+  if (outcome) head.append(phase);
+  else {
+    head.append(el('span', 'operation-step'));
+    const stage = el('div', 'operation-stage');
+    phase.setAttribute('role', 'status');
+    stage.append(phase, el('strong', 'operation-percent'));
     const bar = document.createElement('progress');
     bar.className = 'operation-progress';
     bar.max = 100;
-    card.append(bar, el('div', 'operation-meta'));
+    const meta = el('div', 'operation-meta');
+    meta.append(el('span', 'operation-item'), el('span', 'operation-amount'));
+    card.append(stage, bar, meta);
     updateOperationProgress(card, operation);
     card.append(el('div', 'operation-folder-note', t('ui.operation.folderNote', undefined, 'Folder view stays available; avoid editing files until this task finishes.')));
   }
@@ -209,7 +231,7 @@ export function operationCard(operation, context, onInstall) {
   openLog.setAttribute('aria-haspopup', 'dialog');
   openLog.setAttribute('aria-controls', 'installationLogDialog');
   openLog.addEventListener('click', () => window.dispatchEvent(new Event('indiedeck:open-installation-log')));
-  card.append(openLog);
+  (outcome ? card : head).append(openLog);
 
   if (outcome) {
     const actions = el('div', 'operation-terminal-actions');

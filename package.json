@@ -1,6 +1,6 @@
 {
   "name": "indie-deck",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "private": true,
   "description": "Unified launcher for Unity and other indie games: engine classification, per-engine translator auto-install with version compatibility management, and mod management.",
   "author": "tjwlstj",
@@ -40,7 +40,7 @@
     "release:assets": "node scripts/check-release-assets.mjs"
   },
   "dependencies": {
-    "@indiedeck/core": "0.1.29",
+    "@indiedeck/core": "0.1.30",
     "electron-updater": "6.8.9"
   },
   "overrides": {
@@ -52,6 +52,9 @@
       "tinyglobby": "file:./scripts/node-gyp-build-files"
     },
     "minimatch@>=7.0.0 <11.0.8": "11.0.10",
+    "semver@>=5 <5.7.3": "5.7.3",
+    "semver@>=6 <6.3.2": "6.3.2",
+    "semver@>=7 <7.8.6": "7.8.6",
     "tar@>=7 <8.0.2": "8.1.2"
   },
   "devDependencies": {

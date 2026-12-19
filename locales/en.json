@@ -1093,6 +1093,9 @@
       }
     },
     "operation": {
+      "usingCache": "Using cached file",
+      "writingFont": "Writing font files…",
+      "fileProgress": "Current file download",
       "openTarget": "Open the game for this task",
       "installing": "Installing translator",
       "installingFont": "Installing recommended font",
@@ -1106,7 +1109,7 @@
       "step": "Step {current}/{total}",
       "unknownSize": "download size unknown",
       "fromCache": "from cache",
-      "folderNote": "Folder view stays available; avoid editing files until this task finishes.",
+      "folderNote": "You can open the folder. Wait until the task ends to edit files.",
       "busy": "Wait for the current file operation to finish.",
       "receiptBlocked": "An install record is damaged or unsupported. Review it before changing managed files.",
       "reinstallBlocked": "This component already has an install record. For a Unity translator, review the existing-translator maintenance card instead of running a normal install over it.",

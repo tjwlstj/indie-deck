@@ -38,6 +38,17 @@ test('NSIS customization applies native DPI/font policy after language setup and
   assert.match(include,/!macro customInit[\s\S]*ReadRegStr \$R0 HKCU[\s\S]*StrCpy \$INSTDIR "\$R0"/);
 });
 
+test('NSIS artwork is reproducible and stages use the interactive installation hooks', () => {
+  const art = spawnSync(process.execPath, ['scripts/generate-installer-art.mjs', '--check'],
+    { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  assert.equal(art.status, 0, art.stderr);
+  const include = fs.readFileSync(new URL('../../../build/installer.nsh', import.meta.url), 'utf8');
+  assert.match(include, /Function indieDeckShowInstallLocation\s+Call indieDeckBuildStages/);
+  assert.match(include, /!insertmacro _CHECK_APP_RUNNING\s+\$\{IfNot\} \$\{Silent\}\s+Call indieDeckInstalling/);
+  assert.match(include, /!macro customInstall\s+\$\{IfNot\} \$\{Silent\}\s+SetDetailsPrint both\s+Call indieDeckInstalled/);
+  assert.doesNotMatch(include, /^\s*Sleep\s/m);
+});
+
 test('interactive progress restores stock file details while retaining the pinned process checks and directory validation', () => {
   const root = new URL('../../../', import.meta.url);
   const read = (relative: string) => fs.readFileSync(new URL(relative, root), 'utf8');

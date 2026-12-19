@@ -9,6 +9,8 @@ dist/
 build/*
 !build/icon.svg
 !build/installer.nsh
+!build/installerHeader.bmp
+!build/installerSidebar.bmp
 out/
 release/
 release-*/
