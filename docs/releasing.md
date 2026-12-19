@@ -1,16 +1,19 @@
 # Releasing IndieDeck
 
-The release is produced by GitHub Actions from an annotated `vX.Y.Z` tag. The
-workflow builds on Windows, verifies the packaged application, creates checksums
-and publishes a GitHub Release only after every gate passes. A draft is used
-while assets are attached, so the updater cannot observe a partial release.
+**Merging a new stable launcher version into `main` can publish it.** Prepare
+the version and release notes together. Once CI passes on that push, Actions
+can create the annotated tag and publish the tested Windows files as the latest
+stable GitHub Release. An ordinary push that keeps the published version runs
+CI and skips publication.
 
 For the Korean operator guide, including failed run diagnosis and public asset
 verification, see [릴리즈 운영 가이드](release-operations.ko.md).
 
 ## 1. Prepare the version
 
-Use Node 22.12 or newer. Update the launcher version in these four manifests.
+Use Node 22.12 or newer and authenticate the GitHub CLI (`gh`) for read access
+to `tjwlstj/indie-deck`. Choose the next stable `X.Y.Z` explicitly and set it in
+all four launcher manifests.
 
 - `package.json`
 - `packages/core/package.json`
@@ -21,51 +24,96 @@ The browser companion is independently versioned. When its version changes,
 keep its Chromium and Firefox manifests in `extensions/browser-companion/`
 in sync with each other.
 
-Keep every `@indiedeck/core` workspace dependency at that exact version, update
-`CHANGELOG.md`, then refresh the lockfile with `npm install`. Confirm the release
-metadata before committing.
+Pin each workspace dependency on `@indiedeck/core` to the same version and
+update the corresponding entries in `package-lock.json`. Make
+`## [X.Y.Z] - YYYY-MM-DD` the newest numbered section in
+[CHANGELOG.md](../CHANGELOG.md), directly below `## [Unreleased]`. Include the
+release notes as a list with at least one nonempty bullet. Keep exactly one
+section for the new version. Check the candidate in a clean checkout.
 
 ```powershell
 $version = node -p "require('./package.json').version"
 $tag = "v$version"
 npm run release:check -- $tag
+npm run release:plan
+npm ci
+npm audit --audit-level=moderate
 npm run verify
+git diff --check
+```
+
+[`release:plan`](../scripts/release-gate.mjs) reads release metadata via `gh`
+and refs via `git ls-remote`. The preview uses remote `main` as its candidate
+SHA, even on a local branch. It makes no tag, draft or release. Review the
+result before merging. CI checks the actual pushed SHA again.
+
+| Result | Meaning |
+| --- | --- |
+| `create` | The candidate is new and needs an annotated tag. |
+| `reuse` | A matching annotated tag already points to the current tip of `main`. |
+| `published` | The version is already the latest stable release. Publication will be skipped. |
+
+For a Windows rehearsal, also run the desktop and packaging checks.
+
+```powershell
 npm run desktop:flow
 npm run desktop:history
-npm audit --audit-level=moderate
+npm run desktop:keys
 npm run dist:win
 npm run package:check
-git diff --check
 ```
 
 `npm run dist:win` creates the unpacked application, NSIS installer, portable
 executable, blockmap and `latest.yml` under the ignored `release/` directory.
-Local output is evidence only; the public assets always come from the clean
-GitHub Actions checkout.
+The public files come from the Windows CI build.
 
 For an unpacked development preview, use `npm run pack:win` and inspect its
 runtime with `node scripts/check-package.mjs release/win-unpacked/resources/app.asar --runtime-only`.
-This opt-in check verifies runtime entries and the version only; it is not a
-substitute for the full distribution/updater gate above.
+This opt-in check covers runtime entries and the version only. The full
+distribution and updater checks still run in CI.
 
-## 2. Tag the verified commit
+## 2. Follow the CI run
 
-Push the release commit to `main` and wait for the entire `CI` workflow to pass.
-Tag that exact green commit; never tag an unverified working tree:
+[CI](../.github/workflows/ci.yml) runs on pushes to `main`, pushes matching
+`v*`, pull requests and the weekly schedule. Use the run for the **push to
+main** to track normal publication. A successful PR run alone cannot publish.
+Forks, scheduled runs, forced pushes and ref deletions cannot publish either.
 
 ```powershell
-$version = node -p "require('./package.json').version"
-$tag = "v$version"
-git tag -a $tag <green-commit-sha> -m "IndieDeck $tag"
-git push origin $tag
+gh run list --repo tjwlstj/indie-deck --workflow ci.yml --branch main --event push --limit 5
+$runId = Read-Host 'CI run ID'
+npm run release:doctor -- $runId
 ```
 
-The tag must match a stable package version exactly. The release workflow
-rejects lightweight tags, commits outside `origin/main`, version/lockfile
-mismatches, and any exact-tag failure across Windows/Linux on Node 22/24 before
-packaging.
+For `npm run release:doctor -- <runid>`, enter the numeric run ID or paste
+the Actions run URL. Match the SHA to the actual commit on `main`. Append
+`--attempt 1` or another attempt number to inspect an earlier failure.
+
+The `candidate` job validates release metadata before starting the build
+matrix. It also checks release eligibility on trusted pushes.
+
+| Environment | Required checks |
+| --- | --- |
+| Linux and Windows, Node 22 and 24 | Clean install, build, tests, offline registry validation and Electron startup |
+| Linux, Node 24 | Dependency audit at moderate severity and a real Chromium browser companion test |
+| Windows, Node 24 | Native module tests, Korean and English desktop flows including `desktop:keys`, comparison history and a single Windows distribution build |
+
+The Windows job checks the packaged runtime and updater metadata, the
+installer wizard, gaming startup, saved comparisons and security checks in
+the packaged app, unpacked and portable launches, and an isolated NSIS
+install, launch and uninstall. It verifies checksums for the
+same files that will be published. The separate `registry-freshness` job
+compares pinned components with upstream releases for information only.
+An upstream release does not block publication.
 
 ## 3. What the workflow publishes
+
+For an eligible candidate, once the required build matrix passes, CI calls
+[release.yml](../.github/workflows/release.yml) through GitHub's
+[reusable workflow mechanism](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows).
+The separate `publish` job has write access. It downloads the
+`windows-release-<SHA>` artifact from that run and verifies these five files
+again with `release:assets` without rebuilding.
 
 - `IndieDeck-Setup-X.Y.Z-x64.exe` — per-user NSIS installer and updater target
 - `IndieDeck-Setup-X.Y.Z-x64.exe.blockmap` — differential-update metadata
@@ -73,21 +121,35 @@ packaging.
 - `latest.yml` — installed-build update metadata
 - `SHA256SUMS.txt` — checksums for all four files above
 
-Before publication `npm run package:check` opens the packaged ASAR to assert
-that the desktop entry point, renderer, core runtime, updater, registry and
-locale data are present. It also verifies `app-update.yml`, `latest.yml` and the
-exact installer/portable filenames. The checklist for checking the staged files
-and the downloaded public release is in the [operations guide](release-operations.ko.md).
-The workflow then smoke-tests the unpacked application and portable wrapper, silently installs NSIS, boots that installed
-copy, runs its uninstaller, and requires rendered screenshots, zero exit codes
-and complete removal of the isolated install directory.
+The job checks that the tested SHA is still the tip of remote `main`. For a
+new, unpublished stable version matching the newest changelog section, it
+creates or reuses the [annotated tag](https://docs.github.com/en/rest/git/tags)
+`vX.Y.Z` and uploads all five files to a draft. It compares the names, sizes
+and [SHA-256 digests reported by GitHub](https://docs.github.com/en/rest/releases/assets)
+with the verified files. It rechecks the SHA, tag and draft identity before
+[publishing the draft as latest](https://docs.github.com/en/rest/releases/releases).
+It then reads the latest release and verifies its identity and five assets.
+Publication continues in the same run. A tag push made with the repository's
+[`GITHUB_TOKEN` does not trigger another push workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
 
-If a run fails after its draft was created, inspect the draft and failed job,
-delete only that unpublished draft in the GitHub UI, and rerun the tag workflow.
-If workflow logic itself must be fixed before the first publication, land and
-verify that fix on `main`; an unpublished tag with no Release may then be
-recreated at the new green commit. Do not move or reuse a tag after its Release
-has become public; fix forward with a new patch version.
+## 4. Recover interrupted publication
+
+- If `main` moved, inspect the CI run for its new tip. Do not publish artifacts
+  from a superseded SHA.
+- If a draft or prerelease already exists for the version, publication stops. Check its tag,
+  SHA, assets and the failed run. Resolve the unpublished draft conflict with
+  the release owner before retrying. Retrying alone cannot clear a conflict.
+- A separately pushed `vX.Y.Z` tag is a recovery path. It must be annotated,
+  match the launcher version and point to the **current** remote `main` SHA.
+  The tag push must pass the same CI checks. A lightweight tag or a tag on an
+  older ancestor cannot publish.
+- If the final check of the latest release fails, inspect the public release
+  before retrying. The publish step may already have succeeded.
+- For an already public version, keep the tag and release intact. Ship fixes
+  under a new patch version.
+
+Use the [public asset checklist](release-operations.ko.md#공개-파일-검증)
+to check the downloaded files against `SHA256SUMS.txt` and `latest.yml`.
 
 ## Signing status
 

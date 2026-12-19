@@ -1,6 +1,6 @@
 {
   "name": "indie-deck",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "private": true,
   "description": "Unified launcher for Unity and other indie games: engine classification, per-engine translator auto-install with version compatibility management, and mod management.",
   "author": "tjwlstj",
@@ -32,15 +32,17 @@
     "desktop": "npm run build && electron packages/desktop",
     "desktop:flow": "npm run build && node scripts/check-desktop-flow.mjs ko && node scripts/check-desktop-flow.mjs en",
     "desktop:history": "npm run build && node scripts/check-comparison-history.mjs ko && node scripts/check-comparison-history.mjs en",
+    "desktop:keys": "npm run build && node --experimental-strip-types scripts/check-desktop-keys.mjs --all",
     "pack:win": "npm run build && electron-builder --win dir --x64",
     "dist:win": "npm run verify && electron-builder --win nsis portable --x64 --publish never",
     "package:check": "node scripts/check-package.mjs",
     "release:check": "node scripts/check-release.mjs",
+    "release:plan": "node scripts/release-gate.mjs plan",
     "release:doctor": "node scripts/release-doctor.mjs",
     "release:assets": "node scripts/check-release-assets.mjs"
   },
   "dependencies": {
-    "@indiedeck/core": "0.1.30",
+    "@indiedeck/core": "0.1.31",
     "electron-updater": "6.8.9"
   },
   "overrides": {

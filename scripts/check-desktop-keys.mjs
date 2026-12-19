@@ -1,4 +1,5 @@
-// Run with node --experimental-strip-types after building. Test DPAPI, the real
+// Run with node --experimental-strip-types scripts/check-desktop-keys.mjs --all
+// after building to check both Korean and English. Test DPAPI, the real
 // preload and the renderer, with synthetic INIs only. No provider requests.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,11 +14,10 @@ const ini = 'BepInEx/config/AutoTranslatorConfig.ini';
 const synthetic = 'synthetic-only-game-A:fx';
 const base = '[Service]\nEndpoint=GoogleTranslate\nFallbackEndpoint=\n[General]\nLanguage=ko\nFromLanguage=ja\n';
 const original = base.replace('GoogleTranslate', 'DeepLTranslateLegitimate') + '[DeepLLegitimate]\nApiKey=' + synthetic + '\nFree=True\n';
-const locale = process.env.INDIEDECK_KEY_TEST_LOCALE || 'ko';
-assert.ok(['en','ko'].includes(locale));
 assert.equal(process.platform, 'win32');
 
-async function run() {
+async function run(locale) {
+  assert.ok(['en', 'ko'].includes(locale));
   const { loadRegistry, saveConfig, refreshLibrary } = await import('../packages/core/dist/index.js');
   const { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame } = await import('../packages/core/test/fixtures.ts');
   const root = fixtureRoot(), dataDir = path.join(root, 'data');
@@ -43,9 +43,11 @@ async function run() {
       name: 'indiedeck-keys-smoke', version, main: fileURLToPath(import.meta.url),
     }));
     const child = spawnSync(createRequire(import.meta.url)('electron'), [testApp], {
-      env: { ...process.env, INDIEDECK_HOME: dataDir, INDIEDECK_DISABLE_UPDATES: '1', INDIEDECK_SMOKE: '' },
+      env: { ...process.env, INDIEDECK_HOME: dataDir, INDIEDECK_KEY_TEST_LOCALE: locale,
+        INDIEDECK_DISABLE_UPDATES: '1', INDIEDECK_SMOKE: '' },
       encoding: 'utf8', windowsHide: true, timeout: 90000,
     });
+    if (child.error) throw child.error;
     if (child.status !== 0 || !child.stdout.includes('[keys] passed')) {
       throw new Error((child.stderr + child.stdout).slice(-1400));
     }
@@ -53,12 +55,12 @@ async function run() {
     assert.ok(fs.readFileSync(path.join(root, 'games/Aster', ini), 'utf8') === original);
     assert.ok(fs.readFileSync(path.join(root, 'games/Birch', ini), 'utf8').includes('ApiKey=' + synthetic));
     assert.ok(!fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8').includes(synthetic));
-    console.log('[keys] ' + locale + ' encrypted storage, review, cancellation, apply, layout and removal passed');
   } finally { cleanupFixtures(); }
 }
 
 async function check(electron) {
   const { app, dialog, safeStorage } = electron;
+  const locale = process.env.INDIEDECK_KEY_TEST_LOCALE;
   const data = process.env.INDIEDECK_HOME;
   const root = path.dirname(data);
   assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
@@ -103,6 +105,7 @@ async function check(electron) {
   };
   win.setSize(1260, 800);
   await wait("document.querySelectorAll('#gameList .game').length===2");
+  assert.equal(await run('return document.documentElement.lang'), locale);
   await run("document.querySelectorAll('#gameList .game')[0].click()");
   await wait("!!$('.deepl-import')");
   await run("$('.deepl-game').open=true;$('.deepl-import').open=true;$('#deeplImportName').value='Aster API'");
@@ -137,12 +140,34 @@ async function check(electron) {
   await wait("$('#detail .comparison-row[data-option-id=\"xunity.endpoint\"] .comparison-current')?.textContent==='DeepL API'");
   await run("$('#detail .maintenance-option-comparison').scrollIntoView({block:'start'})");
   await capture('comparison');
+  // Applying the key rebuilt the panels. Expand the new controls and both
+  // folded option groups before measuring so hidden 0 x 0 boxes cannot pass.
+  await run(`
+    for (const panel of document.querySelectorAll('#detail .maintenance-option-comparison details, #detail .deepl-game, #detail .deepl-import')) {
+      panel.open = true;
+    }
+  `);
+  await wait("!!$('#detail .deepl-game[open] .deepl-apply')");
   for (const width of [1260, 1024]) {
     win.setSize(width, 780);
     await pause(250);
-    assert.ok(await run("return [...document.querySelectorAll('#detail .comparison-table-wrap,.deepl-game,#detail .maintenance-option-comparison')].every(n=>n.scrollWidth<=n.clientWidth+1)"));
+    const problems = await run(`
+      const issues = [];
+      for (const selector of ['.maintenance-option-comparison', '.maintenance-option-comparison > .comparison-table-wrap',
+        '.comparison-matching[open] .comparison-table-wrap', '.comparison-technical[open]:not(.comparison-matching) .comparison-table-wrap',
+        '.deepl-game[open]', '.deepl-picker', '.deepl-import[open]']) {
+        const nodes = document.querySelectorAll('#detail ' + selector);
+        if (!nodes.length) issues.push(selector + ' missing');
+        for (const n of nodes) {
+          if (!n.clientWidth || !n.clientHeight || n.scrollWidth > n.clientWidth + 1) {
+            issues.push(selector + ' scroll=' + n.scrollWidth + ' client=' + n.clientWidth + 'x' + n.clientHeight);
+          }
+        }
+      }
+      return issues;
+    `);
+    assert.deepEqual(problems, [], locale + ' layout at ' + width + 'px: ' + problems.join(', '));
   }
-  await run("$('.deepl-game').open=true");
   await click('.deepl-manage');
   await click('.deepl-default-action');
   await wait("$('.deepl-default')?.parentElement.querySelector('strong').textContent==='Birch API'");
@@ -159,4 +184,12 @@ if (process.versions.electron) {
     console.error(error);
     electron.app.exit(1);
   });
-} else await run();
+} else {
+  const locales = process.argv.includes('--all') ? ['ko', 'en'] : [process.env.INDIEDECK_KEY_TEST_LOCALE || 'ko'];
+  for (const locale of locales) {
+    const started = performance.now();
+    await run(locale);
+    console.log('[keys] ' + locale + ' encrypted storage, review, cancellation, apply, layout and removal passed (' +
+      ((performance.now() - started) / 1000).toFixed(2) + 's)');
+  }
+}

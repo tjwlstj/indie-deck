@@ -3,14 +3,42 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   schedule:
     # Weekly: catches upstream releases that make the pinned registry stale.
     - cron: '0 6 * * 1'
 
+permissions:
+  contents: read
+
 jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.x'
+      - run: npm run release:check
+      - name: Check eligibility against published releases
+        id: plan
+        if: >-
+          github.repository == 'tjwlstj/indie-deck' && github.event_name == 'push' &&
+          !github.event.deleted && !github.event.forced
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-gate.mjs candidate
+
   build:
+    needs: candidate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -27,12 +55,9 @@ jobs:
       - name: Audit development and runtime dependencies
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24.x'
         run: npm audit --audit-level=moderate
-      - run: npm run build
-      - run: npm test
+      - run: npm run verify
         env:
           INDIEDECK_NATIVE_REBUILD_CI: ${{ runner.os == 'Windows' && matrix.node == '24.x' && '1' || '0' }}
-      - name: Registry self-check
-        run: node packages/cli/dist/index.js registry check
 
       # Keep Chromium's production sandbox enabled in hosted Linux runners.
       # Electron ships this helper without the privileged ownership/mode that
@@ -70,11 +95,6 @@ jobs:
         if: runner.os == 'Windows' && matrix.node == '24.x'
         run: node scripts/build-ci-win.mjs
 
-      - name: Create and verify release checksums
-        if: runner.os == 'Windows' && matrix.node == '24.x'
-        shell: pwsh
-        run: ./scripts/prepare-release-assets.ps1
-
       - name: Inspect installer wizard readability
         if: runner.os == 'Windows' && matrix.node == '24.x'
         env:
@@ -96,9 +116,9 @@ jobs:
           INDIEDECK_GAMING_STARTUP_CI: '1'
         run: node scripts/check-gaming-startup.mjs
 
-      - name: Verify unpacked runtime hashes
+      - name: Assert packaged runtime and updater metadata
         if: runner.os == 'Windows' && matrix.node == '24.x'
-        run: node scripts/check-package.mjs --runtime-only
+        run: npm run package:check
 
       - name: Offline Korean and English desktop flows
         if: runner.os == 'Windows' && matrix.node == '24.x'
@@ -137,6 +157,46 @@ jobs:
       - name: Comparison history across app restarts
         if: runner.os == 'Windows' && matrix.node == '24.x'
         run: npm run desktop:history
+
+      - name: Windows DeepL vault and comparison layout in Korean and English
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: npm run desktop:keys
+
+      - name: Persisted comparison in packaged application
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: node scripts/check-comparison-history.mjs ko --packaged
+
+      - name: Security gates in packaged application
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: node scripts/check-security-flow.mjs ko --packaged
+
+      - name: Smoke test portable executable
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: node scripts/check-portable-startup.mjs
+
+      - name: Smoke test installer lifecycle
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: ./scripts/check-installer-lifecycle.ps1
+
+      - name: Create and verify release checksums
+        if: runner.os == 'Windows' && matrix.node == '24.x'
+        run: ./scripts/prepare-release-assets.ps1
+
+      - name: Stage the tested Windows files for this commit
+        if: runner.os == 'Windows' && matrix.node == '24.x' && needs.candidate.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release-${{ github.sha }}
+          path: |
+            release/IndieDeck-Setup-*-x64.exe
+            release/IndieDeck-Setup-*-x64.exe.blockmap
+            release/IndieDeck-Portable-*-x64.exe
+            release/latest.yml
+            release/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
       - name: Install Chromium system libraries and Korean fonts
         if: runner.os == 'Linux' && matrix.node == '24.x'
@@ -202,3 +262,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node packages/cli/dist/index.js registry check --online
+
+  release:
+    needs: [candidate, build, registry-freshness]
+    if: >-
+      success() && github.repository == 'tjwlstj/indie-deck' &&
+      github.event_name == 'push' && !github.event.deleted && !github.event.forced &&
+      needs.candidate.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.candidate.outputs.tag }}
