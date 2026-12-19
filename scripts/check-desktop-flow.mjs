@@ -152,6 +152,9 @@ try {
   const electron = createRequire(import.meta.url)('electron');
   const child = spawn(electron, [appDir], {
     cwd: path.resolve('.'), windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'],
+    // A hidden window can stop producing frames. Fail this disposable run
+    // instead of leaving the release job waiting indefinitely.
+    timeout: 6 * 60_000,
     env: { ...process.env, INDIEDECK_HOME: dataDir, INDIEDECK_SMOKE: '1', INDIEDECK_SMOKE_FLOW: '1',
       INDIEDECK_SMOKE_ARCHIVE: archive, INDIEDECK_SMOKE_VERSION: version,
       INDIEDECK_SMOKE_FONT_ARCHIVE: fontArchive, INDIEDECK_SMOKE_FONT_ASSET: registry.fonts.source.asset,
@@ -193,7 +196,7 @@ try {
   if (smokeOutput.includes('[renderer:error]')) throw new Error('A renderer exception occurred during the desktop flow.');
   const requiredSmokeMarkers = [
     '[smoke] rendered 3 game rows', '[smoke] exact-file confirmation',
-    '[smoke] font opt-out', '[smoke] RPG Maker', '[smoke] ZIP → explicit product/edition grouping',
+    '[smoke] font opt-out', '[smoke] existing external TMP atlas', '[smoke] RPG Maker', '[smoke] ZIP → explicit product/edition grouping',
     '[smoke] launcher update mock flow',
     '[smoke] quick results',
     '[smoke] offline Steam artwork search',

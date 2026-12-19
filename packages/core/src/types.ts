@@ -342,6 +342,8 @@ export interface TranslatorPlan {
   tag: string;
   loader?: { loaderId: string; name: string; version: string; channel: Channel; alreadyInstalled: boolean };
   fontBundle?: { id: string; file: string; confidence: Confidence; note?: string };
+  /** Existing TMP file to leave untouched. Detection by name never authorizes linking it. */
+  preservedFontFile?: string;
   score: number;
   viable: boolean;
   findings: PlanFinding[];

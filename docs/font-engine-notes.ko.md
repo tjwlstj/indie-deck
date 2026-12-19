@@ -8,6 +8,12 @@
 2. **설정** — 설치된 XUnity의 설정에서 TMP 폴백이 비어 있는지, 추천 번들을 지정했는지, 다른 값을 쓰는지 확인한다. 전체 TMP 글꼴을 바꾸는 옵션도 따로 확인한다. 사용자 지정 값은 시스템 글꼴 이름이나 게임 리소스일 수도 있다. 진단은 그 값을 경로로 열지 않는다. [XUnity의 폰트 설정 안내](https://github.com/bbepis/XUnity.AutoTranslator/blob/master/README.md#font-overriding)와 [폰트 로딩 코드](https://github.com/bbepis/XUnity.AutoTranslator/blob/master/src/XUnity.AutoTranslator.Plugin.Core/Fonts/FontHelper.cs)를 참고한다.
 3. **실행 기록** — 설치된 XUnity가 BepInEx용 한 종류이며 해당 설정과 일치할 때 [BepInEx의 로그](https://docs.bepinex.dev/master/articles/dev_guide/plugin_tutorial/3_logging.html) 중 게임 폴더의 BepInEx/LogOutput.log만 확인한다. 가장 최근 실행 구간에서 현재 폴백 이름과 일치하는 XUnity 메시지를 찾는다. [폴백 추가 결과](https://github.com/bbepis/XUnity.AutoTranslator/blob/master/src/XUnity.AutoTranslator.Plugin.Core/AutoTranslationPlugin.cs)와 [실패 후 재시도](https://github.com/bbepis/XUnity.AutoTranslator/blob/master/src/XUnity.AutoTranslator.Plugin.Core/Fonts/FontCache.cs)를 구분한다. 중간 경고 후 최종 성공이 기록되면 성공으로 표시한다.
 
+### 번역기만 제거한 뒤 다시 설치할 때
+
+게임 폴더에 추천 번들과 같은 이름의 일반 파일이 남아 있으면 번역기 선택지에 **기존 TMP 폰트 유지**가 표시된다. 이때 폰트 다운로드와 복사를 건너뛰고, 기존 INI는 유지한다. 새 번역기의 설치 기록에 기존 폰트와 INI를 다시 등록하지 않는다. 파일 이름만으로 폴백을 연결하지 않는다.
+
+BepInEx와 MelonLoader는 다른 INI를 사용할 수 있다. 새 로더의 설정이 비어 있다면 설치 후 **폰트 관리**에서 연결 상태를 확인한다. 다른 로더에서 설치한 폰트가 기존 기록과 일치하고 현재 설정을 안전하게 편집할 수 있으면 **기존 폰트 연결 검토**로 변경안을 열어 미리 본 후 저장한다. 직접 추가한 파일은 출처와 버전을 확인한 뒤 연결한다. 링크된 경로나 손상된 설치 기록은 계속 보호한다.
+
 ### 결과가 헷갈릴 때
 
 | 관찰한 내용 | 해석 |

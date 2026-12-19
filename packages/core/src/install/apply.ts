@@ -131,6 +131,13 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
   }
   const log = options.logger ?? silentLogger;
   const gameRoot = plan.gamePath;
+  const preserved = plan.preservedFontFile;
+  const configDest = plan.steps.find(step => step.action === 'config')?.dest;
+  if (preserved && (plan.translatorId !== 'xunity-autotranslator' || plan.purpose === 'font' ||
+      plan.fontBundle || plan.steps.some(step => step.action === 'copy') || !configDest ||
+      plan.config['Behaviour']?.['FallbackFontTextMeshPro'] !== undefined)) {
+    throw new Error('An existing TMP font must not be copied or selected by a translator install.');
+  }
   const toolsDir = options.toolsDir ?? defaultToolsDir();
   const stepCount = plan.steps.length + 2; // preflight + plan steps + receipt
   const result: ApplyResult = {
@@ -335,7 +342,11 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           }
 
           const relDest = step.dest && step.dest !== '.' ? step.dest : '.';
-          const entries = await tx.extract(lastDownload.path, relDest, { expectedSha256: lastDownload.sha256 });
+          const entries = await tx.extract(lastDownload.path, relDest, {
+            expectedSha256: lastDownload.sha256,
+            // A loader/translator ZIP must not claim the retained font or INI either.
+            ...(preserved && configDest && relDest === '.' ? { preserveFiles: [preserved, configDest] } : {}),
+          });
           collect(step, entries);
           record(
             step,
@@ -375,7 +386,8 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           // Once the source has been resolved, a copy failure is a transaction
           // failure. Do not turn it into a manual-success path: copyIn journals
           // before mutation so the outer catch can roll it back truthfully.
-          const entry = await tx.copyIn(prepared.source, copyDest, prepared.extracted.sha256, plan.purpose === 'font');
+          const entry = await tx.copyIn(prepared.source, copyDest, prepared.extracted.sha256,
+            plan.purpose === 'font' || plan.fontBundle?.file === copyDest);
           collect(step, [entry]);
           record(
             step,
@@ -411,7 +423,11 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
         case 'config': {
           let changes = plan.config;
           if (plan.fontBundle && changes['Behaviour']?.['FallbackFontTextMeshPro'] === plan.fontBundle.file) {
-            const fontExists = await fsp.stat(path.join(gameRoot, plan.fontBundle.file)).then((stat) => stat.isFile(), () => false);
+            const file = plan.fontBundle.file;
+            const copied = !plan.steps.some(item => item.action === 'copy' && item.dest === file) ||
+              translatorEntries.some(entry => entry.operation === 'create' && entry.path === file);
+            const fontExists = copied && await fsp.lstat(path.join(gameRoot, file))
+              .then(stat => stat.isFile() && stat.nlink === 1 && stat.size > 0, () => false);
             if (!fontExists && !options.dryRun) {
               // A missing extractor must not leave config pointing to a font
               // that was never copied. Initial translator installs still keep
@@ -438,6 +454,18 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
             break;
           }
           const configPath = path.join(gameRoot, step.dest);
+          if (preserved) {
+            // Keep the original owner's bytes, backup and removal order. A new
+            // loader can have a different INI, so create defaults only if absent.
+            if (await pathExists(configPath)) {
+              record(step, 'skipped', 'retained existing translator settings');
+              break;
+            }
+            const entry = await tx.create(step.dest, Buffer.from(applyIni('', changes)));
+            collect(step, [entry]);
+            record(step, 'done', Object.keys(changes).join(', '));
+            break;
+          }
           const original = plan.purpose === 'font' ? await readRegularPreimage(configPath)
             : (await pathExists(configPath)) ? await fsp.readFile(configPath) : undefined;
           if (plan.purpose === 'font' && !original) throw new Error('The installed translator configuration is missing.');

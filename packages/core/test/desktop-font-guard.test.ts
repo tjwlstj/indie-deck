@@ -140,16 +140,111 @@ test('a hard-linked translator config cannot be used as a font write target', as
   assert.equal(fs.readFileSync(other, 'utf8'), ORIGINAL_CONFIG);
 });
 
-test('a same-name external atlas blocks bundled copying but permits standalone fallback linking without overwriting it', async () => {
+function preservingInstall(profile: GameProfile, variantId: string, atlas: string): TranslatorPlan {
+  const plan = summarisePlans(resolvePlans(reg, profile, { translatorId: 'xunity-autotranslator', targetLanguage: 'ko' }))
+    .find((candidate) => candidate.variantId === variantId && candidate.viable);
+  assert.ok(plan, variantId);
+  assert.equal(plan.preservedFontFile, atlas);
+  assert.equal(plan.fontBundle, undefined);
+  assert.ok(plan.steps.some((step) => step.descriptionKey === 'core.step.download-translator'));
+  assert.equal(plan.steps.find((step) => step.action === 'config')?.descriptionKey, 'core.step.keep-config');
+  assert.ok(!plan.steps.some((step) => step.action === 'copy' ||
+    (step.action === 'download' && (step.details?.fontBundleId || step.source?.asset === reg.fonts.source.asset))));
+  assert.equal(plan.config.Behaviour?.FallbackFontTextMeshPro, undefined);
+  return plan;
+}
+
+test('a detected external atlas is preserved during installation and can still be linked separately', async () => {
   const profile = game('existing-atlas', true);
-  const initial = summarisePlans(resolvePlans(reg, { ...profile, installedTranslators: [] }, { targetLanguage: 'ko' })).find((plan) => plan.viable)!;
-  assert.ok(initial.steps.some((step) => step.action === 'copy'));
-  assert.equal(await block(profile, initial), 'existingFont');
+  const initial = { ...profile, installedTranslators: [] };
+  assert.equal(await block(initial, preservingInstall(initial, 'bepinex', FONT)), undefined);
 
   const { plan, config } = await context(profile);
   assert.deepEqual(plan.steps.map((step) => step.action), ['config']);
   assert.equal(await block(profile, plan, config), undefined);
   assert.equal(fs.readFileSync(path.join(profile.path, FONT), 'utf8'), 'external existing atlas fixture');
+});
+
+test('an atlas missed by detection still blocks an ordinary plan that would copy over it', async () => {
+  const profile = { ...game('missed-atlas', true), installedTranslators: [], installedFontBundles: [] };
+  const plan = summarisePlans(resolvePlans(reg, profile, { targetLanguage: 'ko', variantId: 'bepinex' }))[0]!;
+  assert.ok(plan.steps.some((step) => step.action === 'copy' && step.dest === FONT));
+  assert.equal(await block(profile, plan), 'existingFont');
+  assert.equal(fs.readFileSync(path.join(profile.path, FONT), 'utf8'), 'external existing atlas fixture');
+});
+
+const UNITY6_FONT = 'arialuni_sdf_u6000';
+const MELON_CONFIG = 'UserData/AutoTranslatorConfig.ini';
+for (const { backend, hosts } of [
+  { backend: 'mono', hosts: [['bepinex', CONFIG], ['melonmod', MELON_CONFIG]] },
+  { backend: 'il2cpp', hosts: [['bepinex-il2cpp', CONFIG], ['melonmod-il2cpp', MELON_CONFIG]] },
+] as const) {
+  for (const [owner, ownedConfig] of [['unmanaged', ''], ...hosts] as const) {
+    test(`Unity 6000.0.26f1 ${backend} BepInEx and MelonLoader preserve an existing TMP atlas with owner ${owner}`, async () => {
+      const atlas = 'existing Unity 6 atlas';
+      const ini = ORIGINAL_CONFIG.replace('FallbackFontTextMeshPro=', 'FallbackFontTextMeshPro=' + UNITY6_FONT);
+      const root = makeGame(`font-guard-unity6-${backend}-${owner}`, {
+        'Game.exe': fakeExe(0x8664), 'UnityPlayer.dll': 'fixture', 'Game_Data/globalgamemanagers': '6000.0.26f1',
+        ...(backend === 'mono'
+          ? { 'Game_Data/Managed/Assembly-CSharp.dll': 'fixture', 'Game_Data/Managed/Unity.TextMeshPro.dll': 'fixture' }
+          : { 'GameAssembly.dll': fakeExe(0x8664), 'Game_Data/il2cpp_data/Metadata/global-metadata.dat': 'TMPro' }),
+        [UNITY6_FONT]: atlas,
+      });
+      if (ownedConfig) {
+        const backup = '.indiedeck/backups/font/' + ownedConfig;
+        for (const [file, text] of [[ownedConfig, ini], [backup, ORIGINAL_CONFIG]] as const) {
+          fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+          fs.writeFileSync(path.join(root, file), text);
+        }
+        writeReceiptFile(root, { kind: 'font', componentId: UNITY6_FONT, variantId: owner, version: reg.fonts.source.asset,
+          entries: [
+            { path: UNITY6_FONT, operation: 'create', sha256: sha256(atlas) },
+            { path: ownedConfig, operation: 'modify', backup, sha256: sha256(ini) },
+          ] });
+      }
+      const profile = detectGame(reg, root, { deep: true })!;
+      assert.equal(profile.unity?.version, '6000.0.26f1');
+      assert.equal(profile.unity?.backend, backend);
+      assert.equal(profile.unity?.usesTextMeshPro, true);
+      assert.deepEqual(profile.installedFontBundles, [UNITY6_FONT]);
+      for (const [variant, config] of hosts) {
+        const plan = preservingInstall(profile, variant, UNITY6_FONT);
+        assert.equal(plan.steps.find((step) => step.action === 'config')?.dest, config);
+        assert.equal(await block(profile, plan), undefined, variant);
+        if (variant === owner) assert.equal(fs.readFileSync(path.join(root, config), 'utf8'), ini);
+        else assert.equal(fs.existsSync(path.join(root, config)), false);
+      }
+      assert.equal(fs.readFileSync(path.join(root, UNITY6_FONT), 'utf8'), atlas);
+      if (ownedConfig) {
+        fs.unlinkSync(path.join(root, ownedConfig));
+        assert.equal(await block(profile, preservingInstall(profile, owner, UNITY6_FONT)), 'ownedPath',
+          'a missing INI still claimed by a font receipt must not be recreated');
+      }
+    });
+  }
+}
+
+test('preservation cannot bypass foreign INI ownership or a missing atlas on recheck', async () => {
+  const profile = { ...game('preserved-recheck', true), installedTranslators: [] };
+  const plan = preservingInstall(profile, 'bepinex', FONT);
+  fs.renameSync(path.join(profile.path, FONT), path.join(profile.path, 'moved-atlas'));
+  assert.equal(await block(profile, plan), 'existingFont');
+  fs.renameSync(path.join(profile.path, 'moved-atlas'), path.join(profile.path, FONT));
+  writeReceiptFile(profile.path, { kind: 'mod', componentId: 'other',
+    entries: [{ path: CONFIG, operation: 'create', sha256: sha256(ORIGINAL_CONFIG) }] });
+  assert.equal(await block(profile, plan), 'ownedPath');
+  assert.equal(fs.readFileSync(path.join(profile.path, CONFIG), 'utf8'), ORIGINAL_CONFIG);
+});
+
+test('a preservation plan still blocks a hard-linked atlas or INI', async () => {
+  for (const target of [FONT, CONFIG]) {
+    const profile = { ...game('linked-preserved-' + path.basename(target), true), installedTranslators: [] };
+    const file = path.join(profile.path, target);
+    const original = fs.readFileSync(file);
+    fs.linkSync(file, path.join(profile.path, 'unrelated-file'));
+    assert.equal(await block(profile, preservingInstall(profile, 'bepinex', FONT)), 'linkedPath', target);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
 });
 
 test('equivalent four-part DLL and three-part receipt versions permit font maintenance', async () => {

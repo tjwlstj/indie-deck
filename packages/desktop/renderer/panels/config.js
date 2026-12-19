@@ -65,14 +65,21 @@ export function hasConfigDraft(gameId) {
 /** The font card only stages one reviewed option. Saving still goes through
  * the same config preview, main-side checks and backup as a manual edit. */
 export function reviewSystemFallback(gameId) {
+  reviewFallback(gameId, config.data?.systemFallbacks?.[0], 'ui.fontHealth.staged');
+}
+
+export function reviewExistingFallback(gameId, file) {
+  if (config.data?.fontBundles?.includes(file)) reviewFallback(gameId, file, 'ui.fontHealth.stagedExisting');
+}
+
+function reviewFallback(gameId, font, messageKey) {
   const id = 'xunity.fallbackFontTextMeshPro';
   const field = config.data?.config?.values.find(entry => entry.id === id);
-  const font = config.data?.systemFallbacks?.[0];
   if (state.selected !== gameId || gameId !== config.gameId || !field || !font || mutationBlocked()) return;
   if (hasConfigDraft(gameId)) { setStatus(t('ui.fontHealth.draft'), 'warn'); return; }
   config.open.add(field.category);
   stage(id, font, field.value);
-  config.outcome = { kind: 'draft', text: t('ui.fontHealth.staged') };
+  config.outcome = { kind: 'draft', text: t(messageKey, { file: font }) };
   render();
   const control = $('cfg-setting-' + encodeURIComponent(id));
   control?.focus({ preventScroll: true });

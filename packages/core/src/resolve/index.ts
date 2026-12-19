@@ -316,6 +316,7 @@ function buildSteps(
   assetSource: AssetSource | undefined,
   font: FontBundle | undefined,
   reg: Registry,
+  preserveConfig = false,
 ): PlanStep[] {
   const steps: PlanStep[] = [];
   const { variant, translator, loaderDef, loaderVersion, loaderInstalled } = candidate;
@@ -486,9 +487,9 @@ function buildSteps(
       step(
         'config',
         message(
-          'core.step.write-config',
+          preserveConfig ? 'core.step.keep-config' : 'core.step.write-config',
           { path: variant.configCandidates[0] },
-          'Write {path} (created on first launch if missing)',
+          preserveConfig ? 'Keep {path} or create it if missing' : 'Write {path} (created on first launch if missing)',
         ),
         { dest: variant.configCandidates[0]! },
       ),
@@ -713,8 +714,14 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
 
         if (candidate.isLatest) score += 5;
 
-        const font = wantsFont && options.includeFont !== false ? pickFontBundle(reg, profile.unity?.version) : undefined;
-        if (wantsFont && !font && options.includeFont !== false) {
+        const recommended = wantsFont ? pickFontBundle(reg, profile.unity?.version) : undefined;
+        // Translator cleanup can leave an independently managed atlas and INI.
+        // A filename is enough to avoid copying, never enough to select a fallback.
+        const preserved = translator.id === 'xunity-autotranslator' && recommended &&
+          (profile.installedFontBundles.includes(recommended.id) || profile.installedFontBundles.includes(recommended.file))
+          ? recommended : undefined;
+        const font = preserved || options.includeFont === false ? undefined : recommended;
+        if (wantsFont && !recommended && options.includeFont !== false) {
           findings.push(
             finding(
               'font-bundle-unresolved',
@@ -728,7 +735,7 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
             ),
           );
         }
-        if (font && profile.installedFontBundles.includes(font.id)) score += 3;
+        if (preserved && options.includeFont !== false) score += 3;
 
         if (!viable && !options.includeNonViable) continue;
 
@@ -747,7 +754,8 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
           score,
           viable,
           findings,
-          steps: buildSteps(candidate, profile, assetSource, font, reg),
+          ...(preserved ? { preservedFontFile: preserved.file } : {}),
+          steps: buildSteps(candidate, profile, assetSource, font, reg, !!preserved),
           config: buildConfig(candidate, options, font, hints),
         };
         if (loader.def) {

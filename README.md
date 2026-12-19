@@ -146,7 +146,10 @@ translator versions that predate a fix the chosen endpoint needs.
 **Optional Unity TMP fonts.** For Korean, Japanese or Chinese targets, the
 launcher shows a bundle recommendation based on detected TextMeshPro and Unity
 version, with registered versus inferred compatibility clearly separated. A
-translator plan can include or exclude the recommended font. An existing,
+translator plan can include or exclude a missing recommended font. If a matching
+file remains after removing XUnity, a normal install keeps that file and the
+existing INI without taking ownership. Check the fallback in Font management
+after changing loaders, since each loader can use a different INI. An existing,
 compatible XUnity installation can add just the font, or link an existing atlas,
 without reinstalling the translator. Only `Behaviour.FallbackFontTextMeshPro`
 is patched in that separate operation; other settings and comments are retained.

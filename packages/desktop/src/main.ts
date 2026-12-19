@@ -1381,6 +1381,66 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   if (!secondRemoved) throw new Error('Integrated font removal left managed files or stale statistics.');
   console.log('[smoke] font opt-out → translator install → reload → standalone font + config/receipt refresh → ordered removal → integrated font install/removal passed');
 
+  // Reuse the clean second fixture with an atlas that no IndieDeck receipt owns.
+  // The ordinary install button must select a translator-only plan on its own.
+  {
+    const gameId = await evaluate<string>(`(async () => (await import('./store.js')).state.selected)()`);
+    const root = requireGamePath(gameId);
+    if (path.relative(path.dirname(gamePath), root) !== 'Birch Test Game') throw new Error('Expected the second disposable Unity fixture.');
+    const file = 'arialuni_sdf_u2019';
+    const externalAtlas = path.join(root, file);
+    const original = Buffer.from('independent TMP atlas, not the bundled fixture');
+    await writeFile(externalAtlas, original, { flag: 'wx' });
+    await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'))`);
+    await waitFor(`!!document.querySelector('#detail .plan:not(.blocked) .font-preserved')`, 'existing TMP atlas preservation notice');
+    await evaluate(`(async () => {
+      const { state } = await import('./store.js');
+      const plans = state.detail.plans;
+      const notice = document.querySelector('#detail .plan:not(.blocked) .font-preserved');
+      const card = notice.closest('.plan');
+      const install = card.querySelector('button.install:not(:disabled)');
+      if (!notice.textContent.trim() || card.querySelector('.include-font') || !install) {
+        throw new Error('An external atlas still blocks or offers bundled font installation.');
+      }
+      install.click();
+      const plan = plans.find(p => p.id === state.operation?.planId);
+      if (state.operation?.kind !== 'install' || plan?.preservedFontFile !== ${JSON.stringify(file)} ||
+          plan.fontBundle || plan.steps.some(s => s.action === 'copy' || s.details?.fontBundleId) ||
+          plan.steps.filter(s => s.action === 'download').length !== 1) {
+        throw new Error('The ordinary button did not select the translator-only plan for the preinstalled loader.');
+      }
+    })()`);
+    await waitFor(`(async () => {
+      const { state } = await import('./store.js');
+      return state.operation?.kind === 'install' && !!state.operation.outcome;
+    })()`, 'translator installation beside an external atlas');
+    const canLink = await evaluate<boolean>(`(async () => {
+      const { state } = await import('./store.js');
+      const { outcome } = state.operation;
+      const { fontRecommendation, fontPlan } = state.detail;
+      return outcome.status === 'success' && outcome.refreshStatus === 'complete'
+        && fontRecommendation.alreadyPresent && !fontRecommendation.configured && fontRecommendation.status === 'recommended'
+        && fontPlan?.steps.length === 1 && fontPlan.steps[0].action === 'config'
+        && !!document.querySelector('#detail button.install-font:not(:disabled)');
+    })()`);
+    const receipts = await readReceipts(root);
+    const ini = await readFile(path.join(root, 'BepInEx/config/AutoTranslatorConfig.ini'), 'utf8');
+    if (!canLink || !(await readFile(externalAtlas)).equals(original) || /^[ \t]*FallbackFontTextMeshPro[ \t]*=[ \t]*\S/im.test(ini) ||
+        !receipts.some(r => r.kind === 'translator' && r.componentId === 'xunity-autotranslator') ||
+        receipts.some(r => r.kind === 'font' || r.entries.some(entry => path.resolve(root, entry.path).toLowerCase() === externalAtlas.toLowerCase()))) {
+      throw new Error('Translator installation changed, claimed or automatically linked the external atlas, or prevented manual linking.');
+    }
+    await evaluate(`document.querySelector('#detail .uninstall').click()`);
+    await waitFor(`(async () => {
+      const { state } = await import('./store.js');
+      return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success'
+        && state.operation.outcome.refreshStatus === 'complete' && state.stats.withTranslator === 0
+        && state.detail.profile.installedFontBundles.includes(${JSON.stringify(file)});
+    })()`, 'translator removal with the external atlas preserved');
+    if (!(await readFile(externalAtlas)).equals(original)) throw new Error('Uninstall changed the external atlas.');
+    console.log('[smoke] existing external TMP atlas → translator-only install → manual link available → uninstall preserved original bytes');
+  }
+
   const boundary = await evaluate<boolean>(`(async () => {
     const { api, state } = await import('./store.js');
     if (document.querySelector('#detail .mtool-integration')) return false;
@@ -2403,7 +2463,8 @@ function planFingerprint(plan: TranslatorPlan): string {
   return JSON.stringify({
     translatorId: plan.translatorId, variantId: plan.variantId, version: plan.version,
     purpose: plan.purpose,
-    loader: plan.loader, fontBundle: plan.fontBundle, viable: plan.viable, config: plan.config,
+    loader: plan.loader, fontBundle: plan.fontBundle, preservedFontFile: plan.preservedFontFile,
+    viable: plan.viable, config: plan.config,
     steps: plan.steps.map(({ action, source, dest, details }) => ({ action, source, dest, details })),
   });
 }

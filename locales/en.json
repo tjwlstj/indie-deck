@@ -108,6 +108,7 @@
       "download-fonts": "Download the TMP font bundle archive ({asset})",
       "copy-font": "Copy {file} into the game folder",
       "configure-font": "Set only the TMP fallback font in {path} to {file}",
+      "keep-config": "Keep {path} and create defaults only if missing",
       "write-config": "Write {path} (created on first launch if missing)"
     },
     "config": {
@@ -908,6 +909,7 @@
       "unreal": "Checks loose fonts in Content/Fonts and Slate font folders.",
       "draft": "Save or discard the current translation edits first.",
       "staged": "Malgun Gothic is staged. Preview the change before saving.",
+      "stagedExisting": "The existing font {file} is staged. Preview the change before saving.",
       "systemName": "{name} · Windows system font",
       "trySystem": "Review Malgun Gothic",
       "systemHelp": "Malgun Gothic is present on this PC. System font loading is experimental and varies by game.",
@@ -927,6 +929,11 @@
       "linkFallback": "Link recommended TMP fallback",
       "standalone": "Adds only the recommended font and fallback setting; the installed translator is not reinstalled.",
       "withTranslator": "Choose “Install recommended TMP font too” in a translator option below.",
+      "preserve": "Keep existing TMP font · {file}",
+      "existingHelp": "Installing the translator keeps your font and existing settings. Check the font link here after installation.",
+      "linkHelp": "Only the translator’s fallback setting changes. The existing font file stays in place.",
+      "reviewExisting": "Review existing font link",
+      "reviewExistingHelp": "You can link {file} to this translator. Review the change before saving.",
       "include": "Install recommended TMP font too",
       "translatorAndFontComplete": "Translator installed and recommended TMP font applied",
       "translatorInstalledFontPending": "Translator installed · font setup needs attention",
@@ -939,7 +946,7 @@
         "payload": "The installed translator is duplicated, mismatched or changed. Review it before adding a font.",
         "config": "The installed translator’s existing config path and TMP fallback key could not be confirmed. Run the game once and check its translation settings first.",
         "linkedPath": "A font, config or install-record path is a linked folder or not a regular file. Review the path before changing files.",
-        "existingFont": "A font file with this name already exists. Turn off the bundled font option, then use the font card to link the existing file.",
+        "existingFont": "The font file changed. Refresh the game details and try again.",
         "managedFont": "This font already has an IndieDeck install record. Safe font reinstallation and updates are not supported yet; review the existing installation first."
       }
     },

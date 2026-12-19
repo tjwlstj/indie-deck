@@ -79,21 +79,27 @@ export async function prospectiveFontBlockKey(
 ): Promise<FontBlockKey | undefined> {
   try { await inspectLaunchDirectory(profile.path); } catch { return 'linkedPath'; }
   const atlas = await safeFile(profile.path, bundleFile);
-  if (atlas === 'unsafe' || await safeFile(profile.path, configPath) === 'unsafe') return 'linkedPath';
+  const ini = await safeFile(profile.path, configPath);
+  if (atlas === 'unsafe' || ini === 'unsafe') return 'linkedPath';
+  const preserving = plan?.preservedFontFile === bundleFile && !plan.fontBundle && plan.purpose !== 'font';
+  if (preserving && atlas !== 'file') return 'existingFont';
   const copy = plan ? plan.steps.some((step) => step.action === 'copy') : atlas === 'missing';
   if (copy && atlas === 'file') return 'existingFont';
-  if ((!plan || plan.purpose === 'font') && owners.some((record) => record.kind === 'font')) return 'managedFont';
   const key = (rel: string) => rel.replace(/\\/g, '/').toLowerCase();
   const config = key(configPath), font = key(bundleFile);
   for (const receipt of owners) {
-    const ownConfig = plan && receipt.kind === 'translator' && receipt.componentId === plan.translatorId &&
-      (!receipt.variantId || receipt.variantId === plan.variantId);
+    // An existing font overlay keeps sole ownership of its original INI.
+    // The preserving installer can only create a missing INI, never modify one.
+    const ownConfig = (plan && receipt.kind === 'translator' && receipt.componentId === plan.translatorId &&
+      (!receipt.variantId || receipt.variantId === plan.variantId)) ||
+      (preserving && ini === 'file' && receipt.kind === 'font' && receipt.componentId === bundleFile);
     for (const entry of receipt.entries) {
       const claimed = key(entry.path);
       if (config.startsWith(claimed + '/') || (config === claimed && (!ownConfig || entry.operation === 'snapshot')) ||
           (copy && (font === claimed || font.startsWith(claimed + '/')))) return 'ownedPath';
     }
   }
+  if ((!plan || plan.purpose === 'font') && owners.some((record) => record.kind === 'font')) return 'managedFont';
   return undefined;
 }
 
@@ -107,7 +113,8 @@ export async function fontWriteBlockKey(
   installations: TranslatorInstallEvidence[],
   config?: GameConfig,
 ): Promise<FontBlockKey | undefined> {
-  if (!plan.fontBundle) return undefined;
+  const bundleFile = plan.fontBundle?.file ?? plan.preservedFontFile;
+  if (!bundleFile) return undefined;
   let owners: InstallReceipt[];
   try {
     // Validate the exact objects and every backup/target ancestor, not just the
@@ -122,8 +129,10 @@ export async function fontWriteBlockKey(
   if (receipts.issues.length) return 'receipt';
   const configStep = plan.steps.find((step) => step.action === 'config');
   if (!configStep?.dest) return 'config';
-  const blocked = await prospectiveFontBlockKey(profile, plan.fontBundle.file, configStep.dest, owners, plan);
-  if (blocked) return blocked;
+  const blocked = await prospectiveFontBlockKey(profile, bundleFile, configStep.dest, owners, plan);
+  // A managed atlas may still be offered for a separate settings preview
+  // when this translator uses a different, otherwise eligible INI.
+  if (blocked && blocked !== 'managedFont') return blocked;
   if (plan.purpose !== 'font') return undefined;
   const fallback = config?.values.find((value) => value.id === 'xunity.fallbackFontTextMeshPro');
   if (!config?.location.exists || config.translatorId !== plan.translatorId ||
@@ -137,5 +146,5 @@ export async function fontWriteBlockKey(
     evidence.modifiedOwnedPaths.some((value) => value !== config.location.path) ||
     (evidence.healthIssues.includes('managed-drift') && evidence.modifiedOwnedPaths.length === 0) ||
     (evidence.assemblyVersions.length && evidence.receipts.some((record) => !record.version || compareVersions(record.version, evidence.assemblyVersions[0]!.version) !== 0))) return 'payload';
-  return undefined;
+  return blocked;
 }

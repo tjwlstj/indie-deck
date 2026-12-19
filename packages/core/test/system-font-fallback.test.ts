@@ -167,6 +167,19 @@ test('the font card protects a custom fallback, an override and a changed bundle
   assert.equal(present({ fallback: 'custom' }, change.value).activeSystem, true);
 });
 
+test('reviewing a managed atlas in a different loader requires matching bytes and an unset fallback', () => {
+  const present = (patch = {}, block = 'managedFont') => fontPresentation({
+    fontDiagnostics: { engine: 'unity', integrity: 'receipt-match', fallback: 'unset', runtime: 'unknown', override: false, ...patch },
+    fontRecommendation: { alreadyPresent: true, bundle: { file: atlas }, blockReasonKey: 'ui.font.block.' + block },
+    translatorConfig: { fontBundles: [atlas] },
+  }).reviewExisting;
+  assert.equal(present(), true);
+  for (const patch of [{ override: true }, { fallback: 'custom' }, { integrity: 'mismatch' }, { integrity: 'unverified' }, { runtime: 'failed' }]) {
+    assert.equal(present(patch), false);
+  }
+  for (const reason of ['receipt', 'config', 'linkedPath', 'ownedPath', 'payload']) assert.equal(present({}, reason), false);
+});
+
 test('renderer stages only a draft for the active game and preserves any unsaved edit', async t => {
   const { config, read } = await fixture('editor');
   const previews: ConfigChange[][] = [];
@@ -216,6 +229,8 @@ test('renderer stages only a draft for the active game and preserves any unsaved
   editor.renderConfigSection(panel);
   const footer = (caption: string) => byId('cfgFooter').children.find(node => node.textContent === caption)!.listeners.get('click')!();
   editor.reviewSystemFallback('another-game');
+  editor.reviewExistingFallback(game, 'not-detected');
+  editor.reviewExistingFallback('another-game', atlas);
   assert.equal(editor.hasConfigDraft(game), false);
   field(target).value = 'en';
   field(target).listeners.get('change')!();

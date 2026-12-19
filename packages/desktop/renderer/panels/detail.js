@@ -10,7 +10,7 @@ import { el, setStatus, severityMark, severityTone } from '../dom.js';
 import { retranslate, t } from '../i18n.js';
 import { api, mutationBlocked, state } from '../store.js';
 import { fontChoiceKey, fontPresentation, selectedFontPlan } from '../font-options.js';
-import { hasConfigDraft, reviewSystemFallback } from './config.js';
+import { hasConfigDraft, reviewExistingFallback, reviewSystemFallback } from './config.js';
 import { thumbnailElement } from '../thumbnail.js';
 import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { appendTranslationFilesButton } from '../translation-files.js';
@@ -572,7 +572,15 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
     actions.append(button);
     card.append(el('p', 'font-help', label('systemHelp')));
   }
-  if (ctx.fontPlan && health.allowInstall) {
+  if (health.reviewExisting && bundle) {
+    const button = el('button', 'ghost font-review-existing', t('ui.font.reviewExisting'));
+    button.disabled = mutationBlocked();
+    button.addEventListener('click', () => {
+      if (state.detail === ctx) reviewExistingFallback(gameId, bundle.file);
+    });
+    actions.append(button);
+    card.append(el('p', 'font-help', t('ui.font.reviewExistingHelp', { file: bundle.file })));
+  } else if (ctx.fontPlan && health.allowInstall) {
     const fontPlan = ctx.fontPlan;
     const install = el(
       'button',
@@ -590,9 +598,9 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
     });
     actions.append(install);
     if (blockReason) card.append(el('p', 'font-block-reason', blockReason));
-    card.append(el('p', 'font-help', t('ui.font.standalone', undefined, 'Adds only the recommended font and fallback setting; the installed translator is not reinstalled.')));
+    card.append(el('p', 'font-help', recommendation.alreadyPresent ? t('ui.font.linkHelp') : t('ui.font.standalone')));
   } else if (recommendation.status === 'recommended' && !ctx.profile.installedTranslators.length) {
-    card.append(el('p', 'font-help', t('ui.font.withTranslator', undefined, 'Choose “Install recommended TMP font too” in a translator option below.')));
+    card.append(el('p', 'font-help', t(recommendation.alreadyPresent ? 'ui.font.existingHelp' : 'ui.font.withTranslator')));
   } else if (recommendation.blockReason && health.allowInstall) {
     card.append(
       el(
@@ -682,7 +690,9 @@ function planCard(plan, context, onInstall) {
   }
   card.append(el('div', 'plan-sub', details.join('  ·  ')));
 
-  if (plan.fontBundle && !plan.afterForceCleanup) {
+  if (plan.preservedFontFile && !plan.afterForceCleanup && !plan.installBlockReason) {
+    card.append(el('p', 'plan-sub font-preserved', t('ui.font.preserve', { file: plan.preservedFontFile })));
+  } else if (plan.fontBundle && !plan.afterForceCleanup) {
     const label = el('label', 'font-choice');
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';

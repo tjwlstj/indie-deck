@@ -162,7 +162,14 @@ export function safeJoin(root: string, relative: string): string {
   if (relation === '..' || relation.startsWith('..' + path.sep) || path.isAbsolute(relation)) throw new Error('Refusing to extract outside the target folder.');
   return target;
 }
-export interface ExtractOptions { stripComponents?: number; filterPrefix?: string; dryRun?: boolean; expectedSha256?: string }
+export interface ExtractOptions {
+  stripComponents?: number;
+  filterPrefix?: string;
+  dryRun?: boolean;
+  expectedSha256?: string;
+  /** Exact relative file names excluded from both the journal preview and extraction. */
+  preserveFiles?: readonly string[];
+}
 export interface ExtractResult { files: string[]; skipped: string[] }
 function sameFile(a: Stats, b: Stats): boolean { return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs; }
 async function ordinaryDirectory(target: string, create = false): Promise<boolean> {
@@ -237,6 +244,7 @@ export async function extractZip(archivePath: string, destDir: string, options: 
     crypto.createHash('sha256').update(buffer).digest('hex') !== options.expectedSha256.toLowerCase())) throw new Error('ZIP archive checksum mismatch.');
   const entries = readZipEntries(buffer), files: string[] = [], skipped: string[] = [], paths = new Map<string, boolean>();
   const plan: { entry: ZipEntry; target: string; stat?: Stats }[] = [];
+  const preserve = new Set(options.preserveFiles?.map(file => pathKey(normalizedName(file, false))));
   await ordinaryDirectory(destDir);
   // Every payload is decoded and CRC-checked before directories or files change.
   for (const entry of entries) decodeEntry(buffer, entry);
@@ -249,6 +257,7 @@ export async function extractZip(archivePath: string, destDir: string, options: 
     if (paths.has(key)) throw new Error('Duplicate ZIP output paths after stripping.');
     paths.set(key, entry.isDirectory);
     if (entry.isDirectory) { await ordinaryDirectory(target); continue; }
+    if (preserve.has(key)) { skipped.push(name); continue; }
     if (pathKey(path.resolve(target)) === pathKey(path.resolve(archivePath))) throw new Error('ZIP output cannot replace its source archive.');
     const stat = await ordinaryFile(target);
     plan.push({ entry, target, ...(stat ? { stat } : {}) }); files.push(path.relative(destDir, target));
