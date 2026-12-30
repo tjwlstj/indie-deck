@@ -11,9 +11,12 @@ import { renderGameList as drawGameList, renderSidebar, syncGameSelection } from
 import { SECTIONS } from './panels/index.js';
 import { hasConfigDraft, hideConfigPanel, maySelectConfigGame, resetConfigPanel } from './panels/config.js';
 import { operationCard, updateOperationProgress } from './panels/detail.js';
+import { appendRetainedFileLog, removalBatchLines, removalStoppedTitle } from './removal-display.js';
 import { openKeyLibrary, closeKeyLibrary } from './panels/deepl.js';
-import { freshFontOutcomeKey } from './maintenance-model.js';
+import { bindLocalService, resetLocalService } from './panels/local-service.js';
+import { freshFontOutcomeKey, operationBackup, sameWriteHold } from './maintenance-model.js';
 import { refreshMToolStatus, syncMToolIntegrationControls } from './panels/mtool.js';
+import { resetOcrPanel, syncOcrControls } from './panels/ocr.js';
 import { archiveProgressLabel, bindArchiveEvents, recoverArchiveProgress, refreshArchiveRecords } from './panels/archives.js';
 import { releaseThumbnails } from './thumbnail.js';
 import { bindGamingMode } from './gaming-mode.js';
@@ -87,6 +90,7 @@ function renderDetail() {
   panel.replaceChildren();
 
   if (!state.detail) {
+    resetOcrPanel();
     const empty = document.createElement('div');
     empty.className = 'empty';
     const title = document.createElement('p');
@@ -128,6 +132,8 @@ function renderDetail() {
 }
 
 function renderView() {
+  if (state.view !== 'settings') resetLocalService();
+  if (state.view !== 'library') resetOcrPanel();
   document.body.dataset.view = state.view;
   $('libraryView').hidden = state.view !== 'library';
   $('settingsView').hidden = state.view !== 'settings';
@@ -137,6 +143,7 @@ function renderView() {
 function operationLabel(operation) {
   if (!operation) return '';
   if (operation.outcome) {
+    if (sameWriteHold(operation.outcome, operation.outcome.postState?.detail)) return t('ui.operation.heldShort');
     if (operation.outcome.status === 'failed') {
       return t('ui.operation.failedShort', undefined, 'Failed');
     }
@@ -165,12 +172,13 @@ function renderTaskIndicator() {
   if (operation && !state.archiveBusy && !isArchiveActive(state.archiveProgress)) {
     task.hidden = false;
     const label = operationLabel(operation);
+    const held = sameWriteHold(operation.outcome, operation.outcome?.postState?.detail);
     if (task.textContent !== label) task.textContent = label;
     task.classList.toggle('terminal', Boolean(operation.outcome));
-    task.classList.toggle('failed', Boolean(operation.outcome && operation.outcome.status === 'failed'));
+    task.classList.toggle('failed', !held && operation.outcome?.status === 'failed');
     task.classList.toggle(
       'warning',
-      Boolean(operation.outcome && outcomeTone(operation.outcome) === 'warn'),
+      held || Boolean(operation.outcome && outcomeTone(operation.outcome) === 'warn'),
     );
   } else if (state.archiveProgress || state.archiveBusy) {
     task.hidden = false;
@@ -185,6 +193,10 @@ function renderTaskIndicator() {
   }
 
   $('openInstallationLog').hidden = !operation;
+  const logLabel = t(operation?.kind === 'uninstall' ? 'ui.operation.removalLog' : 'ui.operation.showLog');
+  for (const id of ['openInstallationLog', 'installationLogHeading']) {
+    if ($(id).textContent !== logLabel) $(id).textContent = logLabel;
+  }
   renderInstallationLog(operation);
 }
 
@@ -193,6 +205,7 @@ function renderOperationChrome() {
   $('scan').disabled = libraryBusy || mutationBlocked();
   setSettingsMutationDisabled();
   syncMToolIntegrationControls();
+  syncOcrControls();
   renderScanChrome();
 }
 
@@ -425,6 +438,9 @@ function uninstallGame(gameId) {
 }
 
 function outcomeStatus(outcome) {
+  if (outcome.kind === 'uninstall' && outcome.status === 'failed' && Array.isArray(outcome.result)) {
+    return removalStoppedTitle(outcome);
+  }
   const fontStatus = freshFontOutcomeKey(outcome);
   if (fontStatus) return t(fontStatus);
   if (outcome.status === 'failed' && outcome.mutationStatus === 'committed') {
@@ -465,6 +481,7 @@ function outcomeStatus(outcome) {
 let progressFrame = 0;
 let shownLog;
 let shownOutcome;
+let logOpener;
 
 function renderInstallationLog(operation) {
   const dialog = $('installationLogDialog');
@@ -482,18 +499,30 @@ function renderInstallationLog(operation) {
   const area = $('installationLogText');
   const follow = area.scrollHeight - area.clientHeight - area.scrollTop <= 4;
   const lines = [...operation.log];
+  if (operation.outcome?.removalStop) lines.push(label, ...Object.values(removalBatchLines(operation.outcome)));
   if (operation.outcome?.error) lines.push(operation.outcome.error);
+  const backup = operationBackup(operation.outcome);
+  if (backup) lines.push(t(backup.key, { path: backup.path }));
+  appendRetainedFileLog(lines, operation.outcome);
   if (operation.outcome?.refreshError) lines.push(operation.outcome.refreshError);
-  for (const failure of operation.outcome?.rollbackFailures ?? []) lines.push(failure.path + ': ' + failure.error);
+  for (const failure of operation.outcome?.rollbackFailures ?? []) {
+    lines.push(failure.path + ': ' + failure.error);
+    if (failure.backup && !failure.error.includes(failure.backup)) {
+      lines.push(t('ui.operation.modRecoveryCopy') + ' — ' + failure.backup);
+    }
+    if (failure.reviewPath) lines.push(t('ui.operation.modRecoveryReview') + ' — ' + failure.reviewPath);
+  }
   area.textContent = lines.join('\n') || t('ui.operation.waitingForLog', undefined, 'Waiting for the first log entry…');
   if (follow) area.scrollTop = area.scrollHeight;
 }
 
 function openInstallationLog() {
   if (!state.operation || $('installationLogDialog').open) return;
+  logOpener = document.activeElement;
   shownLog = undefined;
   $('installationLogDialog').showModal();
   renderInstallationLog(state.operation);
+  $('closeInstallationLog').focus({ preventScroll: true });
   $('installationLogText').scrollTop = $('installationLogText').scrollHeight;
 }
 
@@ -516,6 +545,13 @@ function onMaintenanceProgress(progress) {
   });
 }
 
+function showOutcomeStatus(outcome) {
+  // Clear transient progress only. Do not replace an unrelated pinned alert
+  // when the detail already explains why no files were changed.
+  if (sameWriteHold(outcome, outcome.postState?.detail)) setStatus('');
+  else setStatus(outcomeStatus(outcome), outcomeTone(outcome));
+}
+
 async function onMaintenanceOutcome(outcome, { present = true } = {}) {
   const previous = handledOutcomes.get(outcome.operationId) ?? -1;
   if (Number(outcome.sequence) <= previous) return;
@@ -536,7 +572,7 @@ async function onMaintenanceOutcome(outcome, { present = true } = {}) {
   }
 
   if (present && belongsToCurrent) {
-    setStatus(outcomeStatus(outcome), outcomeTone(outcome));
+    showOutcomeStatus(outcome);
   }
   emit('all');
 
@@ -554,8 +590,11 @@ function bindMaintenanceEvents() {
   $('openInstallationLog').addEventListener('click', openInstallationLog);
   window.addEventListener('indiedeck:open-installation-log', openInstallationLog);
   $('installationLogDialog').addEventListener('close', () => {
+    if ($('installationLogDialog').open) return;
     // Completion can replace the detail button that originally opened the log.
-    if (document.activeElement === document.body && !$('openInstallationLog').hidden) $('openInstallationLog').focus();
+    if ((!logOpener?.isConnected || logOpener === document.body) &&
+        document.activeElement === document.body && !$('openInstallationLog').hidden) $('openInstallationLog').focus();
+    logOpener = undefined;
     shownLog = undefined;
     shownOutcome = undefined;
   });
@@ -578,7 +617,7 @@ async function recoverMaintenance() {
     for (const outcome of outcomes) await onMaintenanceOutcome(outcome, { present: false });
     if (recovered?.outcome) {
       state.operation = recovered;
-      setStatus(outcomeStatus(recovered.outcome), outcomeTone(recovered.outcome));
+      showOutcomeStatus(recovered.outcome);
     }
   }
   showOperationState();
@@ -734,7 +773,10 @@ async function changeLocale(locale) {
   gamingMode?.render();
   renderGamingSettings();
   populateLocaleSelect();
-  if (state.view === 'settings') openKeyLibrary();
+  if (state.view === 'settings') {
+    resetLocalService();
+    openKeyLibrary();
+  }
   const depthDraft = $('scanDepth').value;
   populateScanSettings();
   if (depthDraft !== '' && validScanDepth(Number(depthDraft))) $('scanDepth').value = depthDraft;
@@ -759,6 +801,7 @@ function jumpToSettingsSection(id) {
 }
 
 function populateSettingsForms() {
+  resetLocalService();
   openKeyLibrary();
   renderAbout();
   renderRoots();
@@ -906,6 +949,7 @@ async function boot() {
   void refreshMToolStatus().catch(() => {});
 
   applyStaticTranslations();
+  bindLocalService();
   if (state.view === 'settings') populateSettingsForms();
   else { renderAbout(); populateLocaleSelect(); }
 

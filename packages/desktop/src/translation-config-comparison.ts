@@ -188,7 +188,7 @@ async function checkInputs(profile: GameProfile, schema: ConfigSchema): Promise<
   for (const candidate of new Set(schema.configLocations.map((location) => location.path))) {
     const stat = await ordinary(relative(candidate), true);
     if (!stat) continue;
-    if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('unsafe');
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw new Error('unsafe');
     configBytes += stat.size;
     if (configBytes > 2 * 1024 * 1024) throw new Error('unsafe');
   }
@@ -223,7 +223,8 @@ export async function buildTranslationConfigComparison(
   if (!schema) return { ...fallback, reasonKey: 'ui.configComparison.reason.schemaUnavailable' };
   try {
     await checkInputs(profile, schema);
-    const current = await readGameConfig(registry, registry.configSchemas, profile, TRANSLATOR);
+    const current = await readGameConfig(registry, registry.configSchemas, profile, TRANSLATOR,
+      target.variantId ? { comparisonVariant: target.variantId } : {});
     return compareTranslationConfig(schema, current, target, registered);
   } catch {
     return { ...fallback, reasonKey: 'ui.configComparison.reason.readUnavailable' };

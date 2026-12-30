@@ -111,8 +111,14 @@ test('restart reservation blocks every non-snapshot IPC and rejects queue entry 
 
 test('normal quit and OS shutdown state remain part of the update restart safety gate', () => {
   assert.match(main, /app\.on\('before-quit', \(event\) => \{\s+if \(pendingMutations > 0 \|\| operations\.isActive\(\)\) event\.preventDefault\(\)/);
-  assert.match(main, /window\.on\('query-session-end', \(\) => \{ sessionEnding = true; \}\)/);
-  assert.match(main, /window\.on\('session-end', \(\) => \{ sessionEnding = true; \}\)/);
+  assert.match(main, /window\.on\('query-session-end', endSession\)/);
+  assert.match(main, /window\.on\('session-end', endSession\)/);
+  assert.match(main, /const endSession = \(\) => \{\s+sessionEnding = true;\s+resetService\(\);\s+\}/);
+  const reset = main.match(/const resetService = \(\) => \{([^}]*)\}/)?.[1] ?? '';
+  const [ownerCheck, ...calls] = reset.split(';').map(statement => statement.trim()).filter(Boolean);
+  assert.equal(ownerCheck, 'if (mainWindow !== window) return');
+  assert.deepEqual(calls.sort(), ['localServiceReviews.reset()', 'managedService.resetReview()', 'ocr.resetReview()'],
+    'clear all three pending reviews on reload and shutdown');
   const configuredStart = main.indexOf('function configureAutoUpdates()');
   const configuredEnd = main.indexOf('function pickTranslator(', configuredStart);
   assert.ok(configuredStart >= 0 && configuredEnd > configuredStart, 'the main-owned updater integration exists');
@@ -167,12 +173,17 @@ test('maintenance keeps opaque targets, rejects concurrent writes and revalidate
   assert.match(main, /if \(pendingMutations > 0 \|\| operations\.isActive\(\)\) throw/);
   assert.match(main, /app\.requestSingleInstanceLock\(\)/);
   assert.match(main, /r\.storageId !== `\$\{r\.kind\}-\$\{r\.componentId\}\.json`/);
-  const removalStart = main.indexOf('const receipts = await readSafeRemovalReceipts(');
+  const removalStart = main.indexOf('const batch = await prepareRemovalBatch(');
   const removalEnd = main.indexOf('} catch (err)', removalStart);
   assert.ok(removalStart >= 0 && removalEnd > removalStart, 'desktop removal uses the strict one-read receipt guard');
   assert.match(main.slice(removalStart, removalEnd), /profile\.executable \? \[profile\.executable\] : \[\]/);
-  assert.doesNotMatch(main.slice(removalStart, removalEnd), /readReceipts\(|readReceiptEvidence\(/);
-  assert.match(main.slice(removalStart, removalEnd), /uninstallReceipt\(receipts\[index\]!/);
+  assert.doesNotMatch(main.slice(removalStart, removalEnd), /readReceipts\(|readReceiptEvidence\(|uninstallReceipt\(/);
+  assert.match(main.slice(removalStart, removalEnd), /const removed = await batch\.run\(/);
+  const batch = fs.readFileSync(new URL('../src/install/removal-batch.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(batch, /readReceipts\(|readReceiptEvidence\(/);
+  assert.match(batch, /protectedFiles = \[\.\.\.protectedPaths\]/);
+  assert.match(batch, /const all = await readSafeRemovalReceipts\(root, protectedFiles,[\s\S]*const selected = all\.filter\(/);
+  assert.match(batch, /for \(const \[index, record\] of selected\.entries\(\)\)[\s\S]*await uninstallReceipt\(record,/);
 });
 
 test('standalone font requests cannot execute a normal translator plan or change its payload', () => {
@@ -180,7 +191,10 @@ test('standalone font requests cannot execute a normal translator plan or change
   assert.match(main, /resolveFontPlan\(registry, profile, installedFontOptions\(options, fontConfig\)\)/);
   assert.match(main, /planFingerprint\(fresh\) !== planFingerprint\(plan\)/);
   assert.match(main, /fontWriteBlockKey\(profile, fresh, receiptsEvidence, installations, fontConfig\)/);
-  assert.match(main, /receipts\.sort\(\(a, b\) => Number\(b\.kind === 'font'\) - Number\(a\.kind === 'font'\)\)/);
+  // The batch integration tests also exercise this ordering against real receipts.
+  const batch = fs.readFileSync(new URL('../src/install/removal-batch.ts', import.meta.url), 'utf8');
+  assert.match(batch, /r\.kind === 'mod' \? 0 : r\.kind === 'font' \? 1 : 2/);
+  assert.match(batch, /\.sort\(\(a, b\) => rank\(a\) - rank\(b\)\)/);
 });
 
 test('MTool handoff keeps paths and arguments in main and out of renderer authority', () => {

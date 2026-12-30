@@ -11,6 +11,11 @@ import { DeepLVault } from '../../desktop/src/deepl-vault.ts';
 const registry = loadRegistry();
 const sourceKey = 'mock-from-game:fx', savedKey = 'mock-from-vault';
 const endpoint = 'DeepLTranslateLegitimate';
+const layouts = {
+  'bepinex-il2cpp': ['BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx-IL2CPP.dll', 'BepInEx/config/AutoTranslatorConfig.ini'],
+  melonmod: ['Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll', 'AutoTranslator/Config.ini'],
+  ipa: ['Plugins/XUnity.AutoTranslator.Plugin.IPA.dll', 'Plugins/AutoTranslatorConfig.ini'],
+} as const;
 const ini = [
   '[Service]', 'Endpoint=GoogleTranslate ; keep endpoint note', 'FallbackEndpoint=BingTranslate',
   '[General]', 'Language=ko', 'FromLanguage=ja',
@@ -32,24 +37,99 @@ async function fixture(t: TestContext) {
     },
     decryptString: bytes => tokens.get(bytes.toString())!,
   });
-  async function createGame(name: string, text = ini) {
+  async function createGame(name: string, text = ini, variantId: keyof typeof layouts = 'bepinex-il2cpp') {
+    const [marker, config] = layouts[variantId];
     const game: GameProfile = {
       name, path: path.join(root, name), engineId: 'unity', engineName: 'Unity', confidence: 1,
       alternatives: [], arch: 'x64', captures: {}, installedLoaders: [], installedFontBundles: [], notes: [],
       scannedAt: new Date().toISOString(),
-      installedTranslators: [{ translatorId: 'xunity-autotranslator', variantId: 'bepinex-il2cpp',
-        version: '5.6.4', markers: [] }],
+      installedTranslators: [{ translatorId: 'xunity-autotranslator', variantId,
+        version: '5.6.4', markers: [marker] }],
     };
-    const file = path.join(game.path, 'BepInEx', 'config', 'AutoTranslatorConfig.ini');
+    const plugin = path.join(game.path, marker);
+    await fs.mkdir(path.dirname(plugin), { recursive: true });
+    await fs.writeFile(plugin, 'placeholder');
+    const file = path.join(game.path, config);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, text);
-    return { game, file };
+    return { game, file, plugin };
   }
   return { root, vault, createGame, ...await createGame('Selected') };
 }
 
 const unexpected = async (): Promise<boolean> => assert.fail('Unexpected confirmation request');
 const agree = async () => true;
+
+test('DeepL uses the single runtime INI for MelonMod and IPA without creating a legacy copy', async t => {
+  const { createGame, vault } = await fixture(t);
+  const { item } = await vault.add('Saved', savedKey, false);
+  for (const variant of ['melonmod', 'ipa'] as const) {
+    const { game, file } = await createGame(variant, ini, variant);
+    const approve = async (review: KeyReview) => {
+      assert.equal(review.file, file);
+      assert.ok(!JSON.stringify(review).includes(savedKey) && !JSON.stringify(review).includes(sourceKey));
+      return true;
+    };
+    assert.ok(await importGameKey(registry, game, vault, variant, approve));
+    assert.equal(await fs.readFile(file, 'utf8'), ini);
+    const saved = await applyGameKey(registry, game, vault, item.id, 'primary', approve);
+    assert.ok(saved?.changed && saved.backup);
+    assert.equal(await fs.readFile(path.resolve(game.path, saved.backup), 'utf8'), ini);
+    assert.equal(parseIni(await fs.readFile(file, 'utf8')).DeepLLegitimate?.ApiKey, savedKey);
+    await assert.rejects(fs.lstat(path.join(game.path, 'UserData')), { code: 'ENOENT' });
+  }
+});
+
+test('DeepL blocks legacy, competing, unowned and missing INIs before offering approval', async t => {
+  const { createGame, vault } = await fixture(t);
+  const { item } = await vault.add('Saved', savedKey, false);
+  for (const state of ['legacy', 'conflict', 'unknown', 'missing']) {
+    const { game, file, plugin } = await createGame(state, ini, 'melonmod');
+    const legacy = path.join(game.path, 'UserData', 'AutoTranslatorConfig.ini');
+    if (state === 'legacy' || state === 'conflict') {
+      await fs.mkdir(path.dirname(legacy));
+      await fs.writeFile(legacy, ini);
+    }
+    if (state === 'legacy' || state === 'missing') await fs.unlink(file);
+    if (state === 'unknown') await fs.unlink(plugin);
+    await assert.rejects(importGameKey(registry, game, vault, 'From game', unexpected), { message: 'game' });
+    await assert.rejects(applyGameKey(registry, game, vault, item.id, 'primary', unexpected), { message: 'game' });
+    assert.deepEqual(await vault.list(), [item]);
+    if (state === 'legacy' || state === 'conflict') assert.equal(await fs.readFile(legacy, 'utf8'), ini);
+    if (state === 'legacy' || state === 'missing') await assert.rejects(fs.lstat(file), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(file, 'utf8'), ini);
+    await assert.rejects(fs.lstat(path.join(game.path, '.indiedeck')), { code: 'ENOENT' });
+  }
+});
+
+test('DeepL rechecks the host, competing paths and file identity after both approval dialogs', async t => {
+  const { createGame, vault } = await fixture(t);
+  const { item } = await vault.add('Saved', savedKey, false);
+  for (const action of ['import', 'apply']) for (const change of ['host', 'shared', 'switch', 'legacy', 'replace']) {
+    const { game, file, plugin } = await createGame(action + '-' + change, ini, 'melonmod');
+    const approve = async () => {
+      if (change === 'host' || change === 'switch') await fs.unlink(plugin);
+      if (change === 'shared' || change === 'switch') {
+        await fs.writeFile(path.join(game.path, 'AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll'), 'ReiPatcher fixture');
+      }
+      if (change === 'legacy') {
+        await fs.mkdir(path.join(game.path, 'UserData'));
+        await fs.writeFile(path.join(game.path, 'UserData/AutoTranslatorConfig.ini'), ini);
+      }
+      if (change === 'replace') {
+        await fs.rename(file, file + '.previous');
+        await fs.writeFile(file, ini);
+      }
+      return true;
+    };
+    const operation = action === 'import' ? importGameKey(registry, game, vault, 'From game', approve)
+      : applyGameKey(registry, game, vault, item.id, 'primary', approve);
+    await assert.rejects(operation, { message: 'stale' });
+    assert.deepEqual(await vault.list(), [item]);
+    assert.equal(await fs.readFile(file, 'utf8'), ini);
+    await assert.rejects(fs.lstat(path.join(game.path, '.indiedeck')), { code: 'ENOENT' });
+  }
+});
 
 test('DeepL import requires approval, deduplicates without changing the alias and leaves the INI alone', async t => {
   const { file, game, vault } = await fixture(t);

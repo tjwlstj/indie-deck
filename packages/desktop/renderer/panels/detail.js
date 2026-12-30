@@ -14,11 +14,15 @@ import { hasConfigDraft, reviewExistingFallback, reviewSystemFallback } from './
 import { thumbnailElement } from '../thumbnail.js';
 import { appendThumbnailControls } from '../thumbnail-controls.js';
 import { appendTranslationFilesButton } from '../translation-files.js';
+import { appendTranslationMemoryButton } from './translation-memory.js';
+import { appendModProfiles } from './mod-profiles.js';
+import { appendInstallationReview, heldModInstallation } from './mod-installations.js';
 import { renderManagedVersions } from './archives.js';
 import { renderGameStoreLinks } from './stores.js';
-import { freshInstallControls, openOptionComparisonDialog, renderTranslatorMaintenance, reviewFontUpgrade } from './maintenance.js';
+import { describeWriteBlock, freshInstallControls, openOptionComparisonDialog, renderTranslatorMaintenance, reviewFontUpgrade } from './maintenance.js';
 import { outcomeTone } from '../state-model.js';
-import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey, freshInstallBlockKey, hasTranslatorMaintenance } from '../maintenance-model.js';
+import { removalBatchLines, removalStoppedTitle, retainedFileReview } from '../removal-display.js';
+import { canReviewCompletedCleanup, freshConflictReviewId, freshFontOutcomeKey, freshInstallBlockKey, gameWriteBlockKey, hasTranslatorMaintenance, operationBackup, sameWriteHold } from '../maintenance-model.js';
 
 // Opaque plan ids change on every fresh detail read. Keep this presentation
 // choice by game/build identity instead, so progress renders do not reset it.
@@ -35,6 +39,9 @@ function operationText(operation) {
 function terminalText(operation) {
   const outcome = operation.outcome;
   if (!outcome) return operationText(operation);
+  if (operation.kind === 'uninstall' && outcome.status === 'failed' && Array.isArray(outcome.result)) {
+    return removalStoppedTitle(outcome);
+  }
   const fontStatus = freshFontOutcomeKey(outcome);
   if (fontStatus) return t(fontStatus);
   if (outcome.status === 'failed' && outcome.mutationStatus === 'committed') {
@@ -131,16 +138,59 @@ export function updateOperationProgress(card, operation) {
   card.querySelector('.operation-meta').hidden = !item && !amount;
 }
 
+function logButton(operation) {
+  const button = el('button', 'ghost operation-log-open', operation.kind === 'uninstall' ? t('ui.operation.removalLog')
+    : t('ui.operation.showLog', undefined, 'Installation log'));
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-controls', 'installationLogDialog');
+  button.addEventListener('click', () => window.dispatchEvent(new Event('indiedeck:open-installation-log')));
+  return button;
+}
+
+function dismissButton(operation) {
+  const button = el('button', 'ghost operation-dismiss', t('ui.operation.dismiss', undefined, 'Dismiss'));
+  button.disabled = Boolean(operation.refreshing);
+  button.addEventListener('click', () => {
+    const restoreFocus = document.activeElement === button;
+    window.dispatchEvent(new CustomEvent('indiedeck:dismiss-operation'));
+    if (restoreFocus) document.querySelector('#detail .game-write-refresh')?.focus({ preventScroll: true });
+  });
+  return button;
+}
+
+// Recovery paths are plain text. Focus selects the exact path for copying,
+// without granting the renderer a general-purpose shell/open-path bridge.
+function reviewPath(file, cls = '') {
+  const node = el('code', 'operation-path ' + cls, file);
+  node.setAttribute('tabindex', '0');
+  const select = () => {
+    const text = node.firstChild;
+    if (text) window.getSelection()?.setBaseAndExtent(text, 0, text, text.length);
+  };
+  node.addEventListener('focus', select);
+  node.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    select();
+  });
+  return node;
+}
+
 /** State-derived card: it survives detail re-renders, view switches and reload. */
 export function operationCard(operation, context, onInstall) {
   const outcome = operation.outcome;
   const tone = outcome ? outcomeTone(outcome) : 'active';
   const card = el('section', `operation-card ${tone}`);
+  const stopped = operation.kind === 'uninstall' && outcome?.status === 'failed' && Array.isArray(outcome.result);
+  const modFailure = stopped && (!outcome.removalStop || outcome.removalStop.item.kind === 'mod');
+  if (stopped) card.dataset.removalStopped = 'true';
+  if (modFailure) card.dataset.modRecovery = 'true';
   card.dataset.requestId = operation.requestId;
   card.setAttribute('role', outcome ? 'status' : 'group');
 
   const head = el('div', 'operation-head');
-  head.append(
+  if (!outcome) head.append(
     el(
       'strong',
       null,
@@ -150,7 +200,7 @@ export function operationCard(operation, context, onInstall) {
         : operation.kind === 'reinstall-translator'
           ? t('ui.maintenance.reinstalling', undefined, 'Cleaning up and reinstalling translator…')
           : operation.kind === 'uninstall'
-        ? t('ui.operation.removing', undefined, 'Removing translator')
+        ? t('ui.operation.removing', undefined, 'Removing installed components')
         : operation.kind === 'install-font'
           ? t('ui.operation.installingFont', undefined, 'Installing recommended font')
           : t('ui.operation.installing', undefined, 'Installing translator'),
@@ -158,7 +208,8 @@ export function operationCard(operation, context, onInstall) {
   );
   card.append(head);
 
-  const phase = el('span', 'operation-phase', terminalText(operation));
+  const previous = sameWriteHold(outcome, outcome?.postState?.detail);
+  const phase = el(outcome ? 'strong' : 'span', 'operation-phase', previous ? t('ui.operation.previousStop') : terminalText(operation));
   if (outcome) head.append(phase);
   else {
     head.append(el('span', 'operation-step'));
@@ -176,9 +227,20 @@ export function operationCard(operation, context, onInstall) {
   }
 
   const pending = [...(outcome?.result?.pendingUserActions ?? [])];
-  if (Array.isArray(outcome?.result)) {
-    const kept = outcome.result.flatMap((entry) => entry?.keptModified ?? []);
-    const missing = outcome.result.flatMap((entry) => entry?.missing ?? []);
+  if (outcome?.removalStop) {
+    const summary = el('div', 'removal-batch');
+    summary.dataset.phase = outcome.removalStop.phase;
+    summary.dataset.reason = outcome.removalStop.reason;
+    for (const [category, text] of Object.entries(removalBatchLines(outcome))) {
+      summary.append(el('div', 'removal-' + category, text));
+    }
+    card.append(summary);
+  } else if (Array.isArray(outcome?.result)) {
+    // An interrupted removal has specific recovery paths below. It does not
+    // establish that those files were edited or missing before the operation.
+    const ordinary = outcome.result.filter((entry) => !entry?.recoveryFiles?.length);
+    const kept = ordinary.flatMap((entry) => entry?.keptModified ?? []);
+    const missing = ordinary.flatMap((entry) => entry?.missing ?? []);
     if (kept.length > 0) {
       pending.push(
         t(
@@ -201,17 +263,31 @@ export function operationCard(operation, context, onInstall) {
   }
 
   if (outcome?.error) card.append(el('div', 'operation-error', outcome.error));
-  if (outcome?.result?.fontError) card.append(el('p', 'operation-error', outcome.result.fontError));
+  const review = retainedFileReview(outcome);
+  if (review) {
+    const files = el('div', 'removal-files');
+    if (review.partial) files.append(el('strong', 'removal-retained', review.partial));
+    for (const { name, label, preview } of review.groups) {
+      const group = el('div', 'removal-file-' + name);
+      group.append(el('span', null, label));
+      for (const file of preview) group.append(reviewPath(file));
+      files.append(group);
+    }
+    if (review.overflow) files.append(el('span', 'removal-more', review.overflow));
+    card.append(files);
+  }
+  if (outcome?.result?.fontError && outcome.result.fontError !== outcome.error) card.append(el('p', 'operation-error', outcome.result.fontError));
   if (['remove-translator', 'reinstall-translator', 'force-remove-translator'].includes(operation.kind) && Array.isArray(outcome?.result?.warnings)) {
     for (const warning of outcome.result.warnings) card.append(el('p', 'maintenance-safety maintenance-force-warning', warning));
   }
-  const backup = outcome?.result?.backupDirectory ?? outcome?.result?.quarantine ?? outcome?.result?.backupPath ?? outcome?.result?.backup;
-  if (typeof backup === 'string' && backup) {
-    const label = operation.kind === 'force-install-after-cleanup' || operation.kind === 'install-after-cleanup'
-      ? 'ui.maintenance.replacementBackup' : 'ui.maintenance.backupLocation';
-    card.append(el('p', 'operation-backup', t(label, { path: backup })));
+  const backup = operationBackup(outcome);
+  if (backup) {
+    const paths = el('details', 'operation-backup');
+    paths.open = outcome.status !== 'success';
+    paths.append(el('summary', null, t('ui.operation.backupPath')), reviewPath(backup.path));
+    card.append(paths);
   }
-  if (operation.kind === 'force-remove-translator' && typeof backup === 'string' && outcome.status === 'success') {
+  if (operation.kind === 'force-remove-translator' && backup && outcome.status === 'success') {
     card.append(el('p', 'maintenance-help operation-restore-note', t('ui.maintenance.forceRestore', undefined, 'To restore, close the game and copy the files from the backup’s files folder to the same paths in the game folder.')));
   }
   if (operation.kind === 'reinstall-translator' && outcome?.result?.optionComparison) {
@@ -223,18 +299,33 @@ export function operationCard(operation, context, onInstall) {
   if (outcome?.refreshError) card.append(el('div', 'operation-error', outcome.refreshError));
   if ((outcome?.rollbackFailures ?? []).length > 0) {
     const list = el('ul', 'operation-errors');
-    for (const failure of outcome.rollbackFailures) list.append(el('li', null, `${failure.path}: ${failure.error}`));
+    for (const failure of outcome.rollbackFailures) {
+      if (!modFailure) {
+        const row = el('li');
+        row.append(reviewPath(failure.path), el('span', null, ' · ' + failure.error));
+        if (failure.backup) row.append(el('div', null, t('ui.operation.backupPath')), reviewPath(failure.backup));
+        if (failure.reviewPath) row.append(el('div', null, t('ui.operation.modRecoveryReview')), reviewPath(failure.reviewPath));
+        list.append(row);
+        continue;
+      }
+      const row = el('li', 'mod-recovery-paths');
+      row.append(el('span', null, t('ui.operation.modRecoveryTarget')), reviewPath(failure.path, 'mod-recovery-target'),
+        el('span', null, t('ui.operation.modRecoveryCopy')), failure.backup
+          ? reviewPath(failure.backup, 'mod-recovery-copy')
+          : el('strong', 'mod-recovery-unknown', failure.error));
+      if (failure.reviewPath) row.append(el('span', null, t('ui.operation.modRecoveryReview')),
+        reviewPath(failure.reviewPath, 'mod-recovery-review'));
+      list.append(row);
+    }
     card.append(list);
   }
 
-  const openLog = el('button', 'ghost operation-log-open', t('ui.operation.showLog', undefined, 'Installation log'));
-  openLog.setAttribute('aria-haspopup', 'dialog');
-  openLog.setAttribute('aria-controls', 'installationLogDialog');
-  openLog.addEventListener('click', () => window.dispatchEvent(new Event('indiedeck:open-installation-log')));
-  (outcome ? card : head).append(openLog);
+  const openLog = logButton(operation);
+  if (!stopped) (outcome ? card : head).append(openLog);
 
   if (outcome) {
     const actions = el('div', 'operation-terminal-actions');
+    if (stopped) actions.append(openLog);
     if (canReviewCompletedCleanup(context, operation)) actions.append(...freshInstallControls(context));
     const conflictReviewId = freshConflictReviewId(context, operation);
     if (conflictReviewId) actions.append(...freshInstallControls(context, { conflictReviewId, previousIncludeFont: outcome.includeFont }));
@@ -242,6 +333,7 @@ export function operationCard(operation, context, onInstall) {
         context?.fontPlan && context.fontRecommendation?.installable && onInstall) {
       const retry = el('button', 'primary operation-retry-font', t('ui.font.retry'));
       retry.disabled = mutationBlocked();
+      describeWriteBlock(retry, context);
       retry.addEventListener('click', () => {
         if (!mutationBlocked() && state.detail === context) onInstall(context.profile.id, context.fontPlan);
       });
@@ -259,10 +351,7 @@ export function operationCard(operation, context, onInstall) {
       retry.addEventListener('click', () => window.dispatchEvent(new CustomEvent('indiedeck:refresh-operation-state')));
       actions.append(retry);
     }
-    const dismiss = el('button', 'ghost', t('ui.operation.dismiss', undefined, 'Dismiss'));
-    dismiss.disabled = Boolean(operation.refreshing);
-    dismiss.addEventListener('click', () => window.dispatchEvent(new CustomEvent('indiedeck:dismiss-operation')));
-    actions.append(dismiss);
+    actions.append(dismissButton(operation));
     card.append(actions);
   }
 
@@ -277,7 +366,7 @@ export function operationCard(operation, context, onInstall) {
  * uninstall action is deliberately NOT here: the fixed bar carries only safe,
  * frequently used controls.
  */
-export function renderHeader(panel, ctx, _refresh, onInstall) {
+export function renderHeader(panel, ctx, refresh, onInstall) {
   const { profile } = ctx;
 
   const sticky = el('div', 'detail-sticky');
@@ -322,9 +411,56 @@ export function renderHeader(panel, ctx, _refresh, onInstall) {
   });
   actions.append(openFolder);
   appendTranslationFilesButton(actions, ctx);
+  appendTranslationMemoryButton(actions, profile);
 
   inner.append(actions);
-  if (state.operation?.gameId === profile.id) inner.append(operationCard(state.operation, ctx, onInstall));
+  const pendingKey = gameWriteBlockKey(ctx);
+  const operation = state.operation?.gameId === profile.id ? state.operation : null;
+  const mergeStop = sameWriteHold(operation?.outcome, ctx);
+  if (pendingKey) {
+    const notice = el('div', 'game-write-pending');
+    notice.dataset.reason = pendingKey.split('.').at(-1);
+    if (ctx.recoveryPriority) notice.dataset.priority = ctx.recoveryPriority;
+    const reason = el('span', 'game-write-reason', t(pendingKey));
+    reason.id = 'gameWritePendingReason';
+    reason.setAttribute('role', 'status');
+    if ((ctx.pendingOperationKey && ctx.pendingOperationKey !== pendingKey) ||
+        (ctx.recoveryPriority === 'switch' && ctx.modRemovalReview?.progress)) {
+      reason.append(el('span', 'game-write-order', t('ui.maintenance.recoveryOrder')));
+    }
+    const recheck = el('button', 'ghost game-write-refresh', t('ui.maintenance.checkAgain'));
+    recheck.disabled = mutationBlocked();
+    recheck.setAttribute('aria-describedby', reason.id);
+    recheck.addEventListener('click', async () => {
+      if (state.detail !== ctx || mutationBlocked() || recheck.disabled || recheck.hasAttribute('aria-busy')) return;
+      if (hasConfigDraft(profile.id)) { setStatus(t('ui.fontHealth.draft'), 'warn'); return; }
+      const restoreFocus = document.activeElement === recheck;
+      // A disabled button immediately loses focus. Keep the live button
+      // focused during the read, while refusing repeat requests.
+      recheck.setAttribute('aria-busy', 'true');
+      recheck.setAttribute('aria-disabled', 'true');
+      try { await refresh({ background: true }); }
+      finally {
+        if (recheck.isConnected) {
+          recheck.removeAttribute('aria-busy');
+          recheck.removeAttribute('aria-disabled');
+          recheck.disabled = mutationBlocked();
+        }
+        if (restoreFocus && state.selected === profile.id && document.activeElement === document.body) {
+          document.querySelector('#detail .game-write-refresh, #detail .operation-log-open')?.focus({ preventScroll: true });
+        }
+      }
+    });
+    notice.append(reason);
+    if (mergeStop) {
+      notice.dataset.held = 'true';
+      const controls = el('div', 'game-write-actions');
+      controls.append(recheck, logButton(operation), dismissButton(operation));
+      notice.append(controls);
+    } else notice.append(recheck);
+    inner.append(notice);
+  }
+  if (operation && !mergeStop) inner.append(operationCard(operation, ctx, onInstall));
   sticky.append(inner);
   panel.append(sticky);
 
@@ -558,6 +694,7 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
     const button = el('button', 'ghost font-upgrade', label('upgrade'));
     button.setAttribute('aria-haspopup', 'dialog');
     button.disabled = mutationBlocked();
+    describeWriteBlock(button, ctx);
     button.addEventListener('click', () => {
       if (hasConfigDraft(gameId)) { setStatus(label('draft'), 'warn'); return; }
       void reviewFontUpgrade(ctx, button);
@@ -568,6 +705,7 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
   if (health.canStage) {
     const button = el('button', 'ghost font-system', label('trySystem'));
     button.disabled = mutationBlocked();
+    describeWriteBlock(button, ctx);
     button.addEventListener('click', () => reviewSystemFallback(gameId));
     actions.append(button);
     card.append(el('p', 'font-help', label('systemHelp')));
@@ -575,6 +713,7 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
   if (health.reviewExisting && bundle) {
     const button = el('button', 'ghost font-review-existing', t('ui.font.reviewExisting'));
     button.disabled = mutationBlocked();
+    describeWriteBlock(button, ctx);
     button.addEventListener('click', () => {
       if (state.detail === ctx) reviewExistingFallback(gameId, bundle.file);
     });
@@ -591,17 +730,18 @@ export function renderFontRecommendation(panel, ctx, refresh, onInstall) {
     );
     const blockReason = fontPlan.installBlockReason ?? recommendation.blockReason;
     install.disabled = mutationBlocked() || !recommendation.installable || Boolean(blockReason);
+    describeWriteBlock(install, ctx);
     install.addEventListener('click', () => {
       if (mutationBlocked() || !recommendation.installable || blockReason || state.detail !== ctx) return;
       if (hasConfigDraft(gameId)) { setStatus(label('draft'), 'warn'); return; }
       onInstall(ctx.profile.id, fontPlan);
     });
     actions.append(install);
-    if (blockReason) card.append(el('p', 'font-block-reason', blockReason));
+    if (blockReason && !gameWriteBlockKey(ctx)) card.append(el('p', 'font-block-reason', blockReason));
     card.append(el('p', 'font-help', recommendation.alreadyPresent ? t('ui.font.linkHelp') : t('ui.font.standalone')));
   } else if (recommendation.status === 'recommended' && !ctx.profile.installedTranslators.length) {
     card.append(el('p', 'font-help', t(recommendation.alreadyPresent ? 'ui.font.existingHelp' : 'ui.font.withTranslator')));
-  } else if (recommendation.blockReason && health.allowInstall) {
+  } else if (recommendation.blockReason && health.allowInstall && !gameWriteBlockKey(ctx)) {
     card.append(
       el(
         'p',
@@ -639,6 +779,7 @@ function finding(node, item) {
 
 function planCard(plan, context, onInstall) {
   const gameId = context.profile.id;
+  const pending = gameWriteBlockKey(context);
   const card = el('div', `plan${plan.viable ? '' : ' blocked'}`);
   const head = el('div', 'plan-head');
   head.append(el('span', 'plan-title', `${plan.translatorName} ${plan.version}`));
@@ -656,13 +797,14 @@ function planCard(plan, context, onInstall) {
     if (install) {
       install.disabled = mutationBlocked() || Boolean(selected.installBlockReason);
       install.setAttribute('aria-describedby', reasonId);
+      describeWriteBlock(install, context);
     }
     reason.textContent = selected.installBlockReason ?? '';
-    reason.hidden = !selected.installBlockReason;
+    reason.hidden = Boolean(pending) || !selected.installBlockReason;
   };
 
   const freshBlock = plan.afterForceCleanup && freshInstallBlockKey(context);
-  if (freshBlock) {
+  if (freshBlock && !pending) {
     head.append(el('span', 'pill err install', t('ui.plan.blocked', undefined, 'blocked')));
     head.append(el('span', 'plan-sub install-block-reason', t(freshBlock)));
   } else if (plan.afterForceCleanup && plan.viable) {
@@ -670,7 +812,7 @@ function planCard(plan, context, onInstall) {
   } else if (plan.viable) {
     install = el('button', 'primary install', t('ui.plan.install', undefined, 'Install'));
     install.addEventListener('click', () => {
-      if (mutationBlocked() || selected.installBlockReason) return;
+      if (mutationBlocked() || pending || selected.installBlockReason) return;
       onInstall(selected);
     });
     head.append(install);
@@ -703,6 +845,7 @@ function planCard(plan, context, onInstall) {
     checkbox.className = 'include-font';
     checkbox.checked = includeFont;
     checkbox.disabled = mutationBlocked() || !plan.viable || !plan.withoutFontPlanId;
+    describeWriteBlock(checkbox, context);
     checkbox.addEventListener('change', () => {
       if (mutationBlocked()) {
         checkbox.checked = includeFont;
@@ -720,7 +863,7 @@ function planCard(plan, context, onInstall) {
     );
     const helpId = `font-choice-${String(plan.id).replace(/[^a-zA-Z0-9_-]/g, '-')}`;
     help.id = helpId;
-    checkbox.setAttribute('aria-describedby', helpId);
+    if (!pending) checkbox.setAttribute('aria-describedby', helpId);
     card.append(label, help);
   }
 
@@ -756,7 +899,13 @@ export function renderPlans(panel, ctx, refresh, onInstall, onUninstall) {
   // every managed file, so it lives with the translator plans it undoes.
   if (ctx.receipts?.length > 0) {
     const remove = el('button', 'ghost uninstall', t('ui.detail.uninstall', undefined, 'Uninstall IndieDeck changes'));
-    remove.disabled = mutationBlocked();
+    const savePending = ctx.xunityPaths?.status === 'interrupted';
+    const review = ctx.modInstallationReview;
+    const held = review?.status === 'unsafe' || review?.items.some(item => ctx.receipts.some(receipt =>
+      receipt.kind === 'mod' && receipt.componentId === item.name));
+    remove.disabled = mutationBlocked() || savePending || Boolean(held);
+    if (savePending) remove.title = t('core.paths.interrupted');
+    else if (held) remove.title = t('ui.mods.installPending');
     remove.addEventListener('click', () => onUninstall(ctx.profile.id));
     if (maintenance) {
       const whole = el('div', 'maintenance-actions maintenance-uninstall');
@@ -771,53 +920,198 @@ export function renderPlans(panel, ctx, refresh, onInstall, onUninstall) {
 
 /* ----------------------------------------------------------------- mods */
 
+function appendRemovalPreview(card, preview) {
+  const label = (key, params) => t('ui.modRemovalReview.preview.' + key, params);
+  card.dataset.action = preview.action;
+  const block = el('div', 'mod-review-preview');
+  block.append(el('strong', 'mod-review-action', label('action.' + preview.action)));
+  if (preview.action === 'hold') {
+    card.dataset.reason = preview.reason;
+    block.append(el('div', 'mod-review-reason', label('reason.' + preview.reason)));
+  } else {
+    block.append(el('div', 'mod-review-counts', label('counts', { copies: preview.copies, retained: preview.retained })));
+    function appendFile(operation, path) {
+      const row = el('div', 'mod-review-file');
+      row.dataset.operation = operation;
+      row.append(el('span', null, label('file.' + operation)), el('code', null, path));
+      block.append(row);
+    }
+    for (const file of preview.files) {
+      if (!file.alreadyRestored) appendFile(file.replace ? 'replace' : 'restore', file.path);
+      if (file.remove) appendFile('remove', file.remove);
+      for (const directory of file.directories ?? []) appendFile('directory', directory);
+    }
+  }
+  card.append(block);
+}
+
+function appendRemovalReview(panel, ctx, refresh) {
+  const { modRemovalReview: review, modRemovalRevision, profile } = ctx;
+  if (!review || review.status === 'clear') return;
+  const label = (key, params) => t('ui.modRemovalReview.' + key, params);
+  const card = el('details', 'mod-removal-review');
+  card.dataset.status = review.status;
+  const summary = el('summary');
+  summary.append(el('strong', null, label(review.progress ? 'progressTitle' : 'title')));
+  if (review.status === 'incomplete' || review.folders.length) {
+    summary.append(el('span', null, review.status === 'incomplete' ? label('partial') : label('folders', { count: review.folders.length })));
+  }
+  card.append(summary);
+  if (review.progress) {
+    card.dataset.phase = review.progress.phase;
+    card.append(el('p', 'mod-review-progress', label('progress.' + review.progress.phase)));
+  }
+  if (review.preview) appendRemovalPreview(card, review.preview);
+  const { preview } = review;
+  const eligible = ctx.recoveryPriority !== 'switch' && Number.isSafeInteger(modRemovalRevision) && review.status === 'found';
+  const canClean = eligible && ['keep', 'cleanup'].includes(preview?.action);
+  const mixed = preview?.action === 'restore' && preview.includesOriginals === true;
+  const canRestore = eligible && preview?.action === 'restore' && preview.canRestore === true &&
+    preview.files.length > 0 && (mixed || preview.files.every(file =>
+      !file.replace && file.remove === undefined && !file.alreadyRestored && !file.directories?.length));
+  const action = canRestore ? 'restore' : canClean ? 'cleanup' : undefined;
+  const note = action ? action + (mixed ? '.originalsScope' : '.scope') : preview?.action === 'restore' ? 'restore.unavailable'
+    : review.progress ? 'progressNote' : 'disclaimer';
+  card.append(el('p', null, label(note)));
+  function issues(parent, codes) {
+    for (const code of codes) parent.append(el('div', 'mod-review-issue', label('issue.' + code)));
+  }
+  issues(card, review.issues);
+  for (const folder of review.folders) {
+    const row = el('div', 'mod-review-folder');
+    row.append(el('code', null, folder.path));
+    if (folder.copies) row.append(el('span', null, label('count', { count: folder.copies })));
+    else if (!folder.issues.length) row.append(el('span', null, label('empty')));
+    issues(row, folder.issues);
+    card.append(row);
+  }
+  if (action) {
+    const button = el('button', 'ghost mod-review-' + action, label(action + (mixed ? '.originalsButton' : '.button')));
+    if (mixed) button.dataset.originals = 'true';
+    button.type = 'button';
+    button.disabled = mutationBlocked();
+    button.addEventListener('click', async () => {
+      if (button.disabled || !button.isConnected || mutationBlocked() || state.selected !== profile.id) return;
+      button.disabled = true;
+      let message, tone;
+      try {
+        const result = await api.mods[action](profile.id, modRemovalRevision);
+        message = result.cancelled ? label(action + '.cancelled') : label(action + (mixed ? '.originalsDone' : '.done'), result);
+        tone = result.cancelled ? undefined : 'ok';
+      } catch (error) {
+        message = error.message;
+        tone = 'err';
+      }
+      // Even cancellation consumes this review. Never re-enable the old button.
+      if (state.selected !== profile.id) return;
+      await refresh({ keepScroll: true });
+      if (state.selected === profile.id) setStatus(message, tone);
+    });
+    card.append(button);
+  }
+  panel.append(card);
+}
+
 export function renderMods(panel, ctx, refresh) {
   const { profile, hosts, mods } = ctx;
   panel.append(
     el(
       'h3',
       null,
-      hosts.length > 0
-        ? t('ui.detail.modsWithHosts', { hosts: hosts.map((h) => h.dir).join(', ') }, 'Mods · {hosts}')
+      hosts.length === 1
+        ? t('ui.detail.modsWithHosts', { hosts: hosts[0].name + ' · ' + hosts[0].dir }, 'Mods · {hosts}')
         : t('ui.detail.mods', undefined, 'Mods'),
     ),
   );
 
+  appendRemovalReview(panel, ctx, refresh);
+  appendInstallationReview(panel, ctx, refresh, reviewPath);
+  appendModProfiles(panel, profile, refresh);
   if (hosts.length === 0) {
     panel.append(el('div', 'plan-sub', t('ui.detail.noModHost', undefined, 'No mod host yet — install a loader above first.')));
     return;
   }
 
+  const install = el('div', 'mod-install');
+  const unsafeInstall = ctx.modInstallationReview?.status === 'unsafe';
+  const select = el('select');
+  select.id = 'modInstallHost';
+  const folder = host => host.dir.replace(/\\/g, '/').toLowerCase();
+  const shared = host => hosts.some(other => other !== host && folder(other) === folder(host));
+  if (hosts.length > 1) {
+    const label = el('label', null, t('ui.mods.installHost'));
+    label.htmlFor = select.id;
+    const empty = el('option', null, t('ui.mods.selectHost'));
+    empty.value = '';
+    select.append(empty);
+    for (const host of hosts) {
+      const option = el('option', null, host.name + ' · ' + host.dir);
+      option.value = host.loaderId;
+      option.disabled = shared(host);
+      select.append(option);
+    }
+    install.append(label, select);
+  }
+  const selectedHost = () => hosts.length === 1 ? hosts[0] : hosts.find(host => host.loaderId === select.value);
   const addMod = el('button', 'ghost', `+  ${t('ui.detail.addMod', undefined, 'Add mod from file')}`);
-  addMod.disabled = mutationBlocked();
+  addMod.id = 'modAdd';
+  addMod.type = 'button';
+  let adding = false;
+  function syncInstall() {
+    const host = selectedHost();
+    select.disabled = adding || mutationBlocked() || unsafeInstall;
+    select.title = host ? host.name + ' · ' + host.dir : t('ui.mods.selectHost');
+    addMod.disabled = select.disabled || !host || shared(host);
+    if (unsafeInstall) addMod.title = t('ui.mods.installPending');
+    describeWriteBlock(addMod, ctx);
+  }
+  select.addEventListener('change', syncInstall);
+  syncInstall();
   addMod.addEventListener('click', async () => {
-    if (mutationBlocked()) return;
+    const host = selectedHost();
+    if (adding || !addMod.isConnected || state.selected !== profile.id || mutationBlocked() || unsafeInstall || gameWriteBlockKey(ctx) || !host || shared(host)) return;
+    adding = true;
+    syncInstall();
     try {
-      const updated = await api.mods.add(profile.id);
-      if (updated) {
+      const updated = await api.mods.add(profile.id, { loaderId: host.loaderId, dir: host.dir });
+      if (updated && state.selected === profile.id) {
+        select.value = '';
         ctx.mods = updated;
         await refresh({ keepScroll: true });
       }
     } catch (err) {
-      setStatus(err.message, 'err');
+      select.value = '';
+      if (state.selected === profile.id) setStatus(err.message, 'err');
+    } finally {
+      adding = false;
+      if (addMod.isConnected) syncInstall();
     }
   });
-  panel.append(addMod);
+  install.append(addMod);
+  if (hosts.some(shared)) install.append(el('div', 'mod-install-warning', t('ui.mods.sharedHost')));
+  panel.append(install);
 
   if (mods.length === 0) panel.append(el('div', 'plan-sub', t('ui.detail.noMods', undefined, 'Nothing installed here yet.')));
 
   for (const mod of mods) {
     const row = el('div', 'mod');
     const toggle = el('button', `toggle${mod.enabled ? ' on' : ''}`);
-    toggle.disabled = mutationBlocked();
-    toggle.title = mod.enabled ? t('ui.plan.blocked', undefined, 'blocked') : '';
+    const pending = heldModInstallation(ctx, mod);
+    toggle.disabled = mutationBlocked() || Boolean(pending);
+    toggle.title = pending ? t('ui.mods.installPending') : t(mod.enabled ? 'ui.mods.disable' : 'ui.mods.enable', { name: mod.name, loader: mod.loaderId });
+    toggle.setAttribute('aria-label', toggle.title);
+    toggle.setAttribute('aria-pressed', String(mod.enabled));
+    describeWriteBlock(toggle, ctx);
     toggle.addEventListener('click', async () => {
       try {
-        if (mutationBlocked()) return;
-        ctx.mods = await api.mods.toggle(profile.id, mod.id, !mod.enabled);
+        if (pending || mutationBlocked() || gameWriteBlockKey(ctx) || !toggle.isConnected || state.selected !== profile.id) return;
+        toggle.disabled = true;
+        ctx.mods = await api.mods.toggle(profile.id, mod.id, !mod.enabled, { loaderId: mod.loaderId, file: mod.file });
         await refresh({ keepScroll: true });
       } catch (err) {
         setStatus(err.message, 'err');
+      } finally {
+        if (toggle.isConnected) toggle.disabled = mutationBlocked() || Boolean(gameWriteBlockKey(ctx));
       }
     });
     row.append(toggle, el('span', null, mod.name), el('span', 'host', mod.loaderId));

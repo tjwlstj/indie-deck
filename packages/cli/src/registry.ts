@@ -8,6 +8,11 @@
  */
 
 import { t } from '@indiedeck/core';
+import { cmdLocalService } from './local-service.ts';
+import { cmdServiceLaunch } from './service-launch.ts';
+import { cmdOcrLaunch } from './ocr-launch.ts';
+import { cmdTranslationMemory } from './translation-memory.ts';
+import { cmdModProfiles } from './mod-profiles.ts';
 import {
   cmdCheck,
   cmdConfig,
@@ -27,7 +32,7 @@ import {
 
 export type CommandGroup = 'library' | 'translation' | 'mods' | 'registry';
 
-export interface CommandDef {
+interface CommandDetails {
   name: string;
   aliases?: string[];
   group: CommandGroup;
@@ -38,8 +43,12 @@ export interface CommandDef {
   summary: string;
   /** Flags shown under the summary, dimmed. Not translated: they are literal. */
   flags?: string;
-  run: (ctx: Ctx) => Promise<number>;
 }
+
+export type CommandDef = CommandDetails & (
+  | { standalone: true; run: (ctx: Omit<Ctx, 'reg'>) => Promise<number> }
+  | { standalone?: false; run: (ctx: Ctx) => Promise<number> }
+);
 
 export const COMMANDS: CommandDef[] = [
   {
@@ -112,12 +121,52 @@ export const COMMANDS: CommandDef[] = [
     run: cmdPlan,
   },
   {
+    name: 'local-service',
+    standalone: true,
+    group: 'translation',
+    args: '<ollama|llama.cpp> <origin>',
+    summaryKey: 'cli.localService.summary',
+    summary: 'Preview a local service request offline. Use --check to send one GET.',
+    flags: '[--dry-run | --check] [--json]',
+    run: cmdLocalService,
+  },
+  {
+    name: 'service-launch',
+    standalone: true,
+    group: 'translation',
+    args: '<provider> <port>',
+    summaryKey: 'cli.serviceLaunch.summary',
+    summary: 'Preview local Ollama or llama.cpp startup settings. This command never starts a server.',
+    flags: '--exe <path> [--model <path>] [--dry-run] [--json]',
+    run: cmdServiceLaunch,
+  },
+  {
+    name: 'ocr-launch',
+    standalone: true,
+    group: 'translation',
+    args: '<mort|lunatranslator>',
+    summaryKey: 'cli.ocr.summary',
+    summary: 'Preview an OCR tool. The CLI never starts the tool or saves a link.',
+    flags: '--exe <path> [--dry-run] [--json]',
+    run: cmdOcrLaunch,
+  },
+  {
+    name: 'memory',
+    standalone: true,
+    group: 'translation',
+    args: '<game>',
+    summaryKey: 'cli.translationMemory.summary',
+    summary: 'Review an indexed game’s offline memory and glossary. Pipe one JSON request on stdin.',
+    flags: '[--write] [--json] < request.json',
+    run: cmdTranslationMemory,
+  },
+  {
     name: 'install',
     group: 'translation',
     args: '<game|path>',
     summaryKey: 'cli.help.install',
     summary: 'Install the best plan (loader + translator + config)',
-    flags: '--translator id --variant id --version v --dry-run --yes --allow-run',
+    flags: '--translator id --variant id --version v --lang ko --from ja --endpoint id --stable-only --dry-run --yes --allow-run',
     run: cmdInstall,
   },
   {
@@ -126,7 +175,7 @@ export const COMMANDS: CommandDef[] = [
     args: '<game>',
     summaryKey: 'cli.help.config',
     summary: 'Read or change translator settings by semantic id, checked against the version actually installed',
-    flags: '--set id=value --dry-run --expert --reveal --providers',
+    flags: '--paths | --compare-paths | --select-host <host> [--set id=value ...] [--dry-run] | --check-recovery | --resolve-recovery <keep|restore> [--dry-run] | --set id=value --dry-run --expert --reveal --providers',
     run: cmdConfig,
   },
   {
@@ -142,11 +191,21 @@ export const COMMANDS: CommandDef[] = [
   {
     name: 'mods',
     group: 'mods',
-    args: 'list|add|enable|disable <game> [mod]',
+    args: 'list|installations|recovery|add|enable|disable <game|path> [mod]',
     summaryKey: 'cli.help.mods',
-    summary: 'List mods across every host, install one from a file, or toggle one',
-    flags: '--loader id --name id --dry-run',
+    summary: 'List, add or toggle mods. Review interrupted installs with installations and removal copies with recovery.',
+    flags: '--loader <id> --name <id> --dry-run',
     run: cmdMods,
+  },
+  {
+    name: 'mod-profiles',
+    standalone: true,
+    group: 'mods',
+    args: '<game|path>',
+    summaryKey: 'cli.modProfiles.summary',
+    summary: 'Compare mod profiles, save setups and switch or recover verified mods. Empty input lists profiles and recovery.',
+    flags: '[--write | --switch] [--json] < request.json',
+    run: cmdModProfiles,
   },
   {
     name: 'registry',

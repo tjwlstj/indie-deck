@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { compareVersions } from '@indiedeck/core';
+import { canApplyXUnityFont, compareVersions, inspectXUnityPaths } from '@indiedeck/core';
 import type { GameConfig, GameProfile, InstallReceipt, ReceiptEvidence, TranslatorInstallEvidence, TranslatorPlan } from '@indiedeck/core';
 import { inspectLaunchDirectory } from './launch-target-guard.ts';
 import { readSafeRemovalReceipts } from './receipt-guard.ts';
@@ -146,5 +146,6 @@ export async function fontWriteBlockKey(
     evidence.modifiedOwnedPaths.some((value) => value !== config.location.path) ||
     (evidence.healthIssues.includes('managed-drift') && evidence.modifiedOwnedPaths.length === 0) ||
     (evidence.assemblyVersions.length && evidence.receipts.some((record) => !record.version || compareVersions(record.version, evidence.assemblyVersions[0]!.version) !== 0))) return 'payload';
+  if (!canApplyXUnityFont(await inspectXUnityPaths(profile), plan.variantId, configStep.dest)) return 'config';
   return blocked;
 }

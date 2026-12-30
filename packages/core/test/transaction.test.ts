@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import zlib from 'node:zlib';
 import { detectGame } from '../src/detect/index.ts';
-import { applyPlan, readReceipts, uninstallReceipt, writeReceipt } from '../src/install/apply.ts';
+import { applyPlan, readReceipts, receiptStoragePath, uninstallReceipt, writeReceipt } from '../src/install/apply.ts';
 import { resolvePlans } from '../src/resolve/index.ts';
 import { FileTransaction, withTransaction } from '../src/install/transaction.ts';
 import { installModFromFile } from '../src/mods/index.ts';
@@ -106,7 +106,7 @@ test('XUnity reinstall keeps a previous font and INI out of both ZIP writes and 
   const payload = makeZip([plugin, font.toUpperCase(), config].map(name => ({ name, data: Buffer.from('from ZIP') })));
   const download = plan.steps.find(s => s.action === 'download')!;
   download.source = { type: 'url', url: 'https://builds.bepinex.dev/indiedeck-fixture/translator.zip' };
-  t.mock.method(globalThis, 'fetch', async () => new Response(payload));
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array(payload)));
   const result = await applyPlan(plan, { cacheDir: path.join(tmp, 'retained-cache') });
   assert.deepEqual(result.filesWritten, [plugin]);
   assert.deepEqual(result.receipts.flatMap(r => r.entries.map(e => e.path)), [plugin]);
@@ -138,6 +138,19 @@ function rpgGame(name: string): string {
     'data/System.json': JSON.stringify({ gameTitle: 'Demo' }),
   });
 }
+
+test('verified successive writes retain the first backup and reverse both writes', async () => {
+  const root = fs.mkdtempSync(path.join(tmp, 'verified-repeated-'));
+  fs.writeFileSync(path.join(root, 'mod.bin'), 'first');
+  const tx = new FileTransaction({ root, backupDir: '.indiedeck/backups', verifyBackups: true });
+  const one = await tx.write('mod.bin', 'second');
+  const two = await tx.write('mod.bin', 'third');
+  assert.equal(two.backup, one.backup);
+  assert.equal(two.backupSha256, crypto.createHash('sha256').update('first').digest('hex'));
+  assert.equal(fs.readFileSync(path.join(root, one.backup!), 'utf8'), 'first');
+  assert.equal((await tx.rollback()).status, 'complete');
+  assert.equal(fs.readFileSync(path.join(root, 'mod.bin'), 'utf8'), 'first');
+});
 
 /* ------------------------------------------------------------------ §81 */
 
@@ -171,6 +184,50 @@ test('removing an RPG Maker plugin restores plugins.js byte for byte', async () 
 });
 
 /* ------------------------------------------------------------------ §11 */
+
+test('a managed collision late in a ZIP blocks the whole mod before backups and registry changes', async () => {
+  const root = rpgGame('rpg-claimed');
+  const single = path.join(tmp, 'Claimed.js');
+  await fsp.writeFile(single, '// original mod');
+  const profile = detectGame(reg, root)!;
+  await installModFromFile(reg, profile, single);
+  const archive = path.join(tmp, 'multi.zip');
+  await fsp.writeFile(archive, makeZip(['NewThing.js', 'Community_Basic.js', 'Claimed.js'].map(name => ({
+    name, data: Buffer.from('// changed'),
+  }))));
+  const snapshot = () => fs.readdirSync(root, { recursive: true, encoding: 'utf8' }).sort().map(name => {
+    const file = path.join(root, name);
+    const st = fs.lstatSync(file, { bigint: true });
+    return [name, st.ino, st.mtimeNs, st.isFile() ? fs.readFileSync(file) : undefined];
+  });
+  const before = snapshot();
+  for (const dryRun of [true, false]) {
+    await assert.rejects(installModFromFile(reg, profile, archive, {
+      dryRun, confirmOverwrites: async () => assert.fail('a protected file cannot be approved'),
+    }), { message: 'ui.mods.claimed' });
+    assert.deepEqual(snapshot(), before);
+  }
+});
+
+test('changing the ZIP during approval cannot substitute a different file list', async () => {
+  const root = rpgGame('rpg-changed-zip');
+  const archive = path.join(tmp, 'changing.zip');
+  const profile = detectGame(reg, root)!;
+  const file = 'js/plugins/Community_Basic.js';
+  const original = await fsp.readFile(path.join(root, file));
+  const zip = (name: string) => makeZip([{ name, data: Buffer.from('// replace') }]);
+  await fsp.writeFile(archive, zip('./Community_Basic.js'));
+  await assert.rejects(installModFromFile(reg, profile, archive, {
+    confirmOverwrites: async files => {
+      assert.deepEqual(files, [file]);
+      await fsp.writeFile(archive, zip('Other.js'));
+      return true;
+    },
+  }), { message: 'ui.mods.stale' });
+  assert.deepEqual(await fsp.readFile(path.join(root, file)), original);
+  assert.equal(fs.existsSync(path.join(root, 'js/plugins/Other.js')), false);
+  assert.equal(fs.existsSync(path.join(root, '.indiedeck')), false);
+});
 
 test('a mod that overwrites an existing file restores it on uninstall', async () => {
   const root = rpgGame('rpg-overwrite');
@@ -276,6 +333,153 @@ test('rollback reports a missing backup instead of claiming complete restoration
   assert.deepEqual(report.failures.map((failure) => failure.path), ['keep.txt']);
   assert.equal(await fsp.readFile(path.join(root, 'keep.txt'), 'utf8'), 'changed');
 });
+
+const originalIni = Buffer.from('original-private-ini');
+const plannedIni = Buffer.from('intended-private-update');
+const guard = { expectedOriginal: originalIni, conflictMessage: 'stale config' };
+
+function guardedFixture(name: string) {
+  const root = makeGame('guard-' + name, { 'settings.ini': originalIni });
+  return { root, file: path.join(root, 'settings.ini'), tx: new FileTransaction({ root, backupDir: '.indiedeck/backups' }) };
+}
+
+test('guarded backup creation is exclusive even when the destination appears during copy', async t => {
+  const { file, tx } = guardedFixture('exclusive-backup');
+  const copy = fsp.cp;
+  let backup = '';
+  t.mock.method(fsp, 'cp', async (...args: Parameters<typeof copy>) => {
+    backup = String(args[1]);
+    await fsp.writeFile(backup, 'racing writer', { flag: 'wx' });
+    return copy(...args);
+  });
+  await assert.rejects(tx.write('settings.ini', plannedIni, guard));
+  assert.equal((await tx.rollback()).attempted, 0);
+  assert.deepEqual(await fsp.readFile(file), originalIni);
+  assert.equal(await fsp.readFile(backup, 'utf8'), 'racing writer');
+});
+
+for (const change of ['edit', 'prefix', 'replace', 'link', 'backup-edit', 'backup-replace', 'backup-link'] as const) {
+  test('guarded rollback refuses ' + change + ' after a completed write', async () => {
+    const { root, file, tx } = guardedFixture(change);
+    const entry = await tx.write('settings.ini', plannedIni, guard);
+    assert.doesNotMatch(JSON.stringify(entry), /private/);
+    const backup = path.join(root, entry.backup!);
+    const chosen = change.startsWith('backup-') ? backup : file;
+    if (change.endsWith('replace')) {
+      await fsp.rename(chosen, chosen + '.old');
+      await fsp.copyFile(chosen + '.old', chosen);
+    } else if (change.endsWith('link')) await fsp.link(chosen, chosen + '.link');
+    else await fsp.writeFile(chosen, change === 'prefix' ? plannedIni.subarray(0, 4) : 'another-private-edit');
+    const before = await fsp.readFile(file), retained = await fsp.readFile(backup);
+    const report = await tx.rollback();
+    assert.equal(report.status, 'partial');
+    assert.equal(report.completed, 0);
+    assert.doesNotMatch(JSON.stringify(report), /private/);
+    assert.deepEqual(await fsp.readFile(file), before);
+    assert.deepEqual(await fsp.readFile(backup), retained);
+  });
+}
+
+for (const partial of [Buffer.alloc(0), plannedIni.subarray(0, 5), plannedIni, originalIni, Buffer.from('unrelated')] as const) {
+  test('failed guarded write restores only a proven result of length ' + partial.length, async t => {
+    const { file, tx } = guardedFixture('partial-' + partial.length);
+    const write = fsp.writeFile;
+    let restores = 0;
+    t.mock.method(fsp, 'writeFile', async (...args: Parameters<typeof write>) => {
+      if (Buffer.isBuffer(args[1]) && args[1].equals(plannedIni)) {
+        await write(args[0], partial);
+        throw new Error('short write');
+      }
+      restores++;
+      return write(...args);
+    });
+    await assert.rejects(tx.write('settings.ini', plannedIni, guard), /short write/);
+    const report = await tx.rollback();
+    const ours = plannedIni.subarray(0, partial.length).equals(partial);
+    assert.equal(report.status, ours || partial.equals(originalIni) ? 'complete' : 'partial');
+    assert.equal(restores, ours ? 1 : 0);
+    assert.deepEqual(await fsp.readFile(file), ours ? originalIni : partial);
+  });
+}
+
+for (const which of ['target', 'backup']) {
+  test('guarded writes recheck the ' + which + ' before returning success', async t => {
+    const { root, file, tx } = guardedFixture('post-' + which);
+    const write = fsp.writeFile;
+    t.mock.method(fsp, 'writeFile', async (...args: Parameters<typeof write>) => {
+      await write(...args);
+      await write(which === 'target' ? file : path.join(root, tx.entries[0]!.backup!), 'external update');
+    });
+    await assert.rejects(tx.write('settings.ini', plannedIni, guard), /stale config/);
+    assert.equal((await tx.rollback()).status, 'partial');
+    assert.equal(await fsp.readFile(file, 'utf8'), which === 'target' ? 'external update' : plannedIni.toString());
+  });
+}
+
+test('a failed first stat after an exclusive open leaves uncertain creation pending', async t => {
+  const { root, tx } = guardedFixture('create-stat');
+  const file = path.join(root, 'new.ini');
+  const open = fsp.open;
+  t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (args[0] === file && args[1] === 'wx') handle.stat = async () => { throw new Error('stat failed'); };
+    return handle;
+  });
+  await assert.rejects(tx.create('new.ini', plannedIni), /stat failed/);
+  assert.equal((await tx.rollback()).status, 'partial');
+  assert.equal(await fsp.readFile(file, 'utf8'), '');
+});
+
+for (const ours of [true, false]) {
+  test('failed exclusive create ' + (ours ? 'removes an exact prefix' : 'keeps an unrelated same-inode edit'), async t => {
+    const { root, tx } = guardedFixture('create-' + ours);
+    const file = path.join(root, 'new.ini');
+    const open = fsp.open;
+    t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (args[0] === file && args[1] === 'wx') {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async () => {
+          await write(plannedIni.subarray(0, 5));
+          if (!ours) await fsp.writeFile(file, 'foreign edit');
+          throw new Error('failed create');
+        };
+      }
+      return handle;
+    });
+    await assert.rejects(tx.create('new.ini', plannedIni), /failed create/);
+    assert.equal((await tx.rollback()).status, ours ? 'complete' : 'partial');
+    if (ours) assert.equal(fs.existsSync(file), false);
+    else assert.equal(await fsp.readFile(file, 'utf8'), 'foreign edit');
+  });
+}
+
+for (const corrupted of ['a.dll', 'b.dll']) {
+  test('verified ZIP rechecks a backup changed after the copy and undoes only published files / ' + corrupted, async t => {
+    const root = makeGame('verified-multiple-' + corrupted, { 'a.dll': 'first', 'b.dll': 'second' });
+    const archive = path.join(root, 'input.zip');
+    await fsp.writeFile(archive, makeZip(['a.dll', 'b.dll'].map(name => ({ name, data: Buffer.from('replacement') }))));
+    const tx = new FileTransaction({ root, backupDir: '.indiedeck/backups', verifyBackups: true });
+    const open = fsp.open;
+    let swapped = false;
+    t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (!swapped && String(args[0]).includes('.indiedeck-unzip-') && args[1] === 'wx') {
+        const [stamp] = await fsp.readdir(path.join(root, '.indiedeck/backups'));
+        fs.writeFileSync(path.join(root, '.indiedeck/backups', stamp!, corrupted), 'changed');
+        swapped = true;
+      }
+      return handle;
+    });
+    await assert.rejects(tx.extract(archive, '.'), /changed/);
+    assert.equal(swapped, true);
+    assert.deepEqual(tx.entries.map(entry => entry.path), corrupted === 'a.dll' ? [] : ['a.dll']);
+    assert.equal((await tx.rollback()).status, 'complete');
+    assert.equal(await fsp.readFile(path.join(root, 'a.dll'), 'utf8'), 'first');
+    assert.equal(await fsp.readFile(path.join(root, 'b.dll'), 'utf8'), 'second');
+    assert.equal(fs.readdirSync(root).some(file => file.startsWith('.indiedeck-unzip-')), false);
+  });
+}
 
 test('the journal marks a displaced file as modify and keeps its backup', async () => {
   const root = makeGame('tx-journal', { 'existing.cfg': 'v1' });
@@ -460,6 +664,101 @@ test('uninstall verifies the backed-up bytes on dry run and force, retaining a c
   assert.equal((await readReceipts(root)).length, 0);
 });
 
+function restoreFileState(file: string) {
+  const { dev, ino, mtimeNs, ctimeNs } = fs.lstatSync(file, { bigint: true });
+  return { dev, ino, mtimeNs, ctimeNs, bytes: fs.readFileSync(file) };
+}
+
+async function fontRestoreFixture(name: string) {
+  const config = 'BepInEx/config/AutoTranslatorConfig.ini';
+  const backup = '.indiedeck/backups/font/AutoTranslatorConfig.ini';
+  const original = '[Behaviour]\r\nFallbackFontTextMeshPro=\r\n';
+  const installed = '[Behaviour]\r\nFallbackFontTextMeshPro=arialuni_sdf_u6000\r\n';
+  const root = makeGame('font-restore-' + name, { [config]: installed, [backup]: original });
+  const receipt = await writeReceipt(root, {
+    kind: 'font', componentId: 'arialuni_sdf_u6000', version: 'local',
+    entries: [{
+      path: config, operation: 'modify', backup,
+      sha256: crypto.createHash('sha256').update(installed).digest('hex'),
+      backupSha256: crypto.createHash('sha256').update(original).digest('hex'),
+    }],
+  });
+  const target = path.join(root, config), source = path.join(root, backup);
+  const record = receiptStoragePath(root, receipt);
+  const before = { target: restoreFileState(target), backup: restoreFileState(source), record: restoreFileState(record) };
+  return { config, original, receipt, target, backup: source, record, before };
+}
+
+for (const scenario of [
+  { code: 'EPERM', failures: 1, attempts: process.platform === 'win32' ? 2 : 1, success: process.platform === 'win32' },
+  { code: 'EBUSY', failures: 2, attempts: 3, success: true },
+  { code: 'EPERM', failures: Infinity, attempts: process.platform === 'win32' ? 4 : 1, success: false },
+  { code: 'ENOSPC', failures: Infinity, attempts: 1, success: false },
+]) {
+  const { code, failures, attempts, success } = scenario;
+  test('font uninstall caps INI rename attempts for ' + code + ' x ' + failures, async (t) => {
+    const f = await fontRestoreFixture(code + '-' + failures);
+    const rename = fsp.rename;
+    let calls = 0;
+    t.mock.method(fsp, 'rename', async (...args: Parameters<typeof rename>) => {
+      const [from, to] = args;
+      if (to === f.target && typeof from === 'string' && path.basename(from).startsWith('.indiedeck-restore-')) {
+        assert.equal(fs.readFileSync(from, 'utf8'), f.original);
+        if (++calls <= failures) throw Object.assign(new Error(code), { code });
+      }
+      return rename(...args);
+    });
+    if (success) {
+      assert.deepEqual((await uninstallReceipt(f.receipt)).restored, [f.config]);
+      assert.equal(fs.readFileSync(f.target, 'utf8'), f.original);
+      assert.equal(fs.existsSync(f.record), false);
+    } else {
+      await assert.rejects(uninstallReceipt(f.receipt), { code });
+      assert.deepEqual(restoreFileState(f.target), f.before.target);
+      assert.deepEqual(restoreFileState(f.record), f.before.record);
+    }
+    assert.equal(calls, attempts);
+    assert.deepEqual(restoreFileState(f.backup), f.before.backup);
+    assert.deepEqual(fs.readdirSync(path.dirname(f.target)), [path.basename(f.target)]);
+  });
+}
+
+for (const slot of ['target', 'backup', 'temporary', 'record'] as const) {
+  for (const change of ['edited', 'replaced with identical bytes']) {
+    test('font uninstall stops after EBUSY if ' + slot + ' was ' + change, async (t) => {
+      const f = await fontRestoreFixture(slot + '-' + change);
+      const rename = fsp.rename;
+      let calls = 0, changed = '';
+      let expected: ReturnType<typeof restoreFileState> | undefined;
+      t.mock.method(fsp, 'rename', async (...args: Parameters<typeof rename>) => {
+        const [from, to] = args;
+        if (to === f.target && typeof from === 'string' && path.basename(from).startsWith('.indiedeck-restore-')) {
+          if (++calls === 1) {
+            changed = slot === 'temporary' ? from : f[slot];
+            if (change === 'edited') {
+              fs.writeFileSync(changed, 'user edit');
+            } else {
+              // Keep the old object alive so the new file cannot reuse its identity.
+              fs.renameSync(changed, changed + '.saved');
+              fs.copyFileSync(changed + '.saved', changed);
+            }
+            expected = restoreFileState(changed);
+            throw Object.assign(new Error('sharing conflict'), { code: 'EBUSY' });
+          }
+        }
+        return rename(...args);
+      });
+      await assert.rejects(uninstallReceipt(f.receipt));
+      assert.equal(calls, 1);
+      assert.ok(expected);
+      assert.deepEqual(restoreFileState(changed), expected);
+      if (slot !== 'record') assert.deepEqual(restoreFileState(f.record), f.before.record);
+      if (slot !== 'target') assert.deepEqual(restoreFileState(f.target), f.before.target);
+      if (slot !== 'backup') assert.deepEqual(restoreFileState(f.backup), f.before.backup);
+    });
+  }
+}
+
 test('uninstall conservatively retains a changed snapshot without a post-write hash', async () => {
   const root = makeGame('tx-handedit-snapshot', { 'Managed/Game.dll': 'baseline' });
   const { entries } = await withTransaction({ root, backupDir: '.indiedeck/backups' }, async (tx) => {
@@ -499,3 +798,27 @@ test('a schemaVersion 1 receipt still uninstalls, and its backups still restore'
   assert.deepEqual(result.restored, ['game.cfg'], 'files with a backup are restored, not deleted');
   assert.equal(await fsp.readFile(path.join(root, 'game.cfg'), 'utf8'), 'the original');
 });
+
+for (const operation of ['copy', 'patch', 'create'] as const) {
+  test('verified loose rollback preserves a same-byte replacement / ' + operation, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'loose-'));
+    const src = path.join(root, 'payload'), target = path.join(root, 'mod.bin');
+    const bytes = Buffer.from('reviewed');
+    fs.writeFileSync(src, bytes);
+    if (operation !== 'create') fs.writeFileSync(target, 'original');
+    const tx = new FileTransaction({ root, backupDir: '.indiedeck/backups', verifyBackups: true });
+    const entry = operation === 'patch' ? await tx.patch('mod.bin', () => 'reviewed')
+      : operation === 'copy' ? await tx.copyIn(src, 'mod.bin', crypto.createHash('sha256').update(bytes).digest('hex'))
+      : await tx.write('mod.bin', bytes);
+    assert.ok(entry);
+    fs.renameSync(target, target + '.earlier');
+    fs.writeFileSync(target, bytes);
+    const before = fs.statSync(target, { bigint: true });
+    const result = await tx.rollback();
+    assert.equal(result.status, 'partial');
+    assert.deepEqual(result.failures.map(item => item.path), ['mod.bin']);
+    assert.equal(fs.statSync(target, { bigint: true }).ino, before.ino);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+    if (operation !== 'create') assert.equal(fs.readFileSync(path.join(root, entry.backup!), 'utf8'), 'original');
+  });
+}

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import { collectTranslatorEvidence } from '../src/health/index.ts';
 import { readReceipts, uninstallReceipt } from '../src/install/apply.ts';
+import { prepareRemovalBatch } from '../src/install/removal-batch.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import type { GameProfile } from '../src/types.ts';
 import { cleanupFixtures, dllWithVersion, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
@@ -98,6 +99,19 @@ test('an intact standalone font overlay is healthy without rewriting the transla
   assert.equal(found.primaryStatus, 'healthy');
   assert.equal(found.uninstallable, true);
   assert.deepEqual(fs.readFileSync(path.join(root, TRANSLATOR_RECEIPT)), receiptBefore);
+});
+
+test('healthy legacy font and translator share the same removal prediction without touching a user atlas', async () => {
+  const root = overlayGame('font-health-prediction', ORIGINAL_CONFIG, false);
+  const prepare = () => prepareRemovalBatch(root, ['Game.exe']);
+  assert.equal(evidence(root).primaryStatus, 'healthy');
+  const planned = await (await prepare()).run({ dryRun: true });
+  assert.equal(planned.stop, undefined);
+  assert.deepEqual(planned.results.map(r => r.keptModified), [[], []]);
+  assert.equal(fs.readFileSync(path.join(root, CONFIG), 'utf8'), FONT_CONFIG);
+  assert.deepEqual(await (await prepare()).run(), planned);
+  assert.equal(fs.readFileSync(path.join(root, FONT), 'utf8'), 'fixture font bundle');
+  assert.equal(fs.readFileSync(path.join(root, BACKUP), 'utf8'), ORIGINAL_CONFIG);
 });
 
 test('a config-only font receipt can reuse an existing unowned bundle', () => {

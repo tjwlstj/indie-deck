@@ -316,7 +316,6 @@ function buildSteps(
   assetSource: AssetSource | undefined,
   font: FontBundle | undefined,
   reg: Registry,
-  preserveConfig = false,
 ): PlanStep[] {
   const steps: PlanStep[] = [];
   const { variant, translator, loaderDef, loaderVersion, loaderInstalled } = candidate;
@@ -483,6 +482,7 @@ function buildSteps(
   }
 
   if (variant.configCandidates?.length) {
+    const preserveConfig = translator.id === 'xunity-autotranslator';
     steps.push(
       step(
         'config',
@@ -765,7 +765,7 @@ export function resolvePlans(reg: Registry, profile: GameProfile, options: Resol
           viable,
           findings,
           ...(preserved ? { preservedFontFile: preserved.file } : {}),
-          steps: buildSteps(candidate, profile, assetSource, font, reg, !!preserved),
+          steps: buildSteps(candidate, profile, assetSource, font, reg),
           config: buildConfig(candidate, options, font, hints),
         };
         if (loader.def) {
@@ -823,6 +823,8 @@ function installedFontTranslatorPlan(
     includeNonViable: false,
   }).find((candidate) => candidate.viable && candidate.steps.some((item) => item.action === 'config'));
   if (!plan || (plan.loader && !plan.loader.alreadyInstalled)) return undefined;
+  // Later candidates are evidence of an older layout, never font destinations.
+  if (current.configPath && current.configPath !== plan.steps.find(item => item.action === 'config')?.dest) return undefined;
   return plan;
 }
 
@@ -897,10 +899,9 @@ export function resolveFontPlan(
   const recommendation = recommendGameFont(reg, profile, options);
   if (!recommendation.installable || !recommendation.bundle) return undefined;
   const font = recommendation.bundle;
-  const installed = profile.installedTranslators.find((entry) => entry.translatorId === 'xunity-autotranslator')!;
   const translatorPlan = installedFontTranslatorPlan(reg, profile, options)!;
   const configStep = translatorPlan.steps.find((item) => item.action === 'config')!;
-  const configPath = installed.configPath ?? configStep.dest;
+  const configPath = configStep.dest;
   if (!configPath) return undefined;
   const steps: PlanStep[] = [];
   if (!recommendation.alreadyPresent) {

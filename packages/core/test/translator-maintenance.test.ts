@@ -6,9 +6,12 @@ import zlib from 'node:zlib';
 import { after, test, type TestContext } from 'node:test';
 import { detectGame } from '../src/detect/index.ts';
 import { readGameConfig, type ConfigSchema } from '../src/config/index.ts';
+import { pendingConfigFile } from '../src/config/xunity-paths.ts';
 import { collectTranslatorEvidence, readReceiptEvidence } from '../src/health/index.ts';
 import { applyPlan, uninstallReceipt } from '../src/install/apply.ts';
+import { removalMarker } from '../src/install/mod-removal-record.ts';
 import { extractZip, readZipEntries } from '../src/install/unzip.ts';
+import { switchMarker } from '../src/mods/switch-guard.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import { resolveFontPlan, recommendGameFont } from '../src/resolve/index.ts';
 import type { InstallReceipt, TranslatorPlan } from '../src/types.ts';
@@ -16,6 +19,7 @@ import { fontWriteBlockKey } from '../../desktop/src/font-guard.ts';
 import { buildTranslationConfigComparison } from '../../desktop/src/translation-config-comparison.ts';
 import { legacyFreshReplacements } from '../../desktop/src/legacy-fresh-replacements.ts';
 import { hasCommittedForceCleanup, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance } from '../../desktop/src/translator-maintenance.ts';
+import type { TranslatorMaintenanceOptions, TranslatorMaintenanceResult } from '../../desktop/src/translator-maintenance.ts';
 import { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
 
 const reg = loadRegistry();
@@ -59,6 +63,18 @@ function game(name: string, extra: Record<string, string | Buffer> = {}) {
   return profile;
 }
 const bytes = (root: string, rel: string) => fs.readFileSync(path.join(root, rel));
+
+test('unresolved XUnity config save prevents cleanup and reinstall without trusting the record contents', async () => {
+  const pending = '.indiedeck/config-write.pending.json';
+  const profile = game('settings-pending', { [pending]: '{"target":"invalid"}' });
+  for (const scope of ['standard', 'force', 'fresh'] as const) {
+    const review = await previewTranslatorMaintenance(reg, profile, {}, scope);
+    assert.equal(review.blockReasonKey, 'ui.maintenance.reason.configPending');
+    assert.equal(review.removeEligible || review.reinstallEligible || review.freshInstallEligible, false);
+  }
+  assert.equal(bytes(profile.path, pending).toString(), '{"target":"invalid"}');
+  assert.equal(bytes(profile.path, CONFIG).toString(), USER_CONFIG);
+});
 
 function crc32(buffer: Buffer): number {
   let crc = 0xffffffff;
@@ -108,7 +124,7 @@ async function withDownload<T>(preview: { context: { plan?: TranslatorPlan } }, 
       }
       if (url === archiveUrl) {
         duringDownload?.();
-        return new Response(body, { headers: { 'content-length': String(size) } });
+        return new Response(body instanceof Blob ? body : new Uint8Array(body), { headers: { 'content-length': String(size) } });
       }
     }
     throw new Error(`Unexpected fixture download ${url}`);
@@ -124,6 +140,108 @@ function own(profile: ReturnType<typeof game>, entries: InstallReceipt['entries'
 function createEntries(root: string, names: string[]): InstallReceipt['entries'] {
   return names.map((rel) => ({ path: rel, operation: 'create', sha256: sha256(bytes(root, rel)) }));
 }
+
+const MELON_CONFIG = 'AutoTranslator/Config.ini';
+const OLD_CONFIG = 'UserData/AutoTranslatorConfig.ini';
+const MELON_PLUGIN = 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll';
+const OTHER_SETTINGS = '[General]\r\nLanguage=ja\r\n[DeepLLegitimate]\r\nApiKey=fixture-only-other-key\r\n';
+
+function maintenanceTree(root: string) {
+  return fs.readdirSync(root, { recursive: true, encoding: 'utf8' }).sort().map(rel => {
+    const stat = fs.lstatSync(path.join(root, rel), { bigint: true });
+    return [rel, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.isFile() ? sha256(bytes(root, rel)) : null];
+  });
+}
+
+for (const mode of ['remove', 'reinstall', 'force-remove', 'fresh-install'] as const) {
+  const changes = mode === 'force-remove' ? ['appears', 'replaced', 'receipt-spacing'] : ['appears', 'replaced'];
+  for (const change of changes) test('maintenance settings invalidate ' + mode + ' before any work / ' + change, async t => {
+    const name = 'settings-' + mode + '-' + change;
+    const profile = game(name, {
+      [MELON_CONFIG]: OTHER_SETTINGS, 'UserData/OtherMod.ini': 'not XUnity',
+      ...(mode === 'force-remove' ? { [MELON_PLUGIN]: dllWithVersion('5.4.0') } : {}),
+    });
+    const root = profile.path;
+    if (mode === 'fresh-install') fs.unlinkSync(path.join(root, PLUGIN));
+    else own(profile, createEntries(root, [PLUGIN, COMMON, CONFIG]));
+    const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected download for an expired review'));
+    const original = maintenanceTree(root);
+    const preview = mode === 'fresh-install' ? await freshPreview(root)
+      : await previewTranslatorMaintenance(reg, profile, {}, mode === 'force-remove' ? 'force' : 'standard');
+    assert.equal(mode === 'fresh-install' ? preview.freshInstallEligible
+      : mode === 'reinstall' ? preview.reinstallEligible : preview.removeEligible, true,
+      preview.blockReasonKey ?? preview.reinstallBlockReasonKey ?? preview.freshBlockReasonKey);
+    assert.deepEqual([...preview.settingsFiles].sort(), [CONFIG, MELON_CONFIG].sort());
+    assert.ok(preview.files.every(file => !preview.settingsFiles.includes(file.path)));
+    if (mode === 'force-remove') assert.deepEqual(preview.files.map(file => file.path), [MELON_PLUGIN]);
+    assert.deepEqual(maintenanceTree(root), original, 'preview must be read-only');
+    if (change === 'appears') {
+      fs.mkdirSync(path.dirname(path.join(root, OLD_CONFIG)), { recursive: true });
+      fs.writeFileSync(path.join(root, OLD_CONFIG), OTHER_SETTINGS);
+    } else if (change === 'replaced') {
+      // A surviving unrelated INI changes identity even when its content does not.
+      const config = path.join(root, MELON_CONFIG);
+      fs.renameSync(config, config + '.previous');
+      fs.copyFileSync(config + '.previous', config);
+    } else {
+      // Authority includes exact receipt bytes, even when the parsed object is identical.
+      const receipt = bytes(root, RECEIPT).toString();
+      const formatted = receipt.replace('\n  "', '\n\t "');
+      assert.notEqual(formatted, receipt);
+      assert.equal(Buffer.byteLength(formatted), Buffer.byteLength(receipt));
+      assert.deepEqual(JSON.parse(formatted), JSON.parse(receipt));
+      fs.writeFileSync(path.join(root, RECEIPT), formatted);
+    }
+    const changed = maintenanceTree(root);
+    const events: string[] = [];
+    await assert.rejects(runTranslatorMaintenance(preview, mode, {
+      ...cache(name), onEvent: event => events.push(event.phase),
+      beforeUseAsset: async () => assert.fail('Unexpected package inspection'),
+    }), { message: 'ui.maintenance.reason.stale' });
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(fs.existsSync(cache(name).cacheDir), false);
+    assert.deepEqual(events, []);
+    assert.deepEqual(maintenanceTree(root), changed);
+  });
+}
+
+test('maintenance settings reject a linked protected INI even during manual-only removal', async () => {
+  const profile = game('settings-linked', { [MELON_CONFIG]: OTHER_SETTINGS, [MELON_PLUGIN]: dllWithVersion('5.4.0') });
+  own(profile, createEntries(profile.path, [PLUGIN, COMMON, CONFIG]));
+  fs.linkSync(path.join(profile.path, CONFIG), path.join(profile.path, 'linked.ini'));
+  const before = maintenanceTree(profile.path);
+  for (const scope of ['standard', 'force', 'fresh'] as const) {
+    const preview = await previewTranslatorMaintenance(reg, profile, {}, scope);
+    assert.equal(preview.blockReasonKey, 'ui.maintenance.reason.linkedPath');
+    assert.equal(preview.removeEligible || preview.reinstallEligible || preview.freshInstallEligible, false);
+    assert.deepEqual(preview.files, []);
+  }
+  assert.deepEqual(maintenanceTree(profile.path), before);
+});
+
+test('maintenance settings list fixed paths and preserve all six INIs across manual and managed cleanup', async () => {
+  const settings = [CONFIG, MELON_CONFIG, OLD_CONFIG, 'Plugins/AutoTranslatorConfig.ini',
+    'UnityInjector/Config/AutoTranslatorPlugin.ini', 'UnityInjector/Config/AutoTranslatorConfig.ini'].sort();
+  const profile = game('settings-preserve', {
+    [MELON_PLUGIN]: dllWithVersion('5.4.0'), 'Mods/Other.ini': 'unrelated',
+    ...Object.fromEntries(settings.map((rel, index) => [rel, OTHER_SETTINGS + '; ' + index])),
+  });
+  const root = profile.path;
+  own(profile, createEntries(root, [PLUGIN, COMMON, CONFIG]));
+  const kept = new Map([...settings, TRANSLATION, FONT, OTHER, LOADER, 'Mods/Other.ini'].map(rel => [rel, bytes(root, rel)]));
+  for (const scope of ['force', 'standard', 'fresh'] as const) {
+    const preview = await previewTranslatorMaintenance(reg, detectGame(reg, root, { deep: true })!, {}, scope);
+    assert.equal(preview.eligible, true, preview.blockReasonKey);
+    assert.deepEqual([...preview.settingsFiles].sort(), settings);
+    assert.ok(preview.files.every(file => !settings.includes(file.path)));
+    if (scope === 'fresh') break;
+    const result = await runTranslatorMaintenance(preview, scope === 'force' ? 'force-remove' : 'remove');
+    assert.equal(result.mutationStatus, 'committed');
+    assert.equal(fs.existsSync(path.join(root, MELON_PLUGIN)), false);
+    for (const rel of [PLUGIN, RECEIPT]) assert.equal(fs.existsSync(path.join(root, rel)), scope === 'force', rel);
+    for (const [rel, before] of kept) assert.deepEqual(bytes(root, rel), before, rel);
+  }
+});
 
 test('maintenance uses only release DLLs for version comparison and retains helper integrity evidence', async () => {
   const dir = 'BepInEx/plugins/XUnity.AutoTranslator';
@@ -925,6 +1043,451 @@ const FRESH_LOADER_FILES = { [LOADER]: dllWithVersion('5.4.23.5'), 'BepInEx/core
 function freshPackage(additional: Record<string, Buffer | string> = {}) {
   return zip({ [PLUGIN]: dllWithVersion('5.6.1'), [BEPINEX_ENTRY]: 'registered BepInEx entry point',
     [COMMON]: dllWithVersion('5.6.1'), [FRESH_ENDPOINT]: 'registered provider', ...additional });
+}
+
+const pendingOperations = [
+  [pendingConfigFile, 'ui.maintenance.reason.configPending'],
+  [switchMarker, 'ui.maintenance.reason.modSwitchPending'],
+  [removalMarker, 'ui.maintenance.reason.modRemovalPending'],
+] as const;
+const pendingModes = ['remove', 'force-remove', 'reinstall', 'fresh-install', 'force-fresh-install'] as const;
+type PendingMode = typeof pendingModes[number];
+const saveSlot = 'Saves/slot.sav';
+const secondLoader = 'MelonLoader/MelonLoader.dll';
+const markerData = 'isolated competing operation';
+
+function pendingStamp(root: string, relative: string) {
+  const info = fs.lstatSync(path.join(root, relative), { bigint: true });
+  return [info.dev, info.ino, info.mtimeNs, info.ctimeNs, sha256(bytes(root, relative))];
+}
+
+async function pendingFixture(t: TestContext, name: string, mode: PendingMode, manual = mode === 'force-remove') {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected external download'));
+  const fresh = mode === 'fresh-install' || mode === 'force-fresh-install';
+  const conflict = mode === 'force-fresh-install';
+  const profile = game('pending-' + name, {
+    [MELON_CONFIG]: OTHER_SETTINGS, [saveSlot]: 'existing save',
+    ...(manual ? { [MELON_PLUGIN]: dllWithVersion('5.5.2'), [secondLoader]: dllWithVersion('0.7.3') } : {}),
+    ...(fresh ? { [COMMON]: conflict ? 'custom common' : dllWithVersion('5.6.1') } : {}),
+  });
+  const root = profile.path;
+  const file = (rel: string) => path.join(root, rel);
+  if (fresh) await forceCleanup(profile);
+  else if (!manual) {
+    // The launcher owns the baseline, but the user's current INI differs.
+    own(profile, [...createEntries(root, [PLUGIN, COMMON]), {
+      path: CONFIG, operation: 'create', sha256: sha256('[General]\nLanguage=ko\n'),
+    }]);
+  }
+  const paths = [CONFIG, MELON_CONFIG, FONT, LOADER, OTHER, TRANSLATION, saveSlot, 'Game.exe',
+    ...(manual ? [secondLoader] : [])];
+  const preserved = paths.map(rel => pendingStamp(root, rel));
+  const payloads = new Map([PLUGIN, MELON_PLUGIN, COMMON, BEPINEX_ENTRY, FRESH_ENDPOINT, RECEIPT]
+    .map(rel => [rel, fs.existsSync(file(rel)) ? bytes(root, rel) : undefined] as const));
+  const put = (marker: string) => {
+    fs.mkdirSync(path.dirname(file(marker)), { recursive: true });
+    fs.writeFileSync(file(marker), markerData, { flag: 'wx' });
+  };
+  const checkPreserved = () => {
+    assert.deepEqual(paths.map(rel => pendingStamp(root, rel)), preserved);
+    assert.equal(fetch.mock.callCount(), 0);
+  };
+  const checkRestored = (marker: string, except?: string) => {
+    assert.equal(bytes(root, marker).toString(), markerData);
+    checkPreserved();
+    for (const [rel, before] of payloads) {
+      if (rel === except) continue;
+      if (before) assert.deepEqual(bytes(root, rel), before, rel);
+      else assert.equal(fs.existsSync(file(rel)), false, rel);
+    }
+  };
+  const preview = () => fresh ? freshPreview(root) : previewTranslatorMaintenance(reg,
+    detectGame(reg, root, { deep: true })!, {}, mode === 'force-remove' ? 'force' : 'standard');
+  const payload = fresh ? freshPackage() : replacement();
+  const approve = async () => {
+    const base = await preview();
+    assert.equal(fresh ? base.freshInstallEligible : mode === 'reinstall' ? base.reinstallEligible : base.removeEligible,
+      true, base.blockReasonKey ?? base.reinstallBlockReasonKey ?? base.freshBlockReasonKey);
+    if (!conflict) return base;
+    const review = await withDownload(base, payload, () => previewFreshConflicts(reg, base.context.profile,
+      base.context.options, cache('pending-review-' + name)));
+    assert.deepEqual(review.replacements.map(row => row.path), [COMMON]);
+    return review;
+  };
+  const run = (approved: Awaited<ReturnType<typeof approve>>, options: TranslatorMaintenanceOptions = {}) => {
+    const execute = () => runTranslatorMaintenance(approved, mode, { ...cache('pending-run-' + name), ...options });
+    return fresh || mode === 'reinstall' ? withDownload(approved, payload, execute) : execute();
+  };
+  return { root, file, preview, approve, run, put, payloads, checkPreserved, checkRestored };
+}
+
+for (const [marker, reason] of pendingOperations) {
+  for (const mode of pendingModes) {
+    test('pending maintenance blocks review and an earlier approval before downloads / ' + mode + ' / ' + reason, async t => {
+      const name = mode + '-' + path.basename(marker);
+      const g = await pendingFixture(t, name, mode);
+      const approved = await g.approve();
+      g.put(marker);
+      const before = maintenanceTree(g.root);
+      const review = await g.preview();
+      assert.equal(review.blockReasonKey, reason);
+      assert.equal(review.eligible || review.removeEligible || review.reinstallEligible || review.freshInstallEligible, false);
+      assert.deepEqual(review.files, []);
+      const events: string[] = [];
+      const noWork = { ...cache('pending-run-' + name), beforeUseAsset: async () => assert.fail('scan started') };
+      if (mode === 'force-fresh-install') {
+        await assert.rejects(previewFreshConflicts(reg, approved.context.profile, approved.context.options, noWork), { message: reason });
+      }
+      // Bypass the package simulator. The outer fetch guard also catches metadata requests.
+      await assert.rejects(runTranslatorMaintenance(approved, mode, {
+        ...noWork, onEvent: event => events.push(event.phase),
+      }), { message: reason });
+      assert.deepEqual(events, []);
+      assert.equal(fs.existsSync(noWork.cacheDir), false);
+      assert.deepEqual(maintenanceTree(g.root), before);
+      g.checkRestored(marker);
+      fs.unlinkSync(g.file(marker));
+      const retry = await g.run(await g.approve());
+      assert.equal(retry.mutationStatus, 'committed');
+      g.checkPreserved();
+    });
+  }
+}
+
+const pendingPhases = ['preflight:completed', 'backup:started', 'backup:completed',
+  'extract:started', 'extract:completed', 'receipt:started'] as const;
+
+async function stopMaintenanceAt(t: TestContext, name: string, mode: PendingMode, when: string,
+  [marker, reason]: typeof pendingOperations[number], manual?: boolean) {
+  const g = await pendingFixture(t, name, mode, manual);
+  const approved = await g.approve();
+  if (manual) assert.ok(approved.files.some(row => row.path === MELON_PLUGIN));
+  const events: string[] = [];
+  let injected = 0, scans = 0;
+  await assert.rejects(g.run(approved, {
+    onEvent: event => {
+      const phase = event.phase + ':' + event.status;
+      events.push(phase);
+      if (phase === when) { g.put(marker); injected++; }
+    },
+    beforeUseAsset: async () => { scans++; },
+  }), (error: Error & { maintenanceResult?: TranslatorMaintenanceResult }) => {
+    assert.equal(error.message, reason);
+    if (when === 'extract:completed' || when === 'receipt:started') {
+      assert.equal(error.maintenanceResult?.mutationStatus, 'rolled-back');
+      assert.equal(error.maintenanceResult?.rollbackStatus, 'complete');
+      assert.deepEqual(error.maintenanceResult?.rollbackFailures, []);
+    }
+    return true;
+  });
+  assert.equal(injected, 1);
+  assert.equal(events.includes('receipt:completed'), false);
+  if (when === 'preflight:completed') {
+    assert.equal(scans, 0);
+    assert.equal(fs.existsSync(cache('pending-run-' + name).cacheDir), false);
+  }
+  g.checkRestored(marker);
+}
+
+// Repeat the six notification boundaries of the old 54-case reproduction,
+// including ordinary cleanup of a manual dual-loader game.
+for (const [index, pair] of pendingOperations.entries()) {
+  for (const [mode, manual] of [['remove', false], ['remove', true], ['force-remove', true]] as const) {
+    for (const [step, phase] of pendingPhases.entries()) {
+      const name = mode + '-' + (manual ? 'manual' : 'managed') + '-' + index + '-' + step;
+      test('pending maintenance / ' + name + ' / ' + phase + ' / ' + pair[1],
+        async t => stopMaintenanceAt(t, name, mode, phase, pair, manual));
+    }
+  }
+}
+
+for (const mode of ['reinstall', 'fresh-install', 'force-fresh-install'] as const) {
+  for (const [step, phase] of pendingPhases.entries()) {
+    if (mode === 'fresh-install' && phase.startsWith('backup:')) continue;
+    const pair = pendingOperations[step % pendingOperations.length]!;
+    test('pending maintenance / ' + mode + ' / ' + phase + ' / ' + pair[1],
+      async t => stopMaintenanceAt(t, mode + '-event-' + step, mode, phase, pair));
+  }
+}
+
+for (const [marker, reason] of pendingOperations) {
+  test('pending maintenance rejects a non-file marker without traversing it / ' + reason, async t => {
+    const g = await pendingFixture(t, 'unsafe-' + path.basename(marker), 'remove');
+    const approved = await g.approve();
+    fs.mkdirSync(g.file(marker), { recursive: true });
+    fs.writeFileSync(path.join(g.file(marker), 'keep'), 'not a transaction');
+    const before = maintenanceTree(g.root);
+    const preview = await g.preview();
+    assert.equal(preview.blockReasonKey, reason);
+    assert.equal(preview.eligible, false);
+    await assert.rejects(g.run(approved), { message: reason });
+    assert.deepEqual(maintenanceTree(g.root), before);
+    g.checkPreserved();
+  });
+}
+
+test('pending maintenance markers in another game do not block a clean removal', async t => {
+  const g = await pendingFixture(t, 'independent', 'remove');
+  const other = game('pending-other', Object.fromEntries(pendingOperations.map(([file]) => [file, markerData])));
+  const before = maintenanceTree(other.path);
+  const completed = await g.run(await g.approve());
+  assert.equal(completed.mutationStatus, 'committed');
+  assert.deepEqual(maintenanceTree(other.path), before);
+  assert.equal(fs.existsSync(g.file(PLUGIN)), false);
+  assert.equal(fs.existsSync(g.file(RECEIPT)), false);
+  g.checkPreserved();
+});
+
+for (const mode of ['reinstall', 'fresh-install', 'force-fresh-install'] as const) {
+  test('pending maintenance stops after the reviewed package scan / ' + mode, async t => {
+    const g = await pendingFixture(t, 'asset-' + mode, mode);
+    const approval = await g.approve();
+    const [marker, reason] = pendingOperations[2];
+    const events: string[] = [];
+    let scans = 0;
+    await assert.rejects(g.run(approval, {
+      onEvent: e => events.push(e.phase),
+      beforeUseAsset: async () => { scans++; g.put(marker); },
+    }), { message: reason });
+    assert.equal(scans, 1);
+    assert.equal(events.some(phase => ['backup', 'extract', 'receipt'].includes(phase)), false);
+    g.checkRestored(marker);
+  });
+}
+
+for (const fault of ['none', 'third-party', 'EACCES'] as const) {
+  test('pending maintenance interrupts only the first deletion, handling rollback / ' + fault, async t => {
+    const g = await pendingFixture(t, 'rollback-' + fault, 'force-remove');
+    const approved = await g.approve();
+    const [marker, reason] = pendingOperations[1];
+    const targets = approved.files.map(row => row.path);
+    assert.ok(targets.length >= 2);
+    const first = targets[0]!;
+    const original = bytes(g.root, first);
+    const untouched = targets.slice(1).map(rel => pendingStamp(g.root, rel));
+    const unlink = fsp.unlink, write = fsp.writeFile;
+    const removed: string[] = [];
+    t.mock.method(fsp, 'unlink', async (target: fs.PathLike) => {
+      await unlink(target);
+      const rel = targets.find(name => g.file(name) === target);
+      if (!rel) return;
+      removed.push(rel);
+      if (removed.length !== 1) return;
+      g.put(marker);
+      if (fault === 'third-party') fs.writeFileSync(g.file(rel), 'other writer', { flag: 'wx' });
+    });
+    if (fault === 'EACCES') {
+      t.mock.method(fsp, 'writeFile', async (...args: Parameters<typeof write>) => {
+        if (args[0] === g.file(first)) throw Object.assign(new Error('restoration denied'), { code: 'EACCES' });
+        return write(...args);
+      });
+    }
+    await assert.rejects(g.run(approved), (error: Error & { maintenanceResult: TranslatorMaintenanceResult }) => {
+      assert.equal(error.message, reason);
+      const result = error.maintenanceResult;
+      assert.equal(result.mutationStatus, fault === 'none' ? 'rolled-back' : 'partial');
+      assert.equal(result.rollbackStatus, fault === 'none' ? 'complete' : 'partial');
+      assert.deepEqual(result.rollbackFailures.map(row => row.path), fault === 'none' ? [] : [first]);
+      assert.deepEqual(bytes(result.backupDirectory, 'files/' + first), original);
+      assert.equal(JSON.parse(fs.readFileSync(result.manifestPath, 'utf8')).status, result.mutationStatus);
+      return true;
+    });
+    assert.deepEqual(removed, [first]);
+    if (fault === 'third-party') assert.equal(bytes(g.root, first).toString(), 'other writer');
+    if (fault === 'EACCES') assert.equal(fs.existsSync(g.file(first)), false);
+    assert.deepEqual(targets.slice(1).map(rel => pendingStamp(g.root, rel)), untouched);
+    g.checkRestored(marker, fault === 'none' ? undefined : first);
+  });
+}
+
+test('pending maintenance reverses a just-retired receipt and the recognised translator payload', async t => {
+  const g = await pendingFixture(t, 'retired-record', 'remove');
+  const approved = await g.approve();
+  const [marker, reason] = pendingOperations[0];
+  const unlink = fsp.unlink;
+  let retired = false;
+  t.mock.method(fsp, 'unlink', async (target: fs.PathLike) => {
+    await unlink(target);
+    if (target === g.file(RECEIPT)) { retired = true; g.put(marker); }
+  });
+  await assert.rejects(g.run(approved), (error: Error & { maintenanceResult: TranslatorMaintenanceResult }) => {
+    assert.equal(error.message, reason);
+    assert.equal(error.maintenanceResult.mutationStatus, 'rolled-back');
+    assert.equal(error.maintenanceResult.rollbackStatus, 'complete');
+    return true;
+  });
+  assert.ok(retired);
+  g.checkRestored(marker);
+});
+
+for (const mode of ['reinstall', 'fresh-install', 'force-fresh-install'] as const) {
+  test('pending maintenance restores the pre-operation state after receipt close / ' + mode, async t => {
+    const g = await pendingFixture(t, 'receipt-close-' + mode, mode);
+    const approved = await g.approve();
+    const [marker, reason] = pendingOperations[2];
+    const open = fsp.open;
+    let wroteReceipt = false;
+    t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const writing = args[1] === 'wx' || (typeof args[1] === 'number' && (args[1] & 3) === fs.constants.O_RDWR);
+      if (args[0] === g.file(RECEIPT) && writing && !wroteReceipt) {
+        const close = handle.close.bind(handle);
+        t.mock.method(handle, 'close', async () => {
+          await close();
+          wroteReceipt = JSON.parse(bytes(g.root, RECEIPT).toString()).version === '5.6.1';
+          g.put(marker);
+        });
+      }
+      return handle;
+    });
+    const events: string[] = [];
+    await assert.rejects(g.run(approved, { onEvent: e => events.push(e.phase + ':' + e.status) }),
+      (error: Error & { maintenanceResult: TranslatorMaintenanceResult }) => {
+        assert.equal(error.message, reason);
+        assert.equal(error.maintenanceResult.mutationStatus, 'rolled-back');
+        assert.equal(error.maintenanceResult.rollbackStatus, 'complete');
+        return true;
+      });
+    assert.ok(wroteReceipt);
+    assert.equal(events.includes('receipt:completed'), false);
+    g.checkRestored(marker);
+  });
+}
+
+test('pending maintenance rejects a reinstall when its receipt opens before truncation', async t => {
+  const g = await pendingFixture(t, 'receipt-open', 'reinstall');
+  const approved = await g.approve();
+  const [marker, reason] = pendingOperations[1];
+  const before = pendingStamp(g.root, RECEIPT);
+  const open = fsp.open;
+  let injected = false;
+  t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (!injected && args[0] === g.file(RECEIPT) && typeof args[1] === 'number' && (args[1] & 3) === fs.constants.O_RDWR) {
+      injected = true;
+      g.put(marker);
+    }
+    return handle;
+  });
+  await assert.rejects(g.run(approved), { message: reason });
+  assert.ok(injected);
+  assert.deepEqual(pendingStamp(g.root, RECEIPT), before);
+  g.checkRestored(marker);
+});
+
+test('pending maintenance edge blocks unlink when a marker appears as the final payload read closes', async t => {
+  const g = await pendingFixture(t, 'edge-close', 'force-remove');
+  const approved = await g.approve();
+  const [marker, reason] = pendingOperations[2];
+  const first = approved.files[0]!.path;
+  const before = pendingStamp(g.root, first);
+  const open = fsp.open, unlink = fsp.unlink;
+  let extracting = false, injected = false, removed = false;
+  t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (extracting && !injected && args[0] === g.file(first)) {
+      const close = handle.close.bind(handle);
+      t.mock.method(handle, 'close', async () => {
+        await close();
+        g.put(marker);
+        injected = true;
+      });
+    }
+    return handle;
+  });
+  t.mock.method(fsp, 'unlink', async (target: fs.PathLike) => {
+    if (target === g.file(first)) removed = true;
+    return unlink(target);
+  });
+  await assert.rejects(g.run(approved, { onEvent: event => {
+    if (event.phase === 'extract' && event.status === 'started') extracting = true;
+  } }), { message: reason });
+  assert.ok(injected);
+  assert.equal(removed, false, 'deleting and restoring is not equivalent to preserving the original');
+  assert.deepEqual(pendingStamp(g.root, first), before);
+  g.checkRestored(marker);
+});
+
+for (const mode of ['reinstall', 'fresh-install'] as const) {
+  test('pending maintenance edge retains an external prefix in an opened but unwritten file / ' + mode, async t => {
+    const g = await pendingFixture(t, 'edge-prefix-' + mode, mode);
+    const approved = await g.approve();
+    const [marker, reason] = pendingOperations[1];
+    const prefix = dllWithVersion('5.6.1').subarray(0, 10);
+    const open = fsp.open;
+    let injected = false;
+    t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (!injected && args[0] === g.file(PLUGIN) && args[1] === 'wx') {
+        // Another writer fills the same inode after exclusive creation but
+        // before the maintenance code has issued its first write.
+        fs.writeFileSync(g.file(PLUGIN), prefix, { flag: 'r+' });
+        g.put(marker);
+        injected = true;
+      }
+      return handle;
+    });
+    await assert.rejects(g.run(approved), (error: Error & { maintenanceResult: TranslatorMaintenanceResult }) => {
+      assert.equal(error.message, reason);
+      assert.equal(error.maintenanceResult.mutationStatus, 'partial');
+      assert.ok(error.maintenanceResult.rollbackFailures.some(row => row.path === PLUGIN));
+      return true;
+    });
+    assert.ok(injected);
+    assert.deepEqual(bytes(g.root, PLUGIN), prefix);
+    g.checkRestored(marker, PLUGIN);
+  });
+}
+
+for (const moment of ['before', 'after'] as const) {
+  test('pending maintenance edge preserves another writer immediately ' + moment + ' receipt truncation', async t => {
+    const g = await pendingFixture(t, 'edge-truncate-' + moment, 'reinstall');
+    const approved = await g.approve();
+    const open = fsp.open, stat = fsp.lstat;
+    const outside = Buffer.from(moment === 'before' ? '{"external":"new receipt"}' : '{\n  "id":');
+    let writable = false, injected = false, truncated = false;
+    const intervene = () => {
+      fs.writeFileSync(g.file(RECEIPT), outside);
+      injected = true;
+    };
+    t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (args[0] === g.file(RECEIPT) && typeof args[1] === 'number' && (args[1] & 3) === fs.constants.O_RDWR) {
+        writable = true;
+        const truncate = handle.truncate.bind(handle);
+        t.mock.method(handle, 'truncate', async (length?: number) => {
+          await truncate(length);
+          truncated = true;
+          if (moment === 'after') intervene();
+        });
+      }
+      return handle;
+    });
+    // The pending-save probe follows the initial receipt comparison. A write
+    // during this asynchronous check must invalidate that earlier comparison.
+    t.mock.method(fsp, 'lstat', async (...args: Parameters<typeof stat>) => {
+      if (writable && !injected && moment === 'before' && args[0] === g.file(pendingConfigFile)) intervene();
+      return stat(...args);
+    });
+    await assert.rejects(g.run(approved), (error: Error & { maintenanceResult: TranslatorMaintenanceResult }) => {
+      assert.equal(error.message, 'ui.maintenance.reason.stale');
+      if (moment === 'after') {
+        assert.equal(error.maintenanceResult.mutationStatus, 'partial');
+        assert.ok(error.maintenanceResult.rollbackFailures.some(row => row.path === RECEIPT));
+      }
+      assert.deepEqual(bytes(error.maintenanceResult.backupDirectory, 'files/' + RECEIPT), g.payloads.get(RECEIPT));
+      return true;
+    });
+    assert.ok(injected);
+    assert.equal(truncated, moment === 'after');
+    assert.deepEqual(bytes(g.root, RECEIPT), outside);
+    for (const [rel, prior] of g.payloads) {
+      if (rel === RECEIPT) continue;
+      if (prior) assert.deepEqual(bytes(g.root, rel), prior, rel);
+      else assert.equal(fs.existsSync(g.file(rel)), false, rel);
+    }
+    g.checkPreserved();
+  });
 }
 
 test('fresh install authorizes an official legacy shared file only for its registered path, variant and target release', () => {

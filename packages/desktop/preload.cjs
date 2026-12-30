@@ -32,6 +32,41 @@ contextBridge.exposeInMainWorld('indiedeck', {
     info: () => call('app:info'),
   },
 
+  modProfiles: {
+    run: (gameId, command) => call('modProfiles:run', gameId, command),
+  },
+  translationMemory: {
+    run: (gameId, command) => call('translationMemory:run', gameId, command),
+  },
+
+  ocr: {
+    link: (gameId) => call('ocr:link', gameId),
+    choose: (gameId, provider, revision) => call('ocr:choose', gameId, provider, revision),
+    preview: (gameId, revision) => call('ocr:preview', gameId, revision),
+    release: (id) => call('ocr:release', id),
+    save: (gameId, id) => call('ocr:save', gameId, id),
+    clear: (gameId, revision) => call('ocr:clear', gameId, revision),
+    launch: (gameId, id) => call('ocr:launch', gameId, id),
+    status: () => call('ocr:status'),
+    onStatus: (fn) => subscribe('ocr:changed', fn),
+    stop: (sessionId) => call('ocr:stop', sessionId),
+  },
+
+  managedService: {
+    choose: (provider, port) => call('managedService:choose', provider, port),
+    launch: (reviewId) => call('managedService:launch', reviewId),
+    release: (reviewId) => call('managedService:release', reviewId),
+    status: () => call('managedService:status'),
+    onStatus: (fn) => subscribe('managedService:changed', fn),
+    stop: (sessionId) => call('managedService:stop', sessionId),
+  },
+
+  localService: {
+    preview: (provider, origin) => call('localService:preview', provider, origin),
+    check: (reviewId) => call('localService:check', reviewId),
+    release: (reviewId) => call('localService:release', reviewId),
+  },
+
   gaming: {
     current: () => call('gaming:current'),
     setFullscreen: (enabled) => call('gaming:setFullscreen', enabled),
@@ -159,6 +194,7 @@ contextBridge.exposeInMainWorld('indiedeck', {
     previewFresh: (gameId, planId) => call('maintenance:previewFresh', gameId, planId),
     previewFreshConflicts: (gameId, conflictReviewId) => call('maintenance:previewFreshConflicts', gameId, conflictReviewId),
     previewForce: (gameId) => call('maintenance:previewForce', gameId),
+    previewReinstall: (gameId, previewId, variantId) => call('maintenance:previewReinstall', gameId, previewId, variantId),
     previewFontUpgrade: (gameId) => call('maintenance:previewFontUpgrade', gameId),
     start: (request) => call('maintenance:start', request),
     current: () => call('maintenance:current'),
@@ -167,16 +203,24 @@ contextBridge.exposeInMainWorld('indiedeck', {
   },
 
   translatorConfig: {
+    comparePaths: (gameId) => call('config:comparePaths', gameId),
+    checkRecovery: (gameId) => call('config:checkRecovery', gameId),
+    resolveRecovery: (gameId, reviewId, choice) => call('config:resolveRecovery', gameId, reviewId, choice),
     clearHistory: (gameId) => call('config:clearHistory', gameId),
     read: (gameId, translatorId) => call('config:read', gameId, translatorId),
-    plan: (gameId, translatorId, changes) => call('config:plan', gameId, translatorId, changes),
-    write: (gameId, translatorId, changes) => call('config:write', gameId, translatorId, changes),
-    repair: (gameId, reviewId) => call('config:write', gameId, 'xunity-autotranslator', [], reviewId),
+    selectHost: (gameId, host) => call('config:selectHost', gameId, host),
+    release: (formId) => call('config:release', formId),
+    plan: (gameId, translatorId, changes, formId) => call('config:plan', gameId, translatorId, changes, formId),
+    write: (gameId, translatorId, changes, reviewId) => call('config:write', gameId, translatorId, changes, reviewId),
+    repair: (gameId, reviewId) => call('config:write', gameId, 'xunity-autotranslator', [], undefined, reviewId),
   },
 
   mods: {
-    toggle: (gameId, modId, enabled) => call('mods:toggle', gameId, modId, enabled),
-    add: (gameId) => call('mods:add', gameId),
+    resolveInstallation: (gameId, token, action) => call('mods:resolveInstallation', gameId, token, action),
+    restore: (gameId, revision) => call('mods:restore', gameId, revision),
+    cleanup: (gameId, revision) => call('mods:cleanup', gameId, revision),
+    toggle: (gameId, modId, enabled, target) => call('mods:toggle', gameId, modId, enabled, target),
+    add: (gameId, target) => call('mods:add', gameId, target),
   },
 
   open: {

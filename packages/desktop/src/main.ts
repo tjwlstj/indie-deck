@@ -8,6 +8,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, realpath, stat, lstat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   addRoot,
   applyPlan,
@@ -15,6 +16,17 @@ import {
   auditLibrary,
   detectGame,
   defaultDataDir,
+  runTranslationMemory,
+  runModProfiles,
+  reviewModInstallations,
+  resolveModInstallation,
+  reviewModRemovalState,
+  prepareModRemovalPreview,
+  pendingGameOperation,
+  pendingRecoveryPriority,
+  pendingOperationKey,
+  requireNoPendingGameOperation,
+  requireNoModSwitch,
   installModFromFile,
   libraryStats,
   localiseProfile,
@@ -34,11 +46,18 @@ import {
   getLocale,
   setLocale,
   planConfigChanges,
+  configWriteRevision,
   redactConfigPlan,
   readGameConfig,
+  inspectXUnityPaths,
+  xunityEditChoices,
+  planXUnityRecovery,
+  resolveXUnityRecovery,
+  compareXUnityPaths,
   repairGameConfig,
   writeGameConfig,
   modHosts,
+  selectModHost,
   readReceipts,
   readReceiptEvidence,
   collectTranslatorEvidence,
@@ -51,7 +70,7 @@ import {
   saveConfig,
   setModEnabled,
   summarisePlans,
-  uninstallReceipt,
+  prepareRemovalBatch,
   isSafeReceiptComponentId,
   type GameProfile,
   type LauncherConfig,
@@ -65,18 +84,22 @@ import {
   type ReceiptEvidence,
   type TranslatorInstallEvidence,
 } from '@indiedeck/core';
-import { OperationManager, type OperationRequest, type OperationResult, type ProgressUpdate } from './operations.ts';
-import { readSafeRemovalReceipts } from './receipt-guard.ts';
+import { OperationManager, removalBatchOutcome, removalItemLabel, type OperationRequest, type OperationResult, type ProgressUpdate } from './operations.ts';
 import { canReviewFontUpgrade, fontWriteBlockKey, koreanSystemFallback } from './font-guard.ts';
 import { diagnoseFonts } from './font-diagnostics.ts';
 import { resolveTranslationFiles } from './translation-files.ts';
+import { loadConfigPreview } from './config-preview.ts';
+import { ConfigWriteReviews } from './config-write-reviews.ts';
 import { getMToolStatus, isMToolGame, mtoolLaunchSpec, getMToolGameExecutable, type MToolStatus } from './mtool.ts';
-import { hasCommittedForceCleanup, maintenanceFailureKey, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
+import { hasCommittedForceCleanup, maintenanceFailureKey, previewFreshConflicts, previewTranslatorMaintenance, runTranslatorMaintenance, selectReinstallTarget, type TranslatorMaintenancePreview } from './translator-maintenance.ts';
 import { inspectGameArchive, listGameArchives, type GameArchiveInspection, type GameArchiveRecord } from './game-archives.ts';
 import { installGameArchiveVersion, listGameInstallations, setActiveGameInstallation, recoverGameInstallations } from './game-installations.ts';
 import { createLauncherUpdateController, LAUNCHER_RELEASE_URL } from './launcher-updates.ts';
 import { withinLibraryRoots } from './library-roots.ts';
 import { LibraryScanController } from './library-scan.ts';
+import { LocalServiceReviews } from './local-service-reviews.ts';
+import { createManagedService } from './managed-service.ts';
+import { createOcrTools } from './ocr-tools.ts';
 import { findInstalledGameHints } from './scan-install-hints.ts';
 import { getGameThumbnail, searchSteamCovers, fetchSteamCover, searchGogCovers, fetchGogCover, type Thumbnail } from './thumbnails.ts';
 import { createGogSearchAuthority } from './gog-search-authority.ts';
@@ -125,8 +148,40 @@ let smokeSecurityHold = false;
 let smokeFontScanUnavailable = false;
 let smokeScanLimit: number | undefined;
 let mainWindow: BrowserWindow | undefined;
+const localServiceReviews = new LocalServiceReviews();
+const managedService = createManagedService({
+  async pick(kind, provider) {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed()) return;
+    const name = kind === 'model' ? 'GGUF' : provider === 'ollama' ? 'ollama.exe' : 'llama-server.exe';
+    const result = await dialog.showOpenDialog(owner, {
+      title: name, properties: ['openFile', 'dontAddToRecent'],
+      filters: [{ name, extensions: [kind === 'model' ? 'gguf' : 'exe'] }],
+    });
+    if (!result.canceled && result.filePaths.length === 1 && owner === mainWindow) return result.filePaths[0];
+  },
+  scan: (file, signal) => security.scanBeforeUse(file, undefined, undefined, signal),
+  publish: snapshot => send('managedService:changed', snapshot),
+});
+const ocr = createOcrTools({
+  gamePath: requireGamePath,
+  async pick(provider) {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed()) return;
+    const tool = provider === 'mort' ? 'MORT' : 'LunaTranslator';
+    const result = await dialog.showOpenDialog(owner, {
+      title: t('ui.ocr.pickTitle', { tool }, 'Select {tool}.exe'),
+      properties: ['openFile', 'dontAddToRecent'],
+      filters: [{ name: tool + '.exe', extensions: ['exe'] }],
+    });
+    if (!result.canceled && result.filePaths.length === 1 && owner === mainWindow) return result.filePaths[0];
+  },
+  scan: (file, signal) => security.scanBeforeUse(file, undefined, undefined, signal),
+  publish: snapshot => send('ocr:changed', snapshot),
+});
 const launchDiagnostics = createLaunchDiagnostics((gameId, result) => send('game:launch-diagnostic', { gameId, result }));
 let pendingMutations = 0;
+let modRecoveryBusy = false;
 let updateRestartReserved = false;
 let sessionEnding = false;
 let launcherUpdates: ReturnType<typeof createLauncherUpdateController>;
@@ -224,6 +279,9 @@ function discardPausedScan(): void {
 function markGameChanged(gameId: string): number {
   const revision = ++stateRevision;
   gameRevisions.set(gameId, revision);
+  recoveryReviews.delete(gameId);
+  modRemovalReviews.delete(gameId);
+  modInstallationReviews.delete(gameId);
   return revision;
 }
 
@@ -239,6 +297,41 @@ function markGameChanged(gameId: string): number {
  * main process already knows about.
  */
 const gamePathsById = new Map<string, string>();
+// Retain the core's original plan, including its process-private evidence.
+// The renderer can refer to the latest review for this game only.
+const recoveryReviews = new Map<string, {
+  id: string; path: string; revision: number; plan: Awaited<ReturnType<typeof planXUnityRecovery>>;
+}>();
+let modRemovalSequence = 0;
+const modRemovalReviews = new Map<string, {
+  revision: number; root: string; plan: Awaited<ReturnType<typeof prepareModRemovalPreview>>;
+}>();
+const modInstallationReviews = new Map<string, {
+  root: string; review: Awaited<ReturnType<typeof reviewModInstallations>>; tokens: (string | undefined)[];
+}>();
+const displayModText = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�');
+
+// Keep the core revision in main and send one-use references to actionable
+// rows only. A new detail view invalidates the previous approval surface.
+async function installationReview(gameId: string, root: string, blocked: boolean) {
+  const review = await reviewModInstallations(root);
+  const tokens = review.items.map(item => !blocked && review.status === 'found' && item.actions.length
+    ? crypto.randomUUID() : undefined);
+  if (tokens.some(Boolean)) modInstallationReviews.set(gameId, { root, review, tokens });
+  else modInstallationReviews.delete(gameId);
+  return {
+    status: review.status,
+    items: review.items.map((item, i) => ({
+      loaderId: item.loaderId, name: displayModText(item.name), file: displayModText(item.file),
+      state: item.state, receipt: item.receipt,
+      ...(item.firstInstall && { firstInstall: true }),
+      ...(!item.firstInstall && item.backup && { backup: displayModText(item.backup) }),
+      ...((item.state === 'linked' || item.state === 'dll-linked') && item.temporary && { temporary: displayModText(item.temporary) }),
+      ...(item.waitingForPublication && { waitingForPublication: true }),
+      backupVerified: item.backupVerified, token: tokens[i], actions: tokens[i] ? item.actions : [],
+    })),
+  };
+}
 const plansById = new Map<string, TranslatorPlan>();
 const planOptionsById = new Map<string, FontResolveOptions>();
 const translatorMaintenanceById = new Map<string, { gameId: string; path: string; preview: TranslatorMaintenancePreview }>();
@@ -292,6 +385,9 @@ function rememberGames(profiles: GameProfile[]): void {
   for (const id of gamePathsById.keys()) if (!currentIds.has(id)) {
     gamePathsById.delete(id);
     gameRevisions.delete(id);
+    recoveryReviews.delete(id);
+    modRemovalReviews.delete(id);
+    modInstallationReviews.delete(id);
     for (const [key, entry] of translatorMaintenanceById) if (entry.gameId === id) translatorMaintenanceById.delete(key);
     for (const key of plansById.keys()) if (key.startsWith(`${id}:`)) {
       plansById.delete(key);
@@ -310,6 +406,49 @@ function requireGamePath(gameId: unknown): string {
   const resolved = gamePathsById.get(gameId);
   if (!resolved || !withinLibraryRoot(resolved)) throw new Error('Unknown game - rescan the library and try again.');
   return resolved;
+}
+
+type ModInstallSelection = { loaderId: string; dir: string };
+
+function validModInstallSelection(input: unknown): input is ModInstallSelection {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 2 ||
+      !('loaderId' in input) || !('dir' in input)) return false;
+  return typeof input.loaderId === 'string' && /^[a-z0-9-]{1,80}$/.test(input.loaderId) &&
+    typeof input.dir === 'string' && input.dir.length > 0 && input.dir.length <= 32767;
+}
+
+/** Compare the displayed directory only as a hint. All filesystem paths
+ * come from the current library entry and freshly detected registry host. */
+async function inspectModInstallTarget(gameId: string, selection: ModInstallSelection) {
+  const gamePath = requireGamePath(gameId);
+  await inspectLaunchDirectory(gamePath).catch(() => { throw new Error('ui.mods.unsafe'); });
+  const profile = detectGame(registry, gamePath, { rejectLinks: true });
+  if (!profile) throw new Error('ui.mods.stale');
+  const host = selectModHost(registry, profile, selection.loaderId);
+  if (host.loader.id !== selection.loaderId || host.dir !== selection.dir) throw new Error('ui.mods.stale');
+
+  // A fresh install may need to create the leaf. Bind the existing parents
+  // as well, so replacing a folder at the same path invalidates the choice.
+  const parts = host.dir.split(/[\\/]/);
+  if (parts.some(part => !part || part === '.' || part === '..' || /[:\0]|[ .]$/.test(part))) {
+    throw new Error('ui.mods.unsafe');
+  }
+  let directory = gamePath;
+  const chain: string[] = [];
+  for (const part of ['', ...parts]) {
+    directory = path.join(directory, part);
+    const info = await lstat(directory, { bigint: true }).catch(error => {
+      if (part && error.code === 'ENOENT') return undefined;
+      throw new Error('ui.mods.unsafe');
+    });
+    if (!info) break;
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('ui.mods.unsafe');
+    chain.push(info.dev + '/' + info.ino);
+  }
+  const loader = profile.installedLoaders.find(item => item.loaderId === host.loader.id);
+  const identity = JSON.stringify([gamePath, profile.engineId, profile.executable, profile.arch,
+    profile.unity?.backend, host.loader.id, loader, host.dir, host.registryFile, chain]);
+  return { profile, loaderId: host.loader.id, identity };
 }
 
 function withId<T extends { path: string }>(profile: T): T & { id: string } {
@@ -357,6 +496,7 @@ async function cacheTranslatorMaintenance(gameId: string, profile: GameProfile, 
     retiredRecords: preview.retiredRecords, warningKeys: preview.warningKeys,
     blockReasonKey: preview.blockReasonKey, reinstallBlockReasonKey: preview.reinstallBlockReasonKey,
     canRemove: preview.removeEligible, canReinstall: preview.reinstallEligible,
+    reinstallChoices: preview.reinstallChoices,
     canInstallFresh: preview.freshInstallEligible === true, freshBlockedReason: preview.freshBlockReasonKey ? t(preview.freshBlockReasonKey) : undefined,
     fontRecommendation: preview.fontRecommendation,
     replacements: preview.replacements ?? [],
@@ -367,6 +507,8 @@ async function cacheTranslatorMaintenance(gameId: string, profile: GameProfile, 
     warnings: (preview.warningKeys ?? []).map((message) => t(message)),
     files: preview.files, currentVersions: preview.currentVersions, targetVersion: preview.version,
     variantId: preview.variantId, preservedPaths: preview.preservedPaths, optionComparison,
+    settingsFiles: preview.settingsFiles,
+    settingsTarget: preview.freshInstallEligible ? preview.context.plan?.steps.find(step => step.action === 'config')?.dest : undefined,
   };
 }
 
@@ -427,7 +569,8 @@ function createWindow(): void {
     webPreferences: {
       preload: path.join(here, '..', 'preload.cjs'),
       // The offline UI flow waits for animation frames while the desktop may be in use.
-      ...(process.env['INDIEDECK_SMOKE_FLOW'] === '1' ? { backgroundThrottling: false } : {}),
+      ...(process.env['INDIEDECK_SMOKE_FLOW'] === '1' || process.env['INDIEDECK_SMOKE_PATHS'] === '1'
+        ? { backgroundThrottling: false } : {}),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -438,6 +581,14 @@ function createWindow(): void {
   });
 
   mainWindow = window;
+  const resetService = () => {
+    if (mainWindow !== window) return;
+    localServiceReviews.reset();
+    managedService.resetReview();
+    ocr.resetReview();
+  };
+  window.webContents.on('did-start-loading', resetService);
+  window.webContents.on('render-process-gone', resetService);
   window.on('enter-full-screen', publishGamingState);
   window.on('leave-full-screen', publishGamingState);
   window.on('minimize', publishGamingState);
@@ -452,6 +603,7 @@ function createWindow(): void {
 
   window.once('ready-to-show', () => window.show());
   window.on('closed', () => {
+    resetService();
     if (mainWindow === window) mainWindow = undefined;
   });
   void window.loadFile(path.join(here, '..', 'renderer', 'index.html'));
@@ -494,8 +646,12 @@ function createWindow(): void {
       });
   });
   // Never launch an updater installer during Windows logoff/shutdown.
-  window.on('query-session-end', () => { sessionEnding = true; });
-  window.on('session-end', () => { sessionEnding = true; });
+  const endSession = () => {
+    sessionEnding = true;
+    resetService();
+  };
+  window.on('query-session-end', endSession);
+  window.on('session-end', endSession);
 
   // INDIEDECK_DEBUG=1 pipes renderer console output to the terminal, which is
   // the only way to see a renderer error when devtools are closed.
@@ -582,6 +738,79 @@ async function runSmokeTest(window: BrowserWindow): Promise<void> {
         await runOperationSmoke(window);
       } else if (process.env['INDIEDECK_SMOKE_SECURITY'] === '1') await runSecuritySmoke(window);
       if (process.env['INDIEDECK_SMOKE_HISTORY']) await runComparisonHistorySmoke(window, process.env['INDIEDECK_SMOKE_HISTORY']);
+      if (process.env['INDIEDECK_SMOKE_PATHS'] === '1') {
+        const paths = await window.webContents.executeJavaScript(`(async () => {
+          const { state } = await import('./store.js');
+          const results = [];
+          const ids = [...document.querySelectorAll('#gameList .game')].map(row => row.dataset.gameId);
+          for (const id of ids) {
+            if (state.detail?.profile.id !== id) {
+              document.querySelector('#gameList .game[data-game-id="' + id + '"]').click();
+            }
+            for (let n = 0; n < 150 && state.detail?.profile.id !== id; n++) await new Promise(r => setTimeout(r, 60));
+            const card = document.querySelector('#detail .cfg-path-review');
+            const review = state.detail?.xunityPaths;
+            if (state.detail?.profile.id !== id || !review || card?.dataset.status !== review.status ||
+                card.querySelector('button:not(.cfg-compare-paths, .cfg-check-recovery, .cfg-select-host), input, a') || card.textContent.includes('core.paths.') ||
+                card.textContent.includes('P9Q7') || card.textContent.includes('fixture-private') ||
+                review.candidates.some(file => file.state === 'present' && !card.textContent.includes(file.path))) {
+              throw new Error('Config path review mismatch');
+            }
+            const choices = [...card.querySelectorAll('.cfg-select-host')].map(button => button.dataset.host).sort();
+            const expected = state.detail.profile.path.endsWith('Clover') ? ['bepinex','melonmod']
+              : state.detail.profile.path.endsWith('Grove') ? ['melonmod'] : [];
+            if (JSON.stringify(choices) !== JSON.stringify(expected)) throw new Error('Unexpected XUnity edit choices');
+            if (!['matched', 'missing'].includes(review.status) &&
+                (state.detail.translatorConfig || document.getElementById('configPanel'))) {
+              throw new Error('Editor exposed for an unverified path');
+            }
+            const compare = card.querySelector('.cfg-compare-paths');
+            if (Boolean(compare) !== Boolean(review.previousPath)) throw new Error('Unexpected settings comparison action');
+            if (compare) {
+              compare.click();
+              const result = card.querySelector('.cfg-path-comparison');
+              for (let n = 0; n < 100 && !result.dataset.state; n++) await new Promise(r => setTimeout(r, 50));
+              if (result.dataset.state !== 'ready' || !result.querySelector('[data-option-id="xunity.targetLanguage"]') ||
+                  /P9Q7|fixture-private|ApiKey|core[.]paths[.]/.test(result.textContent)) throw new Error('Settings comparison failed');
+            }
+            const check = card.querySelector('.cfg-check-recovery');
+            if (Boolean(check) !== (review.status === 'interrupted')) throw new Error('Unexpected recovery action');
+            if (check) {
+              if (!document.querySelector('#detail .uninstall:disabled')) throw new Error('Removal available during a pending save');
+              const result = card.querySelector('.cfg-recovery-result');
+              if (result.textContent) throw new Error('Recovery ran without user action');
+              check.click();
+              for (let n = 0; n < 100 && !result.dataset.state; n++) await new Promise(r => setTimeout(r, 50));
+              const valid = !state.detail.profile.path.endsWith('Frost');
+              const ready = /(?:Iris|Jade)$/.test(state.detail.profile.path);
+              const full = state.detail.profile.path.endsWith('Jade');
+              if (result.dataset.state !== (valid ? 'different' : 'unverified') ||
+                  result.querySelectorAll('code').length !== (valid ? 1 : 0) ||
+                  (valid && !result.textContent.includes('.indiedeck/backups/')) ||
+                  result.dataset.availability !== (ready ? 'ready' : 'untrusted') ||
+                  !!result.querySelector('.cfg-recovery-restore') !== ready ||
+                  !!result.querySelector('.cfg-recovery-keep') !== full ||
+                  /P9Q7|fixture-private|ApiKey|core[.]paths[.]/.test(result.textContent)) throw new Error('Recovery inspection failed');
+              if (ready) {
+                result.querySelector('.cfg-recovery-restore').click();
+                const cancel = result.querySelector('.cfg-recovery-cancel');
+                if (!cancel || document.activeElement !== cancel || !check.disabled) throw new Error('Unsafe recovery focus');
+                if (full) cancel.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true}));
+                else cancel.click();
+                if (result.querySelector('.cfg-recovery-confirm') || check.disabled) throw new Error('Recovery cancellation failed');
+              }
+            }
+            results.push([state.detail.profile.path, review]);
+          }
+          if (state.operation) throw new Error('Path review mutated a fixture');
+          return results.sort(([a], [b]) => a.localeCompare(b)).map(([, review]) => review);
+        })()`);
+        console.log('[smoke] XUnity paths ' + JSON.stringify(paths));
+        if (process.env['INDIEDECK_SMOKE_SETTINGS'] === '1') {
+          const { verifySettingsEditor } = await import('./settings-smoke.ts');
+          await verifySettingsEditor(window, defaultDataDir(), requireGamePath, idFor);
+        }
+      }
       if (process.env['INDIEDECK_SMOKE_FONT_PANEL'] === '1') {
         await window.webContents.executeJavaScript(`(async () => {
           const { state } = await import('./store.js');
@@ -635,7 +864,13 @@ async function runSmokeTest(window: BrowserWindow): Promise<void> {
         // DOM readiness can precede the first compositor frame for an empty
         // library. Wait for paint before capturing the packaged smoke window.
         await window.webContents.executeJavaScript('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-        const image = await window.webContents.capturePage(undefined, { stayAwake: true });
+        // The isolated path-review evidence only needs the card. Exclude
+        // the sticky header and its machine-specific game folder.
+        const region = process.env['INDIEDECK_SMOKE_PATHS'] === '1' ? await window.webContents.executeJavaScript(`(() => {
+          const box = document.querySelector('.cfg-path-review').getBoundingClientRect();
+          return { x: Math.floor(box.x), y: Math.floor(box.y), width: Math.ceil(box.width), height: Math.ceil(box.height) };
+        })()`) : undefined;
+        const image = await window.webContents.capturePage(region, { stayAwake: true });
         await writeFile(shot, image.toPNG());
         console.log(`[smoke] screenshot written to ${shot}`);
       }
@@ -826,7 +1061,33 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       if (await evaluate<boolean>(source)) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error(`Operation smoke timed out: ${label}`);
+    const controls = await evaluate(`(async () => {
+      const { state, mutationBlocked } = await import('./store.js');
+      const { kind, phase, outcome } = state.operation ?? {};
+      return {
+        kind, phase, result: outcome?.status, mutation: outcome?.mutationStatus, refresh: outcome?.refreshStatus,
+        withTranslator: state.stats?.withTranslator, receipts: state.detail?.receipts?.map(r => r.kind),
+        hidden: document.hidden, focused: document.hasFocus(), dialogs: document.querySelectorAll('dialog[open]').length,
+        activeRow: !!document.activeElement?.matches('#gameList .game'), gaming: document.body.dataset.gamingMode,
+        focusedControl: document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName,
+        detailBusy: document.getElementById('detail')?.getAttribute('aria-busy'),
+        holdPriority: state.detail?.recoveryPriority, writeGuard: state.detail?.pendingOperationKey,
+        libraryState: document.body.dataset.libraryState, games: state.games.length,
+        visible: document.querySelectorAll('#gameList .game').length,
+        scan: state.scanStatus?.status, visited: state.scanStatus?.visited, depth: state.scanStatus?.depth,
+        canResume: state.scanStatus?.canResume, scanPending: state.scanRequestPending,
+        resumeDisabled: document.getElementById('resumeScan')?.disabled,
+        resumeHidden: document.getElementById('resumeScan')?.hidden,
+        preferencesLoaded: state.libraryPreferencesLoaded, preferencesError: state.libraryPreferencesError,
+        adultFilter: state.libraryPreferences.adultFilter, purchaseFilter: state.libraryPreferences.purchaseFilter,
+        blocked: mutationBlocked(), uninstallDisabled: document.querySelector('#detail .uninstall')?.disabled,
+        status: document.getElementById('cfgLog')?.dataset.outcome,
+        saveDisabled: document.getElementById('cfgSave')?.disabled,
+        previewDisabled: document.querySelector('#cfgFooter button.ghost')?.disabled,
+        footerHidden: document.getElementById('cfgFooter')?.hidden
+      };
+    })()`);
+    throw new Error(`Operation smoke timed out: ${label} ${JSON.stringify(controls)}`);
   };
   const start = await evaluate<{ gameId: string; operationId?: string; immediate: boolean }>(`(async () => {
     const { state } = await import('./store.js');
@@ -861,7 +1122,8 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     while (state.operation.received === initialBytes && !state.operation.outcome && performance.now() < end)
       await new Promise(resolve => setTimeout(resolve, 25));
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const passed = dialog.open && state.operation.received > initialBytes && state.operation.log.length > 0
+    const passed = dialog.open && document.activeElement === document.getElementById('closeInstallationLog')
+      && state.operation.received > initialBytes && state.operation.log.length > 0
       && log.textContent.includes(state.operation.log[0]) && card.isConnected && row?.isConnected;
     document.getElementById('closeInstallationLog').click();
     return passed && !dialog.open;
@@ -921,9 +1183,10 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await evaluate(`(() => {
     const target = document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]');
     target.value = 'en'; target.dispatchEvent(new Event('change'));
+    if (!document.getElementById('cfgSave').disabled) throw new Error('Save enabled before translation settings preview.');
     document.querySelector('#cfgFooter button.ghost').click();
   })()`);
-  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'preview'`, 'config preview feedback');
+  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'preview' && !document.getElementById('cfgSave').disabled`, 'config preview feedback');
   if (!(await readFile(settingsFile)).equals(settingsBeforePreview)) throw new Error('Translation option preview wrote the game config.');
   await evaluate(`document.querySelector('#cfgFooter button.primary').click()`);
   await waitFor(`(async () => {
@@ -939,10 +1202,19 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await waitFor(`!!document.querySelector('#configPanel button[data-setting-id="provider:GoogleTranslateV2:UseSimplest"]')`, 'non-secret engine option');
   await evaluate(`(() => {
     document.querySelector('#configPanel button[data-setting-id="provider:GoogleTranslateV2:UseSimplest"]').click();
-    document.querySelector('#cfgFooter button.primary').click();
+    document.querySelector('#cfgFooter button.ghost').click();
   })()`);
-  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'saved'
-    && document.querySelector('#configPanel button[data-setting-id="provider:GoogleTranslateV2:UseSimplest"]')?.getAttribute('aria-pressed') === 'true'`, 'saved provider boolean reflects actual config');
+  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'preview' && !document.getElementById('cfgSave').disabled`, 'provider settings preview before save');
+  await evaluate(`document.getElementById('cfgSave').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    const current = state.translatorConfigs.get(state.selected);
+    return document.getElementById('cfgLog')?.dataset.outcome === 'saved'
+      && current?.formId && current.formId === state.detail?.translatorConfig?.formId
+      && current.config.providers.find(p => p.provider.id === 'GoogleTranslateV2')?.fields.find(f => f.key === 'UseSimplest')?.value === 'True'
+      && !!document.querySelector('#configPanel select[data-setting-id="xunity.fallbackEndpoint"]:not(:disabled)')
+      && document.querySelector('#configPanel button[data-setting-id="provider:GoogleTranslateV2:UseSimplest"]')?.getAttribute('aria-pressed') === 'true';
+  })()`, 'saved provider boolean reflects actual config');
   await evaluate(`(() => {
     const fallback = document.querySelector('#configPanel select[data-setting-id="xunity.fallbackEndpoint"]');
     fallback.value = 'DeepLTranslateLegitimate'; fallback.dispatchEvent(new Event('change'));
@@ -954,8 +1226,10 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       const field = document.querySelector('#configPanel select[data-setting-id="'+id+'"]');
       field.value = value; field.dispatchEvent(new Event('change'));
     }
-    document.querySelector('#cfgFooter button.primary').click();
+    document.querySelector('#cfgFooter button.ghost').click();
   })()`);
+  await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'preview' && !document.getElementById('cfgSave').disabled`, 'language and provider preview before save');
+  await evaluate(`document.getElementById('cfgSave').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
     return document.getElementById('cfgLog')?.dataset.outcome === 'saved'
@@ -1001,6 +1275,270 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   if (fontBefore.bundles.length !== 0 || !fontBefore.hasPlan) throw new Error(`Font opt-out did not allow later font maintenance: ${JSON.stringify(fontBefore)}`);
   const gamePath = requireGamePath(start.gameId);
   const dllPath = path.join(gamePath, 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll');
+  // Inject only private sentinel files in the flow runner's disposable game.
+  // Exercise the real detail refresh and confirmation handlers, not the model alone.
+  const verifyWriteGuard = async (code: 'saving' | 'switch' | 'pending', step: 'font' | 'reinstall' | 'fresh') => {
+    const fs = await import('node:fs/promises');
+    const home = defaultDataDir(), tmp = path.dirname(home);
+    const store = path.join(gamePath, '.indiedeck');
+    if (path.dirname(tmp) !== path.resolve((await import('node:os')).tmpdir()) ||
+        !/^indiedeck-desktop-flow-[a-zA-Z0-9]+$/.test(path.basename(tmp)) ||
+        home !== path.join(tmp, 'data') || gamePath !== path.join(tmp, 'games', 'Aster Test Game') ||
+        process.env['INDIEDECK_SMOKE_GAME_EXE'] !== path.join(gamePath, 'Game.exe') ||
+        await realpath(store) !== store || await realpath(home) !== home) throw new Error('Unexpected pending-operation fixture');
+    const names = { saving: 'config-write.pending.json', switch: 'mod-switch.json', pending: 'mod-removal.pending' };
+    const key = pendingOperationKey(code);
+    const withMarker = async (kind: keyof typeof names, inspect: () => Promise<void>) => {
+      if (await realpath(store) !== store) throw new Error('Unexpected pending-operation store');
+      const marker = path.join(store, names[kind]);
+      const sentinel = 'private-guard-' + crypto.randomUUID();
+      await writeFile(marker, sentinel, { flag: 'wx' });
+      const stamp = await lstat(marker, { bigint: true });
+      try { await inspect(); }
+      finally {
+        const after = await lstat(marker, { bigint: true });
+        if (!after.isFile() || after.nlink !== 1n || after.dev !== stamp.dev || after.ino !== stamp.ino ||
+            after.mtimeNs !== stamp.mtimeNs || await realpath(store) !== store || await readFile(marker, 'utf8') !== sentinel) {
+          throw new Error('Fixture marker changed while blocked');
+        }
+        await fs.unlink(marker);
+      }
+    };
+    const snapshot = async () => {
+      const rows = [];
+      for (const name of (await fs.readdir(gamePath, { recursive: true })).sort()) {
+        const file = path.join(gamePath, name), info = await lstat(file, { bigint: true });
+        if (info.isDirectory()) continue;
+        if (!info.isFile() || info.nlink !== 1n) throw new Error('Unexpected link in pending-operation fixture');
+        rows.push([name, info.ino, info.mtimeNs, crypto.createHash('sha256').update(await readFile(file)).digest('hex')]);
+      }
+      return rows;
+    };
+    const before = await snapshot();
+    const retry = step === 'font' ? '.install-font' : step === 'fresh' ? '.translator-fresh-install' : '.translator-reinstall';
+    if (step === 'reinstall') {
+      await evaluate(`document.querySelector('#detail .translator-reinstall:not(:disabled)').click()`);
+      await waitFor(`!!document.querySelector('#translatorMaintenanceConfirm[open] .translator-confirm:not(:disabled)')`,
+        'pending operation after review');
+      await evaluate(`(() => {
+        const cancel = document.querySelector('#translatorMaintenanceConfirm .translator-confirm').previousElementSibling;
+        if (document.activeElement !== cancel) throw Error('Confirmation not focused on cancellation');
+        cancel.click();
+      })()`);
+      await waitFor(`!document.getElementById('translatorMaintenanceConfirm')`, 'review cancelled before hold');
+      if (!isDeepStrictEqual(before, await snapshot())) throw new Error('Cancelling review changed the game');
+      await evaluate(`document.querySelector('#detail .translator-reinstall:not(:disabled)').click()`);
+      await waitFor(`!!document.querySelector('#translatorMaintenanceConfirm[open] .translator-confirm:enabled')`, 'fresh confirmation');
+    }
+    const reason = JSON.stringify(key);
+    await withMarker(code, async () => {
+      if (step === 'reinstall') {
+        await evaluate(`document.querySelector('#translatorMaintenanceConfirm .translator-confirm').click()`);
+        await waitFor(`(async () => {
+          const { state } = await import('./store.js');
+          const outcome = state.operation?.outcome;
+          return outcome?.kind === 'reinstall-translator' && outcome.status === 'failed'
+            && outcome.rollbackStatus === 'not-run' && outcome.refreshStatus === 'complete'
+            && outcome.error === (await import('./i18n.js')).t(${reason});
+        })()`, 'new marker rejected at approval');
+      } else await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'))`);
+      await waitFor(`(async () => {
+        const { state } = await import('./store.js');
+        return state.detail?.pendingOperationKey === ${reason} && !!document.querySelector('#detail .game-write-refresh:not(:disabled)');
+      })()`, 'actionable write block ' + code);
+      await evaluate(`(async () => {
+        const panel = document.querySelector('#detail');
+        const note = panel.querySelector('.game-write-pending');
+        const msg = (await import('./i18n.js')).t(${reason});
+        if (!msg || msg.startsWith('ui.') || note.querySelector('.game-write-reason')?.textContent !== msg ||
+            panel.textContent.split(msg).length !== 2 || panel.textContent.includes('private-guard-')) throw Error('Ambiguous pending notice');
+        const blocked = ['.translator-remove', '.translator-reinstall', '.translator-force-remove'];
+        if (${step === 'font'}) blocked.push('#modAdd', '.mod .toggle');
+        if (${step === 'fresh'}) blocked.push('.translator-fresh-install');
+        if (${step === 'font' && code === 'switch'}) blocked.push('.install-font');
+        for (const selector of blocked) {
+          const button = panel.querySelector(selector);
+          if (!button?.disabled || button.getAttribute('aria-describedby') !== 'gameWritePendingReason') throw Error('Missing block ' + selector);
+          button.click();
+        }
+        if (!panel.querySelector('button.install') ||
+            panel.querySelector('button.install:enabled, .include-font:enabled, .install-font:enabled, .translator-fresh-install:enabled') ||
+            document.querySelector('dialog[open]')) throw Error('Write controls still available');
+        note.scrollIntoView({block:'nearest'});
+        await document.fonts.ready;
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const bounds = note.getBoundingClientRect();
+        if (bounds.width < 100 || bounds.height < 20 || bounds.top < 0 || bounds.bottom > innerHeight ||
+            note.scrollWidth > note.clientWidth + 1) throw Error('Clipped pending notice');
+      })()`);
+      if (step === 'font') {
+        await evaluate(`(async () => {
+          const { state, api } = await import('./store.js');
+          const mod = state.detail.mods.find(item => !item.enabled && item.file.endsWith('SecurityProbe.dll.disabled'));
+          const expected = (await import('./i18n.js')).t(${reason});
+          if (!mod || document.querySelector('#detail .mod .toggle:enabled')) throw Error('Unexpected mod switch state');
+          const task = (await api.security.current()).task?.id;
+          try { await api.mods.toggle(state.selected, mod.id, true, { loaderId: mod.loaderId, file: mod.file });
+            throw Error('Pending operation allowed a mod toggle'); }
+          catch (error) { if (error.message !== expected) throw Error('Wrong mod toggle guard'); }
+          if ((await api.security.current()).task?.id !== task) throw Error('Blocked switch started a scan');
+        })()`);
+      }
+      if (step === 'font' && code !== 'saving') {
+        // A preview can be discarded even though publishing the same edits is blocked.
+        await evaluate(`(() => {
+          const target = document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]');
+          if (target?.value !== 'ko' || target.disabled) throw Error('Settings review unavailable');
+          target.value = 'en'; target.dispatchEvent(new Event('change'));
+          document.querySelector('#cfgFooter button.ghost').click();
+        })()`);
+        await waitFor(`document.getElementById('cfgLog')?.dataset.outcome === 'preview' &&
+          !!document.querySelector('#cfgFooter button:last-child:not(:disabled)')`, 'protected settings preview');
+        await evaluate(`(async () => {
+          const { state, api } = await import('./store.js');
+          const expected = (await import('./i18n.js')).t(${reason});
+          const save = document.getElementById('cfgSave');
+          if (!save.disabled || save.getAttribute('aria-describedby') !== 'gameWritePendingReason') throw Error('Settings write available');
+          document.querySelector('#cfgFooter button:last-child').click();
+          if (!document.getElementById('cfgFooter').hidden ||
+              !document.querySelector('#cfgRepair button.ghost:not(:disabled)')) throw Error('Settings discard or inspection blocked');
+          const translator = 'xunity-autotranslator', edits = [{ id: 'xunity.targetLanguage', value: 'en' }];
+          const { formId } = state.detail.translatorConfig;
+          const { reviewId } = await api.translatorConfig.plan(state.selected, translator, edits, formId);
+          if (!reviewId) throw Error('Read-only plan not issued');
+          try { await api.translatorConfig.write(state.selected, translator, edits, reviewId);
+            throw Error('Pending operation allowed a settings write'); }
+          catch (error) { if (error.message !== expected) throw Error('Wrong settings write guard'); }
+        })()`);
+      }
+      if (code === 'saving') {
+        // The save marker remains the write barrier. Show the recoverable
+        // sequence separately and never offer config actions out of order.
+        const recheck = async (first: keyof typeof names) => {
+          await evaluate(`document.querySelector('#detail .game-write-refresh').click()`);
+          await waitFor(`!!document.querySelector('#detail .game-write-pending[data-priority="${first}"] .game-write-refresh:enabled')`,
+            'next recovery ' + first);
+          await evaluate(`(async () => {
+            const { state } = await import('./store.js');
+            const { t } = await import('./i18n.js');
+            const order = document.querySelector('#detail .game-write-order');
+            if (state.detail.pendingOperationKey !== ${reason} ||
+                (${first === 'saving'} ? !!order : order?.textContent !== t('ui.maintenance.recoveryOrder')) ||
+                !document.querySelector('#detail .cfg-check-recovery:enabled')) throw Error('Wrong recovery priority');
+            document.querySelector('#detail .cfg-check-recovery').click();
+          })()`);
+          await waitFor(`!!document.querySelector('#detail .cfg-recovery-result[data-state]')`, 'settings recovery inspected');
+          await evaluate(`(() => {
+            const result = document.querySelector('#detail .cfg-recovery-result');
+            if (result.dataset.blockedBy !== ${first === 'saving' ? 'undefined' : JSON.stringify(first)} ||
+                result.querySelector('button') || /private-guard-|ui[.]maintenance[.]/.test(result.textContent)) {
+              throw Error('Unverified or preempted settings recovery enabled');
+            }
+          })()`);
+        };
+        await withMarker('pending', async () => {
+          await recheck('pending');
+          await withMarker('switch', () => recheck('switch'));
+          await recheck('pending');
+        });
+        await recheck('saving');
+      }
+      if (step === 'reinstall') {
+        const checkHeld = async () => {
+          await waitFor(`!!document.querySelector('#detail .game-write-pending[data-held=true]')`, 'compact write hold');
+          await evaluate(`(async () => {
+            const { t } = await import('./i18n.js');
+            const note = document.querySelector('#detail .game-write-pending');
+            const status = document.getElementById('status').textContent;
+            const log = note.querySelector('.operation-log-open');
+            if (document.querySelector('#detail .operation-card') || document.querySelectorAll('.game-write-pending').length !== 1 ||
+                [t(${reason}), t('ui.operation.stoppedBeforeChanges')].includes(status) ||
+                !document.getElementById('taskStatus').classList.contains('warning') ||
+                document.getElementById('taskStatus').textContent !== t('ui.operation.heldShort') ||
+                !log || log.tabIndex < 0 || log.getAttribute('aria-controls') !== 'installationLogDialog') throw Error('Duplicate failure or lost log');
+            log.focus();
+            if (document.activeElement !== log) throw Error('Held log not focusable');
+            log.click();
+            const text = document.getElementById('installationLogText');
+            if (!document.getElementById('installationLogDialog').open || text.tabIndex < 0 ||
+                !text.textContent.includes(t(${reason})) || text.textContent.includes('private-guard-') ||
+                document.getElementById('installationLogStatus').textContent !== t('ui.operation.stoppedBeforeChanges')) {
+              throw Error('Missing held operation detail');
+            }
+            const closed = new Promise(resolve => document.getElementById('installationLogDialog').addEventListener('close', resolve, { once:true }));
+            document.getElementById('closeInstallationLog').click();
+            await closed;
+            if (document.activeElement !== log) throw Error('Log did not restore focus');
+          })()`);
+        };
+        const revisit = async (priority: keyof typeof names) => {
+          await evaluate(`(() => {
+            const button = document.querySelector('#detail .game-write-refresh');
+            button.focus(); button.click();
+          })()`);
+          await waitFor(`document.activeElement === document.querySelector('#detail .game-write-pending[data-priority="${priority}"] .game-write-refresh:enabled')
+            && document.getElementById('detail').getAttribute('aria-busy')==='false'`,
+            'focused recheck ' + priority + ' with ' + await pendingGameOperation(gamePath));
+        };
+        await checkHeld();
+        await revisit('pending');
+        await checkHeld();
+        await withMarker('saving', async () => {
+          await revisit('pending');
+          await checkHeld();
+          await withMarker('switch', async () => {
+            await revisit('switch');
+            await evaluate(`(async () => {
+              const { t } = await import('./i18n.js');
+              const previous = document.querySelector('#detail .operation-card');
+              if (!document.querySelector('.game-write-order') || document.querySelector('.game-write-pending[data-held]') ||
+                  previous?.querySelector('.operation-error')?.textContent !== t(${reason}) ||
+                  !previous.querySelector('.operation-log-open:enabled')) throw Error('Different earlier reason was suppressed');
+            })()`);
+          });
+          await revisit('pending');
+        });
+        await revisit('pending');
+        await evaluate(`document.querySelectorAll('#gameList .game')[1].click()`);
+        await waitFor(`(async () => {
+          const { state } = await import('./store.js');
+          return state.detail?.profile.id === state.selected && state.selected !== '${start.gameId}' &&
+            !document.querySelector('#detail .game-write-pending, #detail .operation-card');
+        })()`, 'no hold on second game');
+        await evaluate(`document.getElementById('taskStatus').click()`);
+        await checkHeld();
+        await evaluate(`(async () => {
+          document.querySelector('#detail .game-write-pending').scrollIntoView({block:'nearest'});
+          await document.fonts.ready; await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        })()`);
+        const shot = process.env['INDIEDECK_WRITE_GUARD_SCREENSHOT'];
+        if (!shot) throw new Error('Missing pending-operation screenshot target');
+        const image = await window.webContents.capturePage();
+        if (image.isEmpty()) throw new Error('Empty pending-operation screenshot');
+        await writeFile(shot, image.toPNG());
+        await evaluate(`(() => {
+          const dismiss = document.querySelector('.game-write-actions .operation-dismiss');
+          dismiss.focus(); dismiss.click();
+          if (!document.querySelector('.game-write-refresh:enabled') || document.querySelector('.game-write-actions, .operation-card') ||
+              !document.querySelector('#detail .translator-reinstall:disabled')) throw Error('Dismiss released a write');
+        })()`);
+        await new Promise<void>(resolve => { window.webContents.once('did-finish-load', () => resolve()); window.webContents.reload(); });
+        await waitFor(`document.body.dataset.libraryState === 'ready'`, 'library after pending renderer reload');
+        await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:select-game',{ detail:{gameId:'${start.gameId}'} }))`);
+        await waitFor(`!!document.querySelector('#detail .game-write-pending[data-priority="pending"] .game-write-refresh:enabled') &&
+          !!document.querySelector('#detail .translator-reinstall:disabled') && !document.querySelector('#detail .operation-card,.game-write-actions')`,
+          'new detail preserves hold after renderer reload');
+      }
+    });
+    await evaluate(`document.querySelector('#detail .game-write-refresh').click()`);
+    await waitFor(`!document.querySelector('#detail .game-write-pending') && !!document.querySelector('#detail ${retry}:not(:disabled)')`,
+      'fresh review after ' + code);
+    if (!isDeepStrictEqual(before, await snapshot())) throw new Error('Pending review changed a game file');
+    if (step === 'reinstall') await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:dismiss-operation'))`);
+  };
+  await verifyWriteGuard('saving', 'font');
+  await verifyWriteGuard('switch', 'font');
+  await verifyWriteGuard('pending', 'font');
   const beforeHash = crypto.createHash('sha256').update(await readFile(dllPath)).digest('hex');
   const beforeMtime = (await stat(dllPath)).mtimeMs;
   await evaluate(`document.querySelector('#detail .install-font').click()`);
@@ -1042,6 +1580,7 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     const byId = id => document.getElementById(id);
     byId('openStatusMessages').click();
     if (!byId('statusMessagesDialog').open) throw new Error('Message history did not open');
+    if (document.activeElement !== byId('closeStatusMessages')) throw new Error('Message dialog lost focus');
     byId('clearStatusMessages').click();
     setStatus('Test completion', 'ok');
     setStatus('Test warning', 'warn');
@@ -1077,12 +1616,21 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
 
   // Duplicate/manual old payload beside a managed translator: keep the loader,
   // unrelated mod, user configuration, translations and font overlay untouched.
+  const staleForm = await evaluate<{ formId: string; reviewId: string }>(`(async () => {
+    const { state, api } = await import('./store.js');
+    const translator = 'xunity-autotranslator';
+    const { formId } = await api.translatorConfig.read(state.selected, translator);
+    const { reviewId } = await api.translatorConfig.plan(state.selected, translator, [{ id: 'xunity.targetLanguage', value: 'en' }], formId);
+    return { formId, reviewId };
+  })()`);
+  if (!staleForm.reviewId) throw new Error('Missing settings approval before duplicate cleanup');
   const duplicateRel = 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll';
   const nestedIPA = 'Plugins/Plugins/XUnity.AutoTranslator.Plugin.IPA.dll';
   const stackedHost = 'MelonLoader/net35/MelonLoader.dll';
   const userFiles = [
     'Mods/OtherMod.dll', 'BepInEx/Translation/ko/_AutoGeneratedTranslations.txt', stackedHost,
-    'Plugins/Plugins/OtherPlugin.dll', 'UserData/AutoTranslatorConfig.ini',
+    'Plugins/Plugins/OtherPlugin.dll', 'Game_Data/Saves/slot.sav',
+    'UserData/AutoTranslatorConfig.ini.bak', 'UserData/AutoTranslatorConfig.ini',
   ];
   for (const rel of [duplicateRel, nestedIPA, ...userFiles]) {
     const target = path.join(gamePath, rel);
@@ -1093,6 +1641,15 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     path.join(gamePath, 'BepInEx/config/AutoTranslatorConfig.ini'), path.join(gamePath, 'arialuni_sdf_u2019'),
     ...userFiles.map((rel) => path.join(gamePath, rel))];
   const preservedHashes = await Promise.all(preserved.map(async (file) => crypto.createHash('sha256').update(await readFile(file)).digest('hex')));
+  const refused = await evaluate<boolean>(`(async () => {
+    const { state, api } = await import('./store.js');
+    const translator = 'xunity-autotranslator';
+    const changes = [{ id: 'xunity.targetLanguage', value: 'en' }];
+    try { await api.translatorConfig.write(state.selected, translator, changes, '${staleForm.reviewId}'); return false; } catch {}
+    try { await api.translatorConfig.plan(state.selected, translator, changes, '${staleForm.formId}'); return false; } catch {}
+    return true;
+  })()`);
+  if (!refused) throw new Error('Duplicate translator did not invalidate approval');
   await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'))`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
@@ -1102,6 +1659,7 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       && state.detail.translatorMaintenance.files.some((file) => file.path === ${JSON.stringify(nestedIPA)})
       && state.detail.translatorMaintenance.files.some((file) => file.path === ${JSON.stringify(duplicateRel)});
   })()`, 'safe duplicate cleanup preview');
+  await verifyWriteGuard('pending', 'reinstall');
   await evaluate(`document.querySelector('#detail .translator-reinstall').click()`);
   const previewConfirmed = await evaluate<boolean>(`!!document.querySelector('#translatorMaintenanceConfirm[open] .translator-confirm')`);
   if (!previewConfirmed || !(await stat(path.join(gamePath, duplicateRel))).isFile()) throw new Error('Cleanup deleted files before confirmation.');
@@ -1109,7 +1667,9 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     const { state } = await import('./store.js');
     const report = state.detail.translatorMaintenance.optionComparison;
     const row = document.querySelector('#translatorMaintenanceConfirm .comparison-row[data-option-id="xunity.targetLanguage"]');
+    const settings = [...document.querySelectorAll('#translatorMaintenanceConfirm .maintenance-settings code')].map(node => node.textContent);
     return report?.available === true && report.preservesConfig === true && report.migrationSimulated === false
+      && settings.includes('BepInEx/config/AutoTranslatorConfig.ini') && settings.includes('UserData/AutoTranslatorConfig.ini')
       && row?.querySelector('.comparison-current')?.textContent === 'ko'
       && row?.querySelector('.comparison-target')?.textContent === 'en';
   })()`);
@@ -1141,6 +1701,25 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     }
   }
   await waitFor(`!!document.querySelector('#detail .operation-comparison-open')`, 'retained pre-reinstall option report');
+  await evaluate(`(() => {
+    const panel = document.querySelector('#detail .operation-backup');
+    const summary = panel.querySelector('summary');
+    summary.focus();
+    if (document.activeElement !== summary || panel.open) throw Error('Backup disclosure unavailable');
+    summary.click();
+    const path = panel.querySelector('code');
+    path.focus();
+    if (!panel.open || path.tabIndex !== 0 || document.activeElement !== path ||
+        window.getSelection().toString() !== ${JSON.stringify(maintained.backup)}) throw Error('Backup path is not selectable');
+    const open = document.querySelector('#detail .operation-log-open');
+    open.focus(); open.click();
+    const log = document.getElementById('installationLogText');
+    log.focus();
+    if (document.activeElement !== log || !log.textContent.includes(path.textContent)) throw Error('Backup missing from log');
+    document.getElementById('closeInstallationLog').click();
+    summary.click();
+  })()`);
+  console.log('[smoke] one hold notice after recheck, other priorities, cancel, game switch, reload and focusable backup log verified');
   // End the stacked-loader fixture before exercising the single-loader flows.
   await (await import('node:fs/promises')).unlink(path.join(gamePath, stackedHost));
   console.log('[smoke] managed BepInEx + MelonLoader + nested IPA cleanup, target and retained user files passed');
@@ -1157,6 +1736,24 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   const retainedComparison = await evaluate<boolean>(`document.querySelector('#translatorOptionsComparisonDialog .comparison-row[data-option-id="xunity.targetLanguage"] .comparison-current')?.textContent === 'ko'`);
   if (!retainedComparison) throw new Error('Reinstall report disappeared after operation acknowledgement/reload.');
   await evaluate(`document.querySelector('#translatorOptionsComparisonDialog button').click()`);
+  await waitFor(`(async () => {
+    const { state } = await import('./store.js');
+    return state.detail?.translatorConfig === null && document.querySelector('.cfg-path-review[data-status="conflict"]') &&
+      !document.getElementById('configPanel');
+  })()`, 'preserved legacy INI keeps ambiguous editor closed');
+  // Simulate the tester setting the older file aside in this disposable
+  // game. Preserve its bytes while continuing the single-path draft test.
+  const legacyFile = path.join(gamePath, 'UserData/AutoTranslatorConfig.ini');
+  const archived = legacyFile + '.fixture-kept';
+  await (await import('node:fs/promises')).rename(legacyFile, archived);
+  if (crypto.createHash('sha256').update(await readFile(archived)).digest('hex') !== preservedHashes.at(-1)) {
+    throw new Error('Preserved legacy settings changed during cleanup');
+  }
+  await evaluate(`window.dispatchEvent(new CustomEvent('indiedeck:refresh-detail'))`);
+  await waitFor(`!!document.querySelector('.cfg-path-review[data-status="matched"]') &&
+    !!document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]') &&
+    !!document.querySelector('#detail .comparison-history-clear')`, 'editor unlocked after fixture conflict resolved');
+  console.log('[smoke] duplicate translator invalidated preview and preserved conflicting settings');
   const settingsBeforeHistoryDelete = await readFile(settingsFile);
   await evaluate(`(() => {
     const target = document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]');
@@ -1169,7 +1766,7 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     return !state.detail?.comparisonHistory?.record && !document.querySelector('#detail .last-option-comparison');
   })()`, 'saved comparison deletion');
   const draftRetained = await evaluate<boolean>(`document.querySelector('#configPanel select[data-setting-id="xunity.targetLanguage"]')?.value === 'en'
-    && !document.querySelector('#cfgFooter button.primary')?.disabled`);
+    && !!document.querySelector('#cfgFooter button.ghost:not(:disabled)') && document.getElementById('cfgSave')?.disabled`);
   if (!draftRetained) throw new Error('Deleting launcher history discarded an unsaved translation option.');
   await evaluate(`document.querySelector('#cfgFooter button:last-child').click()`);
   if (!(await readFile(settingsFile)).equals(settingsBeforeHistoryDelete)) throw new Error('Deleting launcher history changed game settings.');
@@ -1224,6 +1821,9 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   }
   console.log('[smoke] old/current options → registered schema reference → reinstall preservation → retained comparison and old-version option introduction review passed');
 
+  const { verifyReinstallChoices } = await import('./reinstall-smoke.ts');
+  await verifyReinstallChoices(window, gamePath, evaluate, waitFor);
+
   const customPlugin = 'BepInEx/plugins/ManualPack/XUnity.AutoTranslator.Plugin.Core.dll';
   const pluginFile = path.join(gamePath, customPlugin);
   const otherMod = path.join(path.dirname(pluginFile), 'AnotherMod.dll');
@@ -1233,6 +1833,8 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   await writeFile(otherMod, 'independent mod');
   await evaluate(`document.querySelector('#detail .translator-force-remove').click()`);
   await waitFor(`document.querySelector('#translatorMaintenanceConfirm[open]')?.textContent.includes(${JSON.stringify(customPlugin)})`, 'exact manual plugin preview');
+  if (!await evaluate<boolean>(`document.querySelector('#translatorMaintenanceConfirm .maintenance-settings')
+    ?.textContent.includes('BepInEx/config/AutoTranslatorConfig.ini')`)) throw new Error('Missing protected manual settings');
   await evaluate(`document.querySelector('#translatorMaintenanceConfirm .maintenance-actions .ghost').click()`);
   if (!(await readFile(pluginFile)).equals(pluginBytes)) throw new Error('Cancelling the force preview changed the plugin.');
   await evaluate(`document.querySelector('#detail .translator-force-remove').click()`);
@@ -1256,8 +1858,13 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     const { state } = await import('./store.js');
     return state.detail?.hasForceCleanup && !!document.querySelector('#detail .translator-fresh-install:not(:disabled)');
   })()`, 'fresh install available after reload');
+  await verifyWriteGuard('switch', 'fresh');
+  console.log('[smoke] pending save, mod switch and removal blocked install, font, cleanup and fresh actions; late reinstall refused, game unchanged and controls rechecked');
+  console.log('[smoke] settings preview and discard available, mod writes held before scanning and recovery priority rechecked');
   await evaluate(`document.querySelector('#detail .translator-fresh-install').click()`);
   await waitFor(`!!document.querySelector('#translatorFreshInstallConfirm[open] .translator-fresh-confirm:not(:disabled)')`, 'fresh install confirmation');
+  if (!await evaluate<boolean>(`document.querySelector('#translatorFreshInstallConfirm .maintenance-settings [data-action="reuse"] code')
+    ?.textContent === 'BepInEx/config/AutoTranslatorConfig.ini'`)) throw new Error('Fresh install did not identify the existing INI');
   if (!await evaluate<boolean>(`document.querySelector('#translatorFreshInstallConfirm .fresh-include-font')?.checked`)) throw new Error('Fresh install did not offer the compatible Korean font by default.');
   if (existsSync(dllPath)) throw new Error('Preview installed the translator without confirmation.');
   smokeFontScanUnavailable = true;
@@ -1281,12 +1888,26 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
       && state.detail.fontRecommendation?.status === 'installed';
   })()`, 'retry the font without reinstalling the translator');
   if ((await stat(dllPath)).mtimeMs !== freshDllMtime) throw new Error('Retrying the font rewrote the translator.');
-  await evaluate(`document.querySelector('#detail .uninstall').click()`);
+  await waitFor(`(async () => {
+    const { state, mutationBlocked } = await import('./store.js');
+    const button = document.querySelector('#detail .uninstall:not(:disabled)');
+    if (!button || mutationBlocked() || state.detail?.profile.id !== ${JSON.stringify(start.gameId)}) return false;
+    button.click();
+    if (state.operation?.kind !== 'uninstall' || state.operation.gameId !== state.selected) throw new Error('Fresh installation removal did not start');
+    return true;
+  })()`, 'fresh installation removal action');
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success' && state.stats.withTranslator === 0
-      && !!document.querySelector('#detail .translator-fresh-install:not(:disabled)');
-  })()`, 'fresh installation can be removed');
+    const outcome = state.operation?.kind === 'uninstall' && state.operation.outcome;
+    if (!outcome) return false;
+    if (outcome.status !== 'success' || outcome.refreshStatus !== 'complete') {
+      throw new Error('Fresh installation removal failed ' + JSON.stringify({
+        status: outcome.status, refresh: outcome.refreshStatus, error: outcome.error,
+        rows: Array.isArray(outcome.result) ? outcome.result.map(item => [item.missing.length, item.keptModified.length]) : []
+      }));
+    }
+    return state.stats.withTranslator === 0 && !!document.querySelector('#detail .translator-fresh-install:not(:disabled)');
+  })()`, 'fresh installation removal and stats refresh');
   if (existsSync(dllPath) || !(await readFile(manualConfig)).equals(manualConfigBytes)) throw new Error('Uninstall discarded preserved configuration.');
   console.log('[smoke] fresh translator install after forced cleanup → redetect → uninstall; original config, mod and quarantine preserved');
 
@@ -1364,11 +1985,28 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
     throw new Error('Translation Explorer handoffs or retained translation contents did not match the fixture.');
   }
   console.log('[smoke] translation file access → detect new output → reveal generated file, open text and language folders; manual translation preserved');
-  await evaluate(`document.querySelector('#detail .uninstall').click()`);
+  // An operation can have a result before its new buttons have painted.
+  // Click only the enabled action for this game and verify that it started.
+  await waitFor(`(async () => {
+    const { state, mutationBlocked } = await import('./store.js');
+    const button = document.querySelector('#detail .uninstall:not(:disabled)');
+    if (!button || mutationBlocked() || state.detail?.profile.id !== ${JSON.stringify(start.gameId)}) return false;
+    button.click();
+    if (state.operation?.kind !== 'uninstall' || state.operation.gameId !== state.selected) throw new Error('Uninstall request not started');
+    return true;
+  })()`, 'forced install removal action ready');
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.operation?.kind === 'uninstall' && state.operation.outcome?.status === 'success' && state.stats.withTranslator === 0;
-  })()`, 'forced installation can be removed');
+    return state.operation?.kind === 'uninstall' && !!state.operation.outcome;
+  })()`, 'forced install removal result');
+  const removal = await evaluate<{ status: string; refresh: string; missing?: number[]; kept?: number[] }>(`(async () => {
+    const { outcome } = (await import('./store.js')).state.operation;
+    const rows = Array.isArray(outcome.result) ? outcome.result : [];
+    return { status: outcome.status, refresh: outcome.refreshStatus,
+      missing: rows.map(item => item.missing.length), kept: rows.map(item => item.keptModified.length) };
+  })()`);
+  if (removal.status !== 'success' || removal.refresh !== 'complete') throw new Error('Forced install removal failed ' + JSON.stringify(removal));
+  await waitFor(`(async () => (await import('./store.js')).state.stats.withTranslator === 0)()`, 'forced install removal statistics');
   if (existsSync(atlas) || !(await readFile(conflictPath)).equals(customProvider) || !(await readFile(manualConfig)).equals(manualConfigBytes) ||
       await readFile(otherMod, 'utf8') !== 'independent mod') throw new Error('Removing forced installation did not restore the reviewed baseline.');
   console.log('[smoke] fresh install conflict → review/cancel → verified backup and force install → original provider restored');
@@ -1844,13 +2482,23 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   (globalThis as typeof globalThis & { __indiedeckScanSmokeSlow?: boolean }).__indiedeckScanSmokeSlow = false;
   // Exercise the real quota and Continue IPC in the disposable 320-folder fixture.
   smokeScanLimit = 256;
-  await evaluate(`document.getElementById('scan').click()`);
+  await waitFor(`(() => {
+    const scan = document.getElementById('scan');
+    if (!scan || scan.disabled || !scan.getClientRects().length) return false;
+    scan.click();
+    return true;
+  })()`, 'scan is actionable after cancellation');
+  // A terminal progress event can render Continue before the scan IPC settles.
+  // Check and click in one renderer turn so a disabled click cannot be lost.
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
-    return state.scanStatus?.status === 'partial' && state.scanStatus.visited === 256
-      && state.games.length === 5 && !document.getElementById('resumeScan').hidden;
+    const resume = document.getElementById('resumeScan');
+    if (state.scanStatus?.status !== 'partial' || state.scanStatus.visited !== 256
+      || !state.scanStatus.canResume || state.games.length !== 5
+      || !resume || resume.hidden || resume.disabled || !resume.getClientRects().length) return false;
+    resume.click();
+    return true;
   })()`, 'per-drive quota pauses with verified results and a Continue button');
-  await evaluate(`document.getElementById('resumeScan').click()`);
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
     return state.scanStatus?.status === 'complete' && state.libraryRevision > ${quickRevision}
@@ -2016,11 +2664,13 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   }
   await evaluate(`document.getElementById('toggleLibraryFilters').click()`);
   await waitFor(`document.getElementById('libraryMoreFilters').hidden && document.getElementById('libraryActiveFilters').textContent.includes('DLsite')`, 'active purchase filter visible when collapsed');
-  await evaluate(`document.getElementById('clearLibraryFilters').click()`);
-  await waitFor(`(async () => {
-    const prefs = await window.indiedeck.libraryPreferences.read();
-    return prefs.adultFilter === 'all' && prefs.purchaseFilter === 'all';
-  })()`, 'library filter saves before restart');
+  // Clear while a second filter change is in flight, then immediately
+  // reload. Waiting for an intermediate "all" read hid lost final writes.
+  await evaluate(`(() => {
+    const purchase = document.getElementById('libraryPurchaseFilter');
+    purchase.value = 'steam'; purchase.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('clearLibraryFilters').click();
+  })()`);
   await new Promise<void>(resolve => { window.webContents.once('did-finish-load', () => resolve()); window.webContents.reload(); });
   await waitFor(`(async () => {
     const { state } = await import('./store.js');
@@ -2032,14 +2682,32 @@ async function runOperationSmoke(window: BrowserWindow): Promise<void> {
   console.log('[smoke] read-only candidate preview → hidden list image without image nodes → explicit adult and purchase labels → combined filters → persisted renderer reload passed');
 
   await evaluate(`document.getElementById('toggleGamingMode').click()`);
-  await waitFor(`document.body.dataset.gamingMode === 'true'`, 'native fullscreen gaming mode');
-  const oneClick = await evaluate<boolean>(`(() => {
-    const row = document.querySelector('#gameList .game'); let clicks = 0;
-    row.addEventListener('click', () => { clicks += 1; }, { once: true }); row.focus();
-    row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    return clicks === 1;
+  // Fullscreen acknowledgement can precede focus. Wait for the same
+  // conditions as keyboard navigation, then dispatch Enter just once.
+  await waitFor(`(() => {
+    const row = document.querySelector('#gameList .game');
+    if (!row || document.body.dataset.gamingMode !== 'true' || document.hidden ||
+        !document.hasFocus() || document.querySelector('dialog[open]')) return false;
+    row.focus();
+    return document.activeElement === row;
+  })()`, 'native fullscreen gaming mode and focused row');
+  const activation = await evaluate<{ clicks: number; matched: number; prevented: boolean }>(`(() => {
+    const row = document.querySelector('#gameList .game');
+    const input = { hidden: document.hidden, focused: document.hasFocus(), activeRow: document.activeElement === row,
+      dialogs: document.querySelectorAll('dialog[open]').length, clicks: 0, matched: 0, prevented: false };
+    const count = event => {
+      input.clicks++;
+      if (event.target === row) input.matched++;
+    };
+    document.addEventListener('click', count, true);
+    try {
+      input.prevented = !row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    } finally { document.removeEventListener('click', count, true); }
+    return input;
   })()`);
-  if (!oneClick) throw new Error('Gaming-mode Enter did not activate one row.');
+  if (activation.clicks !== 1 || activation.matched !== 1 || !activation.prevented) {
+    throw new Error('Gaming-mode Enter did not activate exactly one row. ' + JSON.stringify(activation));
+  }
   const modalBoundary = await evaluate<boolean>(`(() => {
     const row = document.querySelector('#gameList .game'); let backgroundClicks = 0, modalClicks = 0;
     const onBackground = () => { backgroundClicks += 1; };
@@ -2222,14 +2890,22 @@ function sanitiseChanges(changes: unknown): ConfigChange[] {
     .slice(0, 200);
 }
 
-async function configContext(gameId: string, translatorId: string) {
+const configWriteReviews = new ConfigWriteReviews();
+
+function configEvidence(gameId: string, config: Awaited<ReturnType<typeof readGameConfig>>) {
+  return { gameId, gameRevision: gameRevisions.get(gameId) ?? 0, translatorId: config.translatorId,
+    revision: configWriteRevision(config), selectedHost: config.location.selectedHost };
+}
+
+async function configContext(gameId: string, translatorId: string, selectedHost?: string) {
   const gamePath = requireGamePath(gameId);
   const profile = detectGame(registry, gamePath, { deep: true });
   if (!profile) throw new Error('Game folder is gone.');
   const schemas = registry.configSchemas as Map<string, ConfigSchema>;
   const id = pickTranslator(schemas, profile, translatorId);
   const schema = schemas.get(id)!;
-  const config = await readGameConfig(registry, schemas, profile, id, { revealSecrets: true });
+  const config = await readGameConfig(registry, schemas, profile, id, { revealSecrets: !selectedHost, selectedHost });
+  if (config.translatorId !== translatorId) throw new Error(t('ui.config.reviewStale'));
   return { schema, config, profile };
 }
 
@@ -2256,19 +2932,24 @@ function safeResolveOptions(options?: ResolveOptions): ResolveOptions {
   };
 }
 
-async function translatorConfigPayload(profile: GameProfile, requested?: string) {
+async function translatorConfigPayload(profile: GameProfile, requested?: string, selectedHost?: string) {
   const schemas = registry.configSchemas as Map<string, ConfigSchema>;
   const id = pickTranslator(schemas, profile, requested);
   const schema = schemas.get(id)!;
-  const config = await readGameConfig(registry, schemas, profile, id);
+  if (selectedHost !== undefined && (typeof selectedHost !== 'string' || requested !== 'xunity-autotranslator')) {
+    throw new Error(t('ui.config.reviewStale'));
+  }
+  const config = await readGameConfig(registry, schemas, profile, id, { selectedHost });
   return {
     config,
+    formId: configWriteReviews.remember(configEvidence(idFor(profile.path), config)),
     categories: (schema.categories ?? []).map((category) => ({
       id: category.id,
       label: tRegistry(`configSchema.${id}.categories.${category.id}`, category.label),
     })),
-    fontBundles: profile.installedFontBundles,
-    systemFallbacks: await koreanSystemFallback(profile, config),
+    ...(selectedHost ? { selectionPaths: await inspectXUnityPaths(profile) } : {}),
+    fontBundles: selectedHost ? [] : profile.installedFontBundles,
+    systemFallbacks: selectedHost ? [] : await koreanSystemFallback(profile, config),
     gameRevision: gameRevisions.get(idFor(profile.path)) ?? 0,
   };
 }
@@ -2278,6 +2959,15 @@ const fontTrial = { translatorId: 'xunity-autotranslator', variantId: 'bepinex-i
 function supportsFreshInstall(plan: TranslatorPlan): boolean {
   return plan.translatorId === 'xunity-autotranslator' && plan.purpose !== 'font' &&
     ['bepinex', 'bepinex-il2cpp', 'melonmod', 'melonmod-il2cpp'].includes(plan.variantId);
+}
+
+const pendingReasons = (['saving', 'switch', 'pending'] as const).map(pendingOperationKey);
+
+// A save can coexist with a higher-priority recovery. Explicit recovery
+// requests are handled separately and must check their own reviewed evidence.
+async function requireGameWriteReady(root: string) {
+  const code = await pendingRecoveryPriority(root);
+  if (code) throw new Error(pendingOperationKey(code));
 }
 
 async function gameDetailPayload(gameId: string, options: ResolveOptions, detected?: GameProfile) {
@@ -2296,9 +2986,27 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
   const cleaned = profile.engineId === 'unity' && !managedTranslator &&
     !profile.installedTranslators.some((entry) => entry.translatorId === 'xunity-autotranslator') && await hasCommittedForceCleanup(profile.path);
   const installEvidence = collectTranslatorEvidence(registry, profile, options);
-  const translatorConfig = configTranslator ? await translatorConfigPayload(profile, configTranslator.translatorId) : null;
+  // Keep evidence separate from editor data. In particular, a preserved INI
+  // can be inspected after cleanup without creating an installed translator.
+  const xunityPaths = profile.engineId === 'unity' ? await inspectXUnityPaths(profile) : undefined;
+  const { translatorConfig, configReadFailed } = await loadConfigPreview(xunityPaths, async () =>
+    configTranslator ? translatorConfigPayload(profile, configTranslator.translatorId) : null);
   // Overlap bounded, read-only font inspection with plan and receipt checks.
-  const font = await installedFontState(profile, options, receiptsEvidence, installEvidence, translatorConfig?.config);
+  const [font, removal, pending, recoveryPriority] = await Promise.all([
+    installedFontState(profile, options, receiptsEvidence, installEvidence, translatorConfig?.config),
+    prepareModRemovalPreview(profile.path),
+    pendingGameOperation(profile.path),
+    pendingRecoveryPriority(profile.path),
+  ]);
+  // Only the main process keeps the short-lived, one-use recovery functions.
+  // The renderer can refer to a displayed review, never supply file paths.
+  const preview = removal.review.preview;
+  const canRequestRecovery = recoveryPriority !== 'switch' && (preview?.action === 'restore'
+    ? preview.canRestore === true && !!removal.restore
+    : (preview?.action === 'cleanup' || preview?.action === 'keep') && !!removal.cleanup);
+  const modRemovalRevision = canRequestRecovery ? ++modRemovalSequence : undefined;
+  if (modRemovalRevision) modRemovalReviews.set(gameId, { revision: modRemovalRevision, root: profile.path, plan: removal });
+  else modRemovalReviews.delete(gameId);
   const diagnostics = diagnoseFonts(profile, font.recommendation, translatorConfig?.config);
   const withoutFontOptions = { ...options, includeFont: false };
   const withoutFonts = cachePlans(gameId, summarisePlans(resolvePlans(registry, profile, withoutFontOptions)), withoutFontOptions);
@@ -2324,6 +3032,8 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
   return {
     profile: withId(profile),
     hasForceCleanup: cleaned,
+    pendingOperationKey: pending ? pendingOperationKey(pending) : undefined,
+    recoveryPriority,
     launchChoice, launchChoiceUnreadable,
     launchDiagnostic: launchDiagnostics.get(gameId),
     gameRevision: gameRevisions.get(gameId) ?? 0,
@@ -2342,8 +3052,12 @@ async function gameDetailPayload(gameId: string, options: ResolveOptions, detect
     audit: auditGame(registry, profile, options),
     receipts: await readReceipts(profile.path),
     mods: await listMods(registry, profile),
+    modInstallationReview: await installationReview(gameId, profile.path, !!recoveryPriority || !!pending),
+    modRemovalReview: removal.review,
+    ...(modRemovalRevision && { modRemovalRevision }),
     hosts: modHosts(registry, profile).map((h) => ({ loaderId: h.loader.id, name: h.loader.name, dir: h.dir })),
-    translatorConfig,
+    translatorConfig, configReadFailed, xunityPaths,
+    xunityEditChoices: xunityPaths ? xunityEditChoices(xunityPaths) : [],
     translationFiles: (await resolveTranslationFiles(profile, registry, launchChoiceUnreadable ? null : launchChoice ?? undefined)).info,
     fontDiagnostics: await diagnostics,
     canReviewFontUpgrade: await canReviewFontUpgrade(profile, translatorConfig?.config, await diagnostics),
@@ -2555,10 +3269,23 @@ async function runMaintenance(
     status: 'failed', mutationStatus: 'rolled-back', rollbackStatus: 'not-run',
     rollbackFailures: [], refreshStatus: 'failed',
   };
+  let pendingWrite = false;
   markGameChanged(request.gameId);
   try {
     report({ phase: 'preflight' });
     const profile = requireDetectedGame(request.gameId);
+    // Recheck after the renderer's approval. A new writer may now have a
+    // different priority than an older plan, target or font diagnostic.
+    if (request.kind !== 'uninstall') {
+      try { await requireNoPendingGameOperation(profile.path); }
+      catch (error) {
+        // Only this read-only gate can vouch for a stop before any writer
+        // started. Later errors with the same text keep their own report.
+        const code = error instanceof Error && 'code' in error ? error.code : undefined;
+        if (code === 'saving' || code === 'switch' || code === 'pending') result.pendingReasonKey = pendingOperationKey(code);
+        throw error;
+      }
+    }
     validateManagedReceipts(profile.path);
     if (isTranslatorOperation(request.kind)) {
       if (!translatorMaintenance) throw new Error(t('ui.maintenance.reason.stale'));
@@ -2612,26 +3339,26 @@ async function runMaintenance(
         mutationStatus: 'committed', result: applied,
       };
     } else {
-      const receipts = await readSafeRemovalReceipts(profile.path, profile.executable ? [profile.executable] : []);
-      // Undo the font config overlay before the translator's original receipt.
-      receipts.sort((a, b) => Number(b.kind === 'font') - Number(a.kind === 'font'));
-      const removed = [];
-      result.mutationStatus = 'partial';
-      for (let index = 0; index < receipts.length; index += 1) {
-        report({ phase: 'backup', stepIndex: index + 1, stepCount: receipts.length,
-          description: `${receipts[index]!.kind}: ${receipts[index]!.componentId}` });
-        removed.push(await uninstallReceipt(receipts[index]!, { root: profile.path }));
-      }
-      result = {
-        ...result, status: removed.some((entry) => entry.keptModified.length > 0 || entry.missing.length > 0)
-          ? 'needs-user-action' : 'success', mutationStatus: 'committed', result: removed,
-      };
+      const batch = await prepareRemovalBatch(profile.path, profile.executable ? [profile.executable] : [])
+        .catch(() => { throw new Error(t('ui.operation.receiptBlocked')); });
+      if (!batch.selected.length) throw new Error(t('ui.operation.removalBatch.reason.stale'));
+      const removed = await batch.run({
+        onStep(item, index) {
+          result.mutationStatus = 'partial';
+          report({ phase: 'backup', stepIndex: index + 1, stepCount: batch.selected.length,
+            description: removalItemLabel(item) });
+        },
+      });
+      result = { ...result, ...removalBatchOutcome(removed, t) };
     }
   } catch (err) {
     const error = err as Error & { canReviewConflicts?: boolean; applyResult?: ApplyResult; maintenanceResult?: Awaited<ReturnType<typeof runTranslatorMaintenance>> };
     const applied = error.maintenanceResult ?? error.applyResult;
+    const pendingKey = result.pendingReasonKey ?? pendingReasons.find(key => error.message === key || error.message === t(key));
+    pendingWrite = !!pendingKey;
     result = {
-      ...result, status: 'failed', error: translatorMaintenance && ['EBUSY', 'ETXTBSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
+      ...result, status: 'failed', error: pendingKey ? t(pendingKey)
+        : translatorMaintenance && ['EBUSY', 'ETXTBSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
         ? t(maintenanceFailureKey(error)) : localiseTaskError(error),
       ...(applied ? {
         result: applied, mutationStatus: applied.mutationStatus,
@@ -2647,7 +3374,18 @@ async function runMaintenance(
   }
 
   try {
-    result.postState = await refreshGameState(request.gameId, report);
+    if ((request.kind === 'uninstall' || pendingWrite) &&
+        result.removalStop?.phase !== 'execution' &&
+        result.mutationStatus === 'rolled-back' && result.rollbackStatus === 'not-run') {
+      // A rejected review must not rewrite the saved library. Invalidate old
+      // approvals and reread the selected game's details, including any marker.
+      report({ phase: 'redetect' });
+      const gameId = request.gameId, gameRevision = markGameChanged(gameId);
+      const detail = await gameDetailPayload(gameId, safeResolveOptions((await loadConfig()).defaults));
+      result.postState = { gameId, gameRevision, detail, translatorConfig: detail.translatorConfig ?? null };
+    } else {
+      result.postState = await refreshGameState(request.gameId, report);
+    }
     result.refreshStatus = 'complete';
   } catch (err) {
     result.refreshError = (err as Error).message;
@@ -2669,6 +3407,29 @@ function handle<T>(channel: string, fn: (...args: never[]) => Promise<T> | T): v
       }
       return { ok: true as const, data: await fn(...(args as never[])) };
     } catch (err) {
+      if (err instanceof Error && ['mods:cleanup', 'mods:restore', 'mods:resolveInstallation', 'mods:add', 'mods:toggle',
+          'config:write', 'config:resolveRecovery', 'deepl:apply'].includes(channel)) {
+        const code = 'code' in err ? err.code : undefined;
+        const key = code === 'saving' || code === 'switch' || code === 'pending' ? pendingOperationKey(code)
+          : pendingReasons.find(reason => err.message === reason || err.message === t(reason));
+        if (key) return { ok: false as const, error: t(key) };
+      }
+      if (isModRecovery(channel)) {
+        const message = err instanceof Error ? err.message : '';
+        const key = ['ui.mods.removalPending', 'ui.mods.installPending', 'ui.mods.receiptUnsupported', 'ui.mods.unsafe', 'ui.mods.busy',
+          'ui.operation.busy', 'ui.gaming.error.gameRunning',
+          'ui.security.block.attention', 'ui.security.block.changed', 'ui.security.block.notChecked', 'ui.security.busy',
+          'ui.update.error.busy', 'ui.security.untrustedSender'].find(key => message === key || message === t(key));
+        return { ok: false as const, error: t(key ?? 'ui.mods.stale') };
+      }
+      if (channel === 'config:checkRecovery' || channel === 'config:resolveRecovery') {
+        // A disappearing game or failed filesystem operation can carry local
+        // paths in its exception. Pass only known messages across this bridge.
+        const message = err instanceof Error ? err.message : '';
+        const key = ['core.paths.recovery.stale', 'ui.operation.busy', 'ui.gaming.error.gameRunning',
+          'ui.update.error.busy', 'ui.security.untrustedSender'].find(key => message === key || message === t(key));
+        return { ok: false as const, error: t(key ?? 'core.paths.recovery.failed') };
+      }
       return { ok: false as const, error: localiseTaskError(err) };
     }
   });
@@ -2680,7 +3441,7 @@ function localiseTaskError(error: unknown): string {
     const rel = (error as { params?: { path?: unknown } })?.params?.path;
     return t(message, { path: typeof rel === 'string' ? rel : '?' });
   }
-  return /^ui\.(maintenance|archives|update|stores|security|gaming|translationFiles)\.[a-zA-Z0-9.-]+$/.test(message) ? t(message) : message;
+  return /^ui\.(maintenance|archives|update|stores|security|gaming|translationFiles|mods)\.[a-zA-Z0-9.-]+$/.test(message) ? t(message) : message;
 }
 
 const STORE_ACTIONS: StoreHandoffAction[] = ['site', 'library', 'login', 'client', 'downloadClient'];
@@ -2805,13 +3566,21 @@ function importSelectedArchive(candidateId: unknown, label: unknown, productId?:
   });
 }
 
+function isModRecovery(channel: string) {
+  return channel === 'mods:cleanup' || channel === 'mods:restore' || channel === 'mods:resolveInstallation';
+}
+
 /** Serialises every filesystem mutation and makes pending work quit-visible. */
 function handleMutation<T>(channel: string, fn: (...args: never[]) => Promise<T> | T): void {
   handle(channel, (...args: never[]) => {
     if (operations.isActive()) throw new Error(t('ui.operation.busy', undefined, 'Wait for the current file operation to finish.'));
-    if (channel === 'library:scan' && pendingMutations > 0) throw new Error(t('ui.operation.busy'));
+    const recovery = isModRecovery(channel);
+    if (modRecoveryBusy || ((channel === 'library:scan' || recovery) && pendingMutations > 0)) {
+      throw new Error(t('ui.operation.busy'));
+    }
     return enqueueMutation(() => {
-      if (['mods:toggle', 'mods:add', 'config:write', 'deepl:apply'].includes(channel) && typeof args[0] === 'string' && ownedGames.has(args[0])) {
+      if ((recovery || ['mods:toggle', 'mods:add', 'config:write', 'config:resolveRecovery', 'deepl:apply'].includes(channel)) &&
+          typeof args[0] === 'string' && ownedGames.has(args[0])) {
         throw new Error('ui.gaming.error.gameRunning');
       }
       return fn(...args);
@@ -2828,6 +3597,7 @@ async function launchGame(gameId: string) {
     return await enqueueMutation(async () => {
       const gamePath = requireGamePath(gameId);
       await inspectLaunchDirectory(gamePath);
+      await requireNoModSwitch(gamePath);
       const profile = detectGame(registry, gamePath, { rejectLinks: true });
       if (!profile) throw new Error('ui.gaming.error.unsafeLaunchTarget');
       const target = await resolveGameLaunchTarget(defaultDataDir(), gameId, gamePath, profile.executable);
@@ -2864,6 +3634,8 @@ async function withVault<T>(task: (vault: DeepLVault) => Promise<T>): Promise<T>
     return await task(new DeepLVault(defaultDataDir(), safeStorage));
   } catch (error) {
     const code = error instanceof Error ? error.message : '';
+    const pending = pendingReasons.find(key => code === key || code === t(key));
+    if (pending) throw new Error(t(pending));
     const known = ['invalid', 'unavailable', 'corrupt', 'missing', 'game', 'ambiguous', 'version', 'stale', 'noKey', 'otherRole'];
     throw new Error(t('ui.deepl.errors.' + (known.includes(code) ? code : 'failed')));
   }
@@ -2906,11 +3678,18 @@ function register(): void {
   }));
   handleMutation('deepl:import', (gameId: string, name: string) => withVault(vault =>
     importGameKey(registry, requireDetectedGame(gameId), vault, name, confirmKeyChange)));
-  handleMutation('deepl:apply', (gameId: string, id: string, role: 'primary' | 'fallback') => withVault(async vault => {
-    const result = await applyGameKey(registry, requireDetectedGame(gameId), vault, id, role, confirmKeyChange);
-    if (result?.changed) markGameChanged(gameId);
-    return result;
-  }));
+  handleMutation('deepl:apply', async (gameId: string, id: string, role: 'primary' | 'fallback') => {
+    await requireGameWriteReady(requireGamePath(gameId));
+    return withVault(async vault => {
+      const result = await applyGameKey(registry, requireDetectedGame(gameId), vault, id, role, async review => {
+        if (!await confirmKeyChange(review)) return false;
+        await requireGameWriteReady(requireGamePath(gameId));
+        return true;
+      }, defaultDataDir());
+      if (result?.changed) markGameChanged(gameId);
+      return result;
+    });
+  });
   handle('gaming:current', () => gamingSnapshot());
   handle('gaming:setFullscreen', (enabled: unknown) => {
     if (typeof enabled !== 'boolean' || !mainWindow || mainWindow.isDestroyed()) throw new Error('ui.gaming.failed');
@@ -2997,8 +3776,24 @@ function register(): void {
   }));
 
   handle('config:get', () => loadConfig());
-  handle('library-preferences:read', () => readLibraryPreferences());
-  handleMutation('library-preferences:save', (input: unknown) => saveLibraryPreferences(input));
+  // Keep the last request in main across reloads. A new renderer must see
+  // all queued edits, but need not wait for unrelated work such as a scan.
+  let preferencesWrite: ReturnType<typeof saveLibraryPreferences> | undefined;
+  handle('library-preferences:read', async () => {
+    await preferencesWrite;
+    return readLibraryPreferences();
+  });
+  handle('library-preferences:save', (input: unknown) => {
+    if (operations.isActive()) throw new Error(t('ui.operation.busy'));
+    const previous = preferencesWrite;
+    const pending = enqueueMutation(async () => {
+      // A failed write also invalidates snapshots built on that edit.
+      await previous;
+      return saveLibraryPreferences(input);
+    });
+    preferencesWrite = pending;
+    return pending.finally(() => { if (preferencesWrite === pending) preferencesWrite = undefined; });
+  });
   handle('stores:list', async () => { await mutationQueue; return storeConnectionsPayload(); });
   handleMutation('stores:pick', async () => {
     const picked = await dialog.showOpenDialog({ properties: ['openFile'], title: t('ui.stores.pickTitle'),
@@ -3117,6 +3912,74 @@ function register(): void {
     archiveRecoveryError = undefined;
     return archiveSnapshot();
   });
+  handleMutation('modProfiles:run', async (gameId: unknown, command: unknown) => {
+    let profile: GameProfile | undefined;
+    try { profile = detectGame(registry, requireGamePath(gameId), { rejectLinks: true }); }
+    catch { return { ok: false, reason: 'game' } as const; }
+    if (!profile || typeof gameId !== 'string') return { ok: false, reason: 'game' } as const;
+    const action = (command as { action?: unknown } | null)?.action;
+    const switching = action === 'apply' || action === 'recover';
+    if (switching && ownedGames.has(gameId)) return { ok: false, reason: 'busy' } as const;
+    const signature = (game: GameProfile) => JSON.stringify([game.path, game.engineId, game.executable,
+      game.installedLoaders.map(l => l.loaderId).sort()]);
+    const expected = signature(profile);
+    const result = await runModProfiles(registry, profile, command, defaultDataDir(), {
+      beforeEnable: async file => { await security.scanBeforeUse(file, gameId); },
+      validateGame: async () => {
+        const fresh = detectGame(registry, requireGamePath(gameId), { rejectLinks: true });
+        return !!fresh && !ownedGames.has(gameId) && expected === signature(fresh);
+      },
+    });
+    if (switching && (result.ok || ['pending', 'manual', 'reverted'].includes(result.reason))) markGameChanged(gameId);
+    return result;
+  });
+  handleMutation('translationMemory:run', (gameId: unknown, command: unknown) => {
+    let gamePath: string;
+    try { gamePath = requireGamePath(gameId); }
+    catch { return { ok: false, reason: 'game' } as const; }
+    return runTranslationMemory(gamePath, command);
+  });
+  handle('localService:preview', (provider: unknown, origin: unknown) => localServiceReviews.preview(provider, origin));
+  handle('localService:check', (reviewId: unknown) => localServiceReviews.check(reviewId));
+  handle('localService:release', (reviewId: unknown) => localServiceReviews.release(reviewId));
+  handle('managedService:status', () => managedService.status());
+  handle('managedService:release', (id: unknown) => managedService.release(id));
+  handle('managedService:choose', (provider: unknown, port: unknown) => {
+    if (operations.isActive() || pendingMutations > 0 || sessionEnding) return { ok: false, reason: 'busy' } as const;
+    return managedService.choose(provider, port);
+  });
+  for (const action of ['launch', 'stop'] as const) {
+    handle('managedService:' + action, (id: unknown) => {
+      if (operations.isActive() || pendingMutations > 0 || sessionEnding) return { ok: false, reason: 'busy' } as const;
+      return enqueueMutation(() => managedService[action](id));
+    });
+  }
+
+  handle('ocr:link', (gameId: string) => ocr.link(gameId));
+  handle('ocr:status', () => ocr.status());
+  handle('ocr:release', (id: unknown) => ocr.release(id));
+  const ocrBusy = () => operations.isActive() || pendingMutations > 0 || sessionEnding;
+  handle('ocr:choose', (gameId: string, provider: unknown, revision: unknown) => {
+    if (ocrBusy()) return { ok: false, reason: 'busy' } as const;
+    if (typeof revision !== 'string') return { ok: false, reason: 'stale' } as const;
+    return ocr.choose(gameId, provider, revision);
+  });
+  handle('ocr:preview', (gameId: string, revision: unknown) => {
+    if (ocrBusy()) return { ok: false, reason: 'busy' } as const;
+    if (typeof revision !== 'string') return { ok: false, reason: 'stale' } as const;
+    return ocr.preview(gameId, revision);
+  });
+  for (const action of ['save', 'clear', 'launch'] as const) {
+    handle('ocr:' + action, (gameId: string, token: unknown) => {
+      if (ocrBusy()) return { ok: false, reason: 'busy' } as const;
+      return enqueueMutation(() => ocr[action](gameId, token));
+    });
+  }
+  handle('ocr:stop', (sessionId: unknown) => {
+    if (ocrBusy()) return { ok: false, reason: 'busy' } as const;
+    return enqueueMutation(() => ocr.stop(sessionId));
+  });
+
   handle('mtool:status', async () => { await mutationQueue; return currentMToolStatus(); });
   handleMutation('mtool:pick', async () => {
     const picked = await dialog.showOpenDialog({
@@ -3404,6 +4267,13 @@ function register(): void {
     return cacheTranslatorMaintenance(gameId, profile, preview);
   }));
 
+  handle('maintenance:previewReinstall', (gameId: string, previewId: string, variantId: string) => stableGameRead(gameId, async () => {
+    if (typeof variantId !== 'string') throw new Error(t('ui.maintenance.reason.stale'));
+    const previous = requireTranslatorMaintenance(gameId, previewId);
+    const preview = await selectReinstallTarget(previous, variantId);
+    return cacheTranslatorMaintenance(gameId, preview.context.profile, preview);
+  }));
+
   handle('maintenance:previewForce', (gameId: string) => stableGameRead(gameId, async () => {
     const profile = requireDetectedGame(gameId);
     const preview = await previewTranslatorMaintenance(registry, profile, {}, 'force');
@@ -3468,33 +4338,207 @@ function register(): void {
   handle('maintenance:outcome', (operationId: string) => operations.outcome(String(operationId)));
   handle('maintenance:acknowledge', (operationId: string) => operations.acknowledge(String(operationId)));
 
-  handleMutation('mods:toggle', async (gameId: string, modId: string, enabled: boolean) => {
-    const gamePath = requireGamePath(gameId);
-    const profile = detectGame(registry, gamePath);
-    if (!profile) throw new Error('Game folder is gone.');
-    if (enabled === true) {
-      const mod = (await listMods(registry, profile)).find((item) => item.id === modId || item.name === modId);
-      if (!mod) throw new Error('ui.security.actionFailed');
-      await security.scanBeforeUse(path.join(gamePath, mod.file));
+  async function approveModRemoval(action: 'cleanup' | 'restore', gameId: string, revision: unknown) {
+    const root = requireGamePath(gameId);
+    const saved = modRemovalReviews.get(gameId);
+    const owner = mainWindow;
+    if (!saved || saved.revision !== revision || saved.root !== root || !owner || owner.isDestroyed()) {
+      throw new Error('ui.mods.stale');
     }
-    await setModEnabled(registry, profile, String(modId), enabled === true);
+    const { review, cleanup, restore } = saved.plan;
+    const { preview } = review;
+    if (review.status !== 'found' || !preview || preview.action === 'hold') throw new Error('ui.mods.stale');
+    const mixed = action === 'restore' && preview.includesOriginals === true;
+    const lines: string[] = [];
+    if (action === 'restore') {
+      if (!restore || preview.action !== 'restore' || preview.canRestore !== true || !preview.files.length) {
+        throw new Error('ui.mods.stale');
+      }
+      const append = (operation: string, file: string) => {
+        const label = mixed ? t('ui.modRemovalReview.preview.file.' + operation) + ' — ' : '';
+        lines.push(label + file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�'));
+      };
+      // Only a main-process preview can expand the scope of confirmation.
+      // An already restored disabled mod needs no second publication.
+      for (const file of preview.files) {
+        if (!mixed && (file.replace || file.remove !== undefined || file.alreadyRestored || file.directories?.length)) {
+          throw new Error('ui.mods.stale');
+        }
+        if (!file.alreadyRestored) append(file.replace ? 'replace' : 'restore', file.path);
+        if (file.remove) append('remove', file.remove);
+        for (const directory of file.directories ?? []) append('directory', directory);
+      }
+      if (!lines.length) throw new Error('ui.mods.stale');
+    } else if (!cleanup || (preview.action !== 'keep' && preview.action !== 'cleanup')) throw new Error('ui.mods.stale');
+    modRemovalReviews.delete(gameId);
+    const frame = owner.webContents.mainFrame;
+    const validate = () => {
+      if (sessionEnding || ownedGames.has(gameId) || requireGamePath(gameId) !== root ||
+          owner !== mainWindow || owner.isDestroyed() || owner.webContents.mainFrame !== frame) {
+        throw new Error('ui.mods.stale');
+      }
+    };
+    modRecoveryBusy = true;
+    try {
+      if (await pendingRecoveryPriority(root) === 'switch') throw new Error(pendingOperationKey('switch'));
+      if (!isDeepStrictEqual(await reviewModRemovalState(root), review)) throw new Error('ui.mods.stale');
+      validate();
+      const key = 'ui.modRemovalReview.' + action + '.';
+      const scope = t(key + (mixed ? 'originalsScope' : 'scope'));
+      const answer = await dialog.showMessageBox(owner, {
+        type: 'warning', title: t(key + 'title'),
+        message: action === 'restore' ? t(key + (mixed ? 'originalsMessage' : 'message'), { count: preview.files.length })
+          : t(key + preview.action, { copies: preview.copies, retained: preview.retained }),
+        detail: lines.length ? [scope, '', ...lines].join('\n') : scope,
+        buttons: [t(key + 'cancel'), t(key + (mixed ? 'originalsButton' : 'button'))], defaultId: 0, cancelId: 0,
+      });
+      if (answer.response !== 1) return { cancelled: true };
+      validate();
+      if (await pendingRecoveryPriority(root) === 'switch') throw new Error(pendingOperationKey('switch'));
+      try {
+        if (action === 'restore') {
+          if (!restore) throw new Error('ui.mods.stale');
+          const scanSource = async (file: string, sha256: string) => {
+            validate();
+            const scan = await security.scanBeforeUse(file, undefined, sha256);
+            if (scan.fingerprint?.scope !== 'file') throw new Error('ui.security.block.notChecked');
+            validate();
+          };
+          const { restored } = mixed ? await restore(scanSource, { includeOriginals: true }) : await restore(scanSource);
+          return { restored };
+        }
+        if (!cleanup) throw new Error('ui.mods.stale');
+        const { removed } = await cleanup();
+        return { removed };
+      } finally {
+        markGameChanged(gameId);
+      }
+    } finally {
+      modRecoveryBusy = false;
+    }
+  }
+  handleMutation('mods:restore', (gameId: string, revision: unknown) => approveModRemoval('restore', gameId, revision));
+  handleMutation('mods:cleanup', (gameId: string, revision: unknown) => approveModRemoval('cleanup', gameId, revision));
+
+  handleMutation('mods:resolveInstallation', async (gameId: string, token: unknown, action: unknown) => {
+    const root = requireGamePath(gameId);
+    const owner = mainWindow;
+    const saved = modInstallationReviews.get(gameId);
+    if (!saved || saved.root !== root || typeof token !== 'string' || !owner || owner.isDestroyed() ||
+        (action !== 'close' && action !== 'finish' && action !== 'restore' && action !== 'finalize')) throw new Error('ui.mods.stale');
+    const item = saved.review.items[saved.tokens.indexOf(token)];
+    if (!item?.actions.includes(action) || (action === 'restore' && (item.firstInstall || !item.backup)) ||
+        (action === 'finalize' && (!item.temporary || (item.state !== 'linked' && item.state !== 'dll-linked')))) {
+      throw new Error('ui.mods.stale');
+    }
+    modInstallationReviews.delete(gameId);
+    const frame = owner.webContents.mainFrame;
+    const validate = () => {
+      if (sessionEnding || ownedGames.has(gameId) || requireGamePath(gameId) !== root ||
+          owner !== mainWindow || owner.isDestroyed() || owner.webContents.mainFrame !== frame) {
+        throw new Error('ui.mods.stale');
+      }
+    };
+    const recheck = async () => {
+      await requireGameWriteReady(root);
+      if (!isDeepStrictEqual(await reviewModInstallations(root), saved.review)) throw new Error('ui.mods.stale');
+      validate();
+    };
+    modRecoveryBusy = true;
+    try {
+      await recheck();
+      const key = 'ui.modInstallationReview.';
+      const copy = action === 'finalize' && item.state === 'dll-linked' ? 'dllFinalize'
+        : action === 'close' && item.state === 'vacant' ? 'vacantClose' : action;
+      const retain = action === 'finalize' ? copy + '.retain' : item.firstInstall ? 'firstRetain' : 'retain';
+      const paths = [displayModText(root), displayModText(item.file)];
+      if (!item.firstInstall && item.backup) paths.push(displayModText(item.backup));
+      if (action === 'finalize' && item.temporary) paths.push(t(key + 'temporary') + ' — ' + displayModText(item.temporary));
+      const answer = await dialog.showMessageBox(owner, {
+        type: 'warning', title: t(key + 'title'), message: t(key + copy + '.question'),
+        detail: [...paths, '', t(key + copy + '.scope'), t(key + retain)].join('\n'),
+        buttons: [t('ui.mods.cancel'), t(key + copy + '.button')], defaultId: 0, cancelId: 0,
+      });
+      if (answer.response !== 1) return { cancelled: true };
+      await recheck();
+      try {
+        await resolveModInstallation(root, item.revision, action, {
+          scanSource: async (file, sha256) => {
+            validate();
+            const scan = await security.scanBeforeUse(file, undefined, sha256);
+            if (scan.fingerprint?.scope !== 'file') throw new Error('ui.security.block.notChecked');
+            validate();
+          },
+        });
+        return { cancelled: false };
+      } finally {
+        markGameChanged(gameId);
+      }
+    } finally { modRecoveryBusy = false; }
+  });
+
+  handleMutation('mods:toggle', async (gameId: string, modId: string, enabled: boolean, target?: { loaderId: string; file: string }) => {
+    const gamePath = requireGamePath(gameId);
+    if (typeof enabled !== 'boolean' || typeof modId !== 'string' || !modId ||
+        (target !== undefined && (!target || typeof target.loaderId !== 'string' || !target.loaderId ||
+          typeof target.file !== 'string' || !target.file))) {
+      throw new Error('ui.mods.stale');
+    }
+    const profile = detectGame(registry, gamePath, { rejectLinks: true });
+    if (!profile) throw new Error('ui.mods.stale');
+    await requireGameWriteReady(gamePath);
+    await setModEnabled(registry, profile, modId, enabled, {
+      loaderId: target?.loaderId, expectedFile: target?.file,
+      beforeEnable: async file => {
+        await requireGameWriteReady(gamePath);
+        await security.scanBeforeUse(file);
+      },
+    });
     markGameChanged(gameId);
     return listMods(registry, profile);
   });
 
-  handleMutation('mods:add', async (gameId: string) => {
-    const gamePath = requireGamePath(gameId);
-    const profile = detectGame(registry, gamePath);
-    if (!profile) throw new Error('Game folder is gone.');
+  handleMutation('mods:add', async (gameId: string, target: unknown) => {
+    if (!validModInstallSelection(target)) throw new Error('ui.mods.stale');
+    const selected = await inspectModInstallTarget(gameId, target);
+    await requireGameWriteReady(selected.profile.path);
     const picked = await dialog.showOpenDialog({
-      title: 'Pick a mod archive or file',
+      title: t('ui.mods.pickFile'),
       properties: ['openFile'],
-      filters: [{ name: 'Mods', extensions: ['zip', 'dll', 'js', 'rpy'] }],
+      filters: [{ name: t('ui.mods.files'), extensions: ['zip', 'dll', 'js', 'rpy'] }],
     });
-    if (picked.canceled || picked.filePaths.length === 0) return undefined;
-    const inspected = await security.scanBeforeUse(picked.filePaths[0]!);
+    const source = picked.filePaths[0];
+    if (picked.canceled || !source) return undefined;
+    await requireGameWriteReady(requireGamePath(gameId));
+    const inspected = await security.scanBeforeUse(source);
     if (inspected.fingerprint?.scope !== 'file') throw new Error('ui.security.block.notChecked');
-    await installModFromFile(registry, profile, picked.filePaths[0]!, { expectedSha256: inspected.fingerprint?.sha256 });
+    const { profile, loaderId, identity } = await inspectModInstallTarget(gameId, target);
+    if (identity !== selected.identity) throw new Error('ui.mods.stale');
+    await requireGameWriteReady(profile.path);
+    try {
+      await installModFromFile(registry, profile, source, {
+        loaderId, expectedSha256: inspected.fingerprint.sha256,
+        confirmOverwrites: async files => {
+          if (!mainWindow || mainWindow.isDestroyed()) return false;
+          const first = files.slice(0, 8).map(file => file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�'));
+          if (files.length > first.length) first.push(t('ui.mods.remaining', { count: files.length - first.length }));
+          const answer = await dialog.showMessageBox(mainWindow, {
+            type: 'warning', message: t('ui.mods.question', { count: files.length }),
+            detail: [loaderId, ...first, '', t('ui.mods.backup')].join('\n'),
+            buttons: [t('ui.mods.cancel'), t('ui.mods.replace')], defaultId: 0, cancelId: 0,
+          });
+          if (answer.response !== 1) return false;
+          await requireGameWriteReady(requireGamePath(gameId));
+          if (ownedGames.has(gameId) || (await inspectModInstallTarget(gameId, target)).identity !== identity) {
+            throw new Error('ui.mods.stale');
+          }
+          return true;
+        },
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'ui.mods.cancelled') return undefined;
+      throw error;
+    }
     markGameChanged(gameId);
     return listMods(registry, profile);
   });
@@ -3521,12 +4565,47 @@ function register(): void {
   });
   handle('game:launch', (gameId: string) => launchGame(gameId));
 
+  handle('config:comparePaths', (gameId: string) => stableGameRead(gameId, () =>
+    compareXUnityPaths(registry, requireDetectedGame(gameId))));
+  handle('config:checkRecovery', (gameId: string) => stableGameRead(gameId, async () => {
+    recoveryReviews.delete(gameId);
+    const profile = requireDetectedGame(gameId);
+    const plan = await planXUnityRecovery(profile, defaultDataDir());
+    const { state, target, backup } = plan;
+    const availability = ownedGames.has(gameId) ? 'busy' : plan.availability;
+    if (availability !== 'ready' || !plan.choices.length) {
+      return { state, target, backup, availability, choices: [], ...(plan.blockedBy ? { blockedBy: plan.blockedBy } : {}) };
+    }
+    const reviewId = crypto.randomUUID();
+    recoveryReviews.set(gameId, { id: reviewId, path: profile.path, revision: gameRevisions.get(gameId) ?? 0, plan });
+    return { state, target, backup, availability, choices: [...plan.choices], reviewId };
+  }));
+  handleMutation('config:resolveRecovery', async (gameId: string, reviewId: unknown, choice: unknown) => {
+    const review = recoveryReviews.get(gameId);
+    if (!review || review.id !== reviewId) throw new Error(t('core.paths.recovery.stale'));
+    recoveryReviews.delete(gameId);
+    if ((choice !== 'keep' && choice !== 'restore') || !review.plan.choices.includes(choice) ||
+        review.revision !== (gameRevisions.get(gameId) ?? 0) || review.path !== requireGamePath(gameId)) {
+      throw new Error(t('core.paths.recovery.stale'));
+    }
+    const priority = await pendingRecoveryPriority(review.path);
+    if (priority && priority !== 'saving') throw new Error(pendingOperationKey(priority));
+    const result = await resolveXUnityRecovery(requireDetectedGame(gameId), defaultDataDir(), review.plan, choice);
+    markGameChanged(gameId);
+    return { choice: result.choice, target: result.target, retained: result.retained };
+  });
+  handle('config:release', (formId: unknown) => configWriteReviews.release(formId));
   handle('config:read', async (gameId: string, translatorId: string) => {
     // Renderer reads are always redacted.  Main-side planning below may read
     // the raw file so unchanged credentials are preserved, but those values
     // never cross the IPC boundary.
     requireGamePath(gameId);
     return stableGameRead(gameId, () => translatorConfigPayload(requireDetectedGame(gameId), translatorId));
+  });
+  handle('config:selectHost', async (gameId: string, host: unknown) => {
+    if (typeof host !== 'string' || !host) throw new Error(t('core.paths.blocked'));
+    return stableGameRead(gameId, () => translatorConfigPayload(requireDetectedGame(gameId), 'xunity-autotranslator', host))
+      .catch(() => { throw new Error(t('core.paths.readFailed')); });
   });
 
   handleMutation('config:clearHistory', async (gameId: string) => {
@@ -3537,30 +4616,40 @@ function register(): void {
     lastOptionComparisonsByGame.delete(gameId);
   });
 
-  handle('config:plan', async (gameId: string, translatorId: string, changes: ConfigChange[]) => {
-    const { schema, config, profile } = await configContext(gameId, translatorId);
-    const plan = planConfigChanges(schema, config, sanitiseChanges(changes), {
+  handle('config:plan', (gameId: string, translatorId: string, changes: ConfigChange[], formId: unknown) => stableGameRead(gameId, async () => {
+    const selectedHost = configWriteReviews.selectedHost(formId);
+    const { schema, config, profile } = await configContext(gameId, translatorId, selectedHost);
+    const edits = sanitiseChanges(changes);
+    const plan = planConfigChanges(schema, config, edits, {
       fontBundles: profile.installedFontBundles,
-      systemFallbacks: await koreanSystemFallback(profile, config),
+      systemFallbacks: selectedHost ? [] : await koreanSystemFallback(profile, config),
     });
-    return redactConfigPlan(plan);
-  });
+    const review = configWriteReviews.preview(formId, configEvidence(gameId, config), edits, plan);
+    if (review.stale) throw new Error(t('ui.config.reviewStale'));
+    if (!review.reviewId) return redactConfigPlan(plan);
+    return { ...redactConfigPlan(plan), reviewId: review.reviewId };
+  }));
 
-  handleMutation('config:write', async (gameId: string, translatorId: string, changes: ConfigChange[], repairReviewId?: string) => {
-    const { schema, config, profile } = await configContext(gameId, translatorId);
+  handleMutation('config:write', async (gameId: string, translatorId: string, changes: ConfigChange[], reviewId: unknown, repairReviewId?: string) => {
+    const reviewed = configWriteReviews.take(reviewId);
+    if (!reviewed && repairReviewId === undefined) throw new Error(t('ui.config.reviewStale'));
+    if (translatorId === 'xunity-autotranslator') await requireGameWriteReady(requireGamePath(gameId));
+    const { schema, config, profile } = await configContext(gameId, translatorId, reviewed?.selectedHost);
     if (repairReviewId !== undefined) {
-      const repaired = await repairGameConfig(schema, profile, config, repairReviewId);
+      if (reviewId !== undefined || !Array.isArray(changes) || changes.length) throw new Error(t('ui.config.reviewStale'));
+      const repaired = await repairGameConfig(schema, profile, config, repairReviewId, defaultDataDir());
       markGameChanged(gameId);
       return repaired;
     }
-    const plan = planConfigChanges(schema, config, sanitiseChanges(changes), {
+    const edits = sanitiseChanges(changes);
+    const plan = planConfigChanges(schema, config, edits, {
       fontBundles: profile.installedFontBundles,
-      systemFallbacks: await koreanSystemFallback(profile, config),
+      systemFallbacks: reviewed?.selectedHost ? [] : await koreanSystemFallback(profile, config),
     });
-    if (!plan.valid) return { plan: redactConfigPlan(plan), result: undefined };
-    // The plan is rebuilt here from the current file rather than trusting one
-    // the renderer held on to, so a stale form cannot overwrite newer values.
-    const result = await writeGameConfig(profile, config, plan);
+    if (!reviewed?.(configEvidence(gameId, config), edits, plan)) {
+      throw new Error(t('ui.config.reviewStale'));
+    }
+    const result = await writeGameConfig(profile, config, plan, { recoveryHome: defaultDataDir() });
     markGameChanged(gameId);
     return { plan: redactConfigPlan(plan), result };
   });

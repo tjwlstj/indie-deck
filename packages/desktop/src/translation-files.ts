@@ -1,7 +1,7 @@
 import { constants, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { lt, settingById, type GameProfile, type Registry } from '@indiedeck/core';
+import { lt, settingById, xunityLayouts, type GameProfile, type Registry } from '@indiedeck/core';
 import { inspectLaunchDirectory, relativeExecutable } from './launch-target-guard.ts';
 
 export interface TranslationFilesInfo {
@@ -23,15 +23,6 @@ interface Locations {
 }
 
 const translatorId = 'xunity-autotranslator';
-// Upstream IPluginEnvironment.TranslationPath is also the base for OutputFile,
-// even when the configured Directory is elsewhere. MelonMod and ReiPatcher
-// share the default plugin environment layout.
-const layouts = [
-  { base: 'BepInEx', config: 'BepInEx/config/AutoTranslatorConfig.ini', variants: ['bepinex', 'bepinex-il2cpp'] },
-  { base: 'AutoTranslator', config: 'AutoTranslator/Config.ini', variants: ['melonmod', 'melonmod-il2cpp', 'reipatcher'] },
-  { base: 'Plugins', config: 'Plugins/AutoTranslatorConfig.ini', variants: ['ipa'] },
-  { base: 'UnityInjector/Config', config: 'UnityInjector/Config/AutoTranslatorPlugin.ini', variants: ['unityinjector'] },
-];
 const unsafe = (): never => { throw new Error('Unverified translation path'); };
 const asDisplay = (root: string, target: string) => path.relative(root, target).split(path.sep).join('/') || '.';
 
@@ -167,13 +158,15 @@ export async function resolveTranslationFiles(
     const installed = profile.installedTranslators.filter(t => t.translatorId === translatorId);
     const translator = registry.translators.find(t => t.id === translatorId);
     const markers = new Set(installed.flatMap(t => t.markers.map(p => p.replace(/\\/g, '/').toLowerCase())));
-    let matches = layouts.filter(layout => installed.some(t => layout.variants.includes(t.variantId ?? '')) ||
+    // IPluginEnvironment.TranslationPath is the base for OutputFile, even
+    // when Directory is elsewhere. MelonMod and ReiPatcher share a base.
+    let matches = xunityLayouts.filter(layout => installed.some(t => layout.variants.includes(t.variantId ?? '')) ||
       translator?.variants.some(v => layout.variants.includes(v.id) && v.payloadPaths?.some(p => markers.has(p.toLowerCase()))));
     if (!installed.length) {
       // Cleanup can intentionally preserve translations. Inspect only the
       // documented config and default folder of each layout, never crawl a game.
       matches = [];
-      for (const layout of layouts) {
+      for (const layout of xunityLayouts) {
         const directory = path.join(root, layout.base, 'Translation');
         if (await regularFile(root, path.join(root, layout.config)) || await closestDirectory(root, directory) === directory) matches.push(layout);
       }

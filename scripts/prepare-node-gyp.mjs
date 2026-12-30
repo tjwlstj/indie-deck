@@ -19,7 +19,7 @@ try {
 if (rebuild) {
   const fromRebuild = createRequire(rebuild);
   const fromGyp = createRequire(fromRebuild.resolve('node-gyp/package.json'));
-  if (fromGyp('./package.json').version !== '12.4.0' || fromGyp('tar/package.json').version !== '8.1.2') {
+  if (fromGyp('./package.json').version !== '12.4.0' || fromGyp('tar/package.json').version !== '8.2.3') {
     throw new Error('Review the node-gyp / tar compatibility patch for the installed versions.');
   }
   const file = fromGyp.resolve('./lib/install.js');

@@ -122,9 +122,15 @@ export function createSecurityController(options: SecurityControllerOptions) {
   return {
     current: snapshot, refresh, startGameScan, startUpdate,
     cancel: (id: unknown) => { if (task?.status === 'running' && task.id === id) abort?.abort(); return snapshot(); },
-    scanBeforeUse: async (target: string, gameId?: string, expectedSha256?: string): Promise<SecurityScanResult> => {
+    scanBeforeUse: async (target: string, gameId?: string, expectedSha256?: string, owner?: AbortSignal): Promise<SecurityScanResult> => {
       const active = begin('scan-file', gameId);
-      const result = await completeScan(active, target, expectedSha256);
+      // Forward cancellation only to this scan. Never cancel a subsequent
+      // operation or another user of the shared security controller.
+      const cancel = () => { if (task?.id === active.id) abort?.abort(); };
+      owner?.addEventListener('abort', cancel, { once: true });
+      if (owner?.aborted) cancel();
+      const result = await completeScan(active, target, expectedSha256)
+        .finally(() => owner?.removeEventListener('abort', cancel));
       if (expectedSha256 && result.reason === 'target-changed') throw new Error('ui.security.block.changed');
       if (result.verdict !== 'clean') throw new Error(result.verdict === 'attention' ? 'ui.security.block.attention' : 'ui.security.block.notChecked');
       return result;

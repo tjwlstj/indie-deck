@@ -128,10 +128,13 @@ test('scan cancel and snapshot IPC bypass the writer queue and scan options keep
   assert.match(main, /handle\('library:scanCurrent', \(\) => libraryScan.snapshot\(\)\)/);
   assert.match(main, /handle\('library:cancelScan', \(id: unknown\) => libraryScan.cancel\(id\)\)/);
   assert.doesNotMatch(main, /handleMutation\('library:(?:scanCurrent|cancelScan)'/);
-  assert.match(main, /channel === 'library:scan' && pendingMutations > 0/);
+  assert.match(main, /if \(modRecoveryBusy \|\| \(\(channel === 'library:scan' \|\| recovery\) && pendingMutations > 0\)\) \{\s+throw new Error\(t\('ui\.operation\.busy'\)\)/);
   assert.match(main, /onBeforeSave: \(\) => libraryScan.commit\(\)/);
   assert.match(preload, /scanCurrent: \(\) => call\('library:scanCurrent'\)/);
   assert.match(preload, /cancelScan: \(id\) => call\('library:cancelScan', id\)/);
-  const scan = main.slice(main.indexOf("handleMutation('library:scan'"), main.indexOf("handle('game:detail'"));
+  const start = main.indexOf("handleMutation('library:scan'");
+  const end = main.indexOf("handle('game:detail'", start);
+  assert.ok(start >= 0 && end > start);
+  const scan = main.slice(start, end);
   assert.doesNotMatch(scan, /options\??\.(roots|signal|maxDirectories|onBeforeSave)/);
 });

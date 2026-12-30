@@ -1,6 +1,6 @@
 {
   "name": "indie-deck",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "private": true,
   "description": "Unified launcher for Unity and other indie games: engine classification, per-engine translator auto-install with version compatibility management, and mod management.",
   "author": "tjwlstj",
@@ -25,12 +25,24 @@
     "build": "tsc --build",
     "clean": "tsc --build --clean",
     "typecheck": "tsc --build --force",
-    "test": "node --test --experimental-strip-types packages/core/test/*.test.ts",
+    "test": "node --test --test-concurrency=3 --experimental-strip-types packages/core/test/*.test.ts",
+    "test:xunity:offline": "node scripts/check-xunity-offline.mjs",
+    "test:ocr": "npm run build && node --test --experimental-strip-types packages/core/test/ocr-launch.test.ts packages/core/test/ocr-tools.test.ts && node --experimental-strip-types scripts/check-ocr-cli.mjs && node --experimental-strip-types scripts/check-ocr-desktop.mjs ko && node --experimental-strip-types scripts/check-ocr-desktop.mjs en",
+    "test:local-service": "npm run build && node --test --experimental-strip-types packages/core/test/local-service.test.ts packages/core/test/local-service-reviews.test.ts && node scripts/check-local-service-cli.mjs && node scripts/check-local-service-desktop.mjs ko && node scripts/check-local-service-desktop.mjs en",
+    "test:managed-service": "npm run build && node --test --experimental-strip-types packages/core/test/service-launch.test.ts packages/core/test/managed-service.test.ts packages/core/test/security-controller.test.ts && node scripts/check-service-launch-cli.mjs && node scripts/check-managed-service-desktop.mjs ko && node scripts/check-managed-service-desktop.mjs en",
+    "test:mod-target": "npm run build && node --test --experimental-strip-types packages/core/test/mod-target.test.ts packages/core/test/mod-concurrency.test.ts packages/core/test/mod-concurrency-registry.test.ts packages/core/test/mod-removal.test.ts packages/core/test/mod-recovery-review.test.ts packages/core/test/mod-recovery-crash.test.ts packages/core/test/mod-removal-progress.test.ts packages/core/test/mod-removal-cleanup.test.ts packages/core/test/mod-removal-restore.test.ts packages/core/test/mod-removal-mixed-restore.test.ts packages/core/test/mod-removal-batch.test.ts packages/core/test/component-removal-batch.test.ts packages/core/test/component-backup.test.ts && node scripts/check-mod-target-cli.mjs && node scripts/check-mod-target-desktop.mjs ko && node scripts/check-mod-target-desktop.mjs en",
+    "test:mod-installations": "npm run build && node --test --experimental-strip-types packages/core/test/mod-installations.test.ts packages/core/test/mod-receipt-publication.test.ts packages/core/test/mod-first-install.test.ts && node --experimental-strip-types scripts/check-mod-installations-cli.mjs && node --experimental-strip-types scripts/check-mod-installations-desktop.mjs ko && node --experimental-strip-types scripts/check-mod-installations-desktop.mjs en",
+    "test:mod-profiles": "npm run build && node --test --experimental-strip-types packages/core/test/mod-profiles.test.ts packages/core/test/mod-dependencies.test.ts packages/core/test/bepinex-metadata.test.ts packages/core/test/mod-switch-crash.test.ts && node --experimental-strip-types scripts/check-mod-profiles-cli.mjs && node --experimental-strip-types scripts/check-mod-profiles-desktop.mjs ko && node --experimental-strip-types scripts/check-mod-profiles-desktop.mjs en",
+    "test:translation-memory": "npm run build && node --test --experimental-strip-types packages/core/test/translation-memory.test.ts && node scripts/check-translation-memory-cli.mjs && node scripts/check-translation-memory-desktop.mjs ko && node scripts/check-translation-memory-desktop.mjs en",
     "registry:check": "node --experimental-strip-types packages/cli/src/index.ts registry check",
     "verify": "npm run build && npm test && npm run registry:check",
+    "verify:offline": "node scripts/verify-offline.mjs",
+    "test:offline-runner": "node --test scripts/offline/*.test.mjs",
     "indiedeck": "node --experimental-strip-types packages/cli/src/index.ts",
     "desktop": "npm run build && electron packages/desktop",
     "desktop:flow": "npm run build && node scripts/check-desktop-flow.mjs ko && node scripts/check-desktop-flow.mjs en",
+    "desktop:paths": "npm run build && node scripts/check-xunity-paths.mjs ko && node scripts/check-xunity-paths.mjs en",
+    "desktop:settings": "npm run build && node scripts/check-xunity-paths.mjs ko --settings && node scripts/check-xunity-paths.mjs en --settings",
     "desktop:history": "npm run build && node scripts/check-comparison-history.mjs ko && node scripts/check-comparison-history.mjs en",
     "desktop:keys": "npm run build && node --experimental-strip-types scripts/check-desktop-keys.mjs --all",
     "pack:win": "npm run build && electron-builder --win dir --x64",
@@ -42,7 +54,7 @@
     "release:assets": "node scripts/check-release-assets.mjs"
   },
   "dependencies": {
-    "@indiedeck/core": "0.1.33",
+    "@indiedeck/core": "0.1.34",
     "electron-updater": "6.8.9"
   },
   "overrides": {
@@ -53,11 +65,11 @@
     "node-gyp@12.4.0": {
       "tinyglobby": "file:./scripts/node-gyp-build-files"
     },
-    "minimatch@>=7.0.0 <11.0.8": "11.0.10",
+    "minimatch@>=7.0.0 <11.0.31": "11.0.31",
     "semver@>=5 <5.7.3": "5.7.3",
     "semver@>=6 <6.3.2": "6.3.2",
     "semver@>=7 <7.8.6": "7.8.6",
-    "tar@>=7 <8.0.2": "8.1.2"
+    "tar@>=7 <8.2.3": "8.2.3"
   },
   "devDependencies": {
     "@electron/asar": "4.3.4",

@@ -6,6 +6,13 @@
  */
 
 export * from './types.ts';
+export { planServiceLaunch, revalidateServiceLaunch, type ServiceLaunchPlan } from './service-launch.ts';
+export { planOcrLaunch, revalidateOcrLaunch, ocrFilePath, ocrWitness, type OcrLaunchPlan, type OcrProvider } from './ocr-launch.ts';
+export { runTranslationMemory, type MemoryCommand, type MemoryReply } from './translation-memory/index.ts';
+export {
+  previewLocalService, checkLocalService, type LocalServiceProvider, type LocalServicePlan,
+  type LocalServicePreview, type LocalServiceResult,
+} from './local-service.ts';
 
 export {
   t,
@@ -69,9 +76,16 @@ export {
 export { evaluateRule, scoreEngine, rankEngines } from './detect/rules.ts';
 export { createLibraryDiscovery } from './library/discovery.ts';
 export { runProbes, type ProbeContext, type ProbeResult } from './detect/probes.ts';
+export { inspectXUnityPaths, xunityLayouts, xunityTarget, xunityEditChoices, xunityPathRevision,
+  canApplyXUnityFont, type XUnityPathReview, type XUnityPathStatus } from './config/xunity-paths.ts';
+export { inspectXUnityRecovery, planXUnityRecovery, resolveXUnityRecovery, type XUnityRecoveryReview,
+  type XUnityRecoveryPlan, type XUnityRecoveryChoice } from './config/xunity-recovery.ts';
 
 export {
   readGameConfig,
+  configWriteRevision,
+  isXUnityEditSetting,
+  compareXUnityPaths,
   readReviewedIni,
   repairGameConfig,
   planConfigChanges,
@@ -168,6 +182,7 @@ export {
 export {
   listMods,
   modHosts,
+  selectModHost,
   setModEnabled,
   installModFromFile,
   parsePluginsJs,
@@ -177,6 +192,24 @@ export {
   type ModHost,
   type ModLayout,
 } from './mods/index.ts';
+
+export { readSafeRemovalReceipts } from './install/receipt-guard.ts';
+export { prepareRemovalBatch, type RemovalBatchResult, type RemovalStop, type RemovalItem } from './install/removal-batch.ts';
+export { reviewModRemovalCopies, type ModRemovalReview, type ModRecoveryFolder, type ModRecoveryIssue } from './install/mod-recovery-review.ts';
+export {
+  reviewModRemovalProgress, reviewModRemovalState, prepareModRemovalPreview,
+  type ModRemovalProgress, type ModRemovalPreview, type ModRemovalState,
+} from './install/mod-removal-progress.ts';
+export { runModProfiles } from './mods/profiles.ts';
+export {
+  reviewModInstallations, resolveModInstallation, type ModInstallationReview, type ModInstallationItem,
+} from './mods/installations.ts';
+export { requireNoModSwitch } from './mods/switch-guard.ts';
+export {
+  pendingGameOperation, pendingOperationKey, pendingRecoveryPriority, requireNoPendingGameOperation, type PendingGameOperation,
+} from './install/pending-operation.ts';
+export * from './security-scanner.ts';
+export type * from './mods/profile-types.ts';
 
 export {
   loadConfig,
@@ -206,3 +239,4 @@ export { compareVersions, parseVersion, gte, lt, satisfiesRange, unityMajor } fr
 export { peArch, peArchFromBuffer, peVersionString } from './util/pe.ts';
 export { parseIni, applyIni, type IniData } from './util/ini.ts';
 export { createLogger, silentLogger, type Logger, type LogLevel } from './util/log.ts';
+export { readOcrLink, writeOcrLink, OcrLinkError, type OcrLinkSnapshot } from './ocr-links.ts';

@@ -45,6 +45,9 @@ async function gameRoot(name: string, fontPresent = false): Promise<GameProfile>
   const configPath = path.join(root, 'BepInEx/config/AutoTranslatorConfig.ini');
   await fsp.mkdir(path.dirname(configPath), { recursive: true });
   await fsp.writeFile(configPath, ORIGINAL_CONFIG);
+  const plugin = path.join(root, 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll');
+  await fsp.mkdir(path.dirname(plugin), { recursive: true });
+  await fsp.writeFile(plugin, 'translator fixture');
   if (fontPresent) await fsp.writeFile(path.join(root, 'arialuni_sdf_u2021'), 'original external font');
   return unityGame({ path: root, installedFontBundles: fontPresent ? ['arialuni_sdf_u2021'] : [] });
 }
@@ -215,7 +218,7 @@ test('a copied font has a hash-bearing font receipt, while translator payloads s
     const entry = result.receipts[0]?.entries.find((item) => item.path === 'arialuni_sdf_u2021');
     assert.equal(entry?.operation, 'create');
     assert.equal(entry?.sha256, crypto.createHash('sha256').update(payload).digest('hex'));
-    assert.equal(fs.existsSync(path.join(game.path, 'BepInEx/plugins/XUnity.AutoTranslator')), false);
+    assert.equal(await fsp.readFile(path.join(game.path, 'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll'), 'utf8'), 'translator fixture');
     await fsp.writeFile(path.join(game.path, 'arialuni_sdf_u2021'), 'user-modified atlas');
     const removed = await uninstallReceipt(result.receipts[0]!);
     assert.ok(removed.keptModified.includes('arialuni_sdf_u2021'));
@@ -264,15 +267,27 @@ test('unavailable font bytes never change fallback config or falsely complete a 
   assert.ok(result.pendingUserActions.length > 0);
 });
 
-test('an initial translator still gets language/provider settings but never a missing font reference', async () => {
+test('an initial translator retains pre-existing settings even when font delivery failed', async () => {
   const game = await gameRoot('initial-no-font');
   const plan = summarisePlans(resolvePlans(reg, game, { targetLanguage: 'ja', endpoint: 'GoogleTranslate' })).find((item) => item.viable)!;
   plan.steps = plan.steps.filter((item) => item.action === 'config');
   const result = await applyPlan(plan);
+  assert.equal(await fsp.readFile(path.join(game.path, plan.steps[0]!.dest!), 'utf8'), ORIGINAL_CONFIG);
+  assert.deepEqual(result.receipts, []);
+  assert.deepEqual(result.filesWritten, []);
+  assert.ok(result.pendingUserActions.length > 0);
+});
+
+test('an absent INI gets language/provider settings but never a missing font reference', async () => {
+  const game = await gameRoot('initial-no-config');
+  const plan = summarisePlans(resolvePlans(reg, game, { targetLanguage: 'ja', endpoint: 'GoogleTranslate' })).find((item) => item.viable)!;
+  plan.steps = plan.steps.filter((item) => item.action === 'config');
+  await fsp.unlink(path.join(game.path, plan.steps[0]!.dest!));
+  const result = await applyPlan(plan);
   const config = parseIni(await fsp.readFile(path.join(game.path, plan.steps[0]!.dest!), 'utf8'));
   assert.equal(config['General']?.['Language'], 'ja');
   assert.equal(config['Service']?.['Endpoint'], 'GoogleTranslate');
-  assert.equal(config['Behaviour']?.['FallbackFontTextMeshPro'], '');
+  assert.equal(config['Behaviour']?.['FallbackFontTextMeshPro'], undefined);
   assert.equal(result.receipts[0]?.kind, 'translator');
   assert.ok(result.pendingUserActions.length > 0);
 });

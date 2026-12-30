@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { crc32 } from 'node:zlib';
 import { after, test } from 'node:test';
 import { detectGame } from '../src/detect/index.ts';
+import { downloadAsset } from '../src/install/download.ts';
 import { loadRegistry } from '../src/registry/index.ts';
 import { resolvePlans } from '../src/resolve/index.ts';
 import { cmdInstall } from '../../cli/src/commands.ts';
 import {
-  previewTranslatorMaintenance, runTranslatorMaintenance, type TranslatorMaintenanceResult,
+  previewTranslatorMaintenance, runTranslatorMaintenance, selectReinstallTarget, type TranslatorMaintenanceResult,
 } from '../../desktop/src/translator-maintenance.ts';
-import { cleanupFixtures, dllWithVersion, fakeExe, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
+import { cleanupFixtures, dllWithVersion, fakeExe, fixtureRoot, makeGame, sha256, writeReceiptFile } from './fixtures.ts';
 
 const reg = loadRegistry();
 const RECEIPT = '.indiedeck/receipts/translator-xunity-autotranslator.json';
@@ -77,6 +79,215 @@ function mixed(name: string) {
   writeReceiptFile(root, { variantId: 'ipa', entries: [...entries, created(CONFIG, settings)] });
   writeReceiptFile(root, { kind: 'mod', componentId: 'other', entries: [created('Mods/AnotherMod.dll', userFiles['Mods/AnotherMod.dll'])] });
   return root;
+}
+
+// A tiny stored ZIP with only the selected host and its translator core.
+function reinstallArchive(names: string[], data: Buffer) {
+  const files: Buffer[] = [], directory: Buffer[] = [];
+  let offset = 0;
+  for (const name of names) {
+    const local = Buffer.alloc(30 + name.length), central = Buffer.alloc(46 + name.length);
+    local.writeUInt32LE(0x04034b50); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc32(data), 14);
+    local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26); local.write(name, 30);
+    central.writeUInt32LE(0x02014b50); central.writeUInt16LE(20, 4);
+    local.copy(central, 6, 4, 30); central.writeUInt32LE(offset, 42); central.write(name, 46);
+    files.push(local, data); directory.push(central); offset += local.length + data.length;
+  }
+  const entries = Buffer.concat(directory), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50); end.writeUInt16LE(names.length, 8); end.writeUInt16LE(names.length, 10);
+  end.writeUInt32LE(entries.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...files, entries, end]);
+}
+
+test('reinstall target choices isolate the shared dependency conflict and reject invalid or unrelated approvals', async t => {
+  const root = mixed('choice');
+  const retained = snapshot(root, [...Object.keys(userFiles), ...Object.keys(managed), ...Object.keys(manual),
+    ...Object.keys(neighbours), RECEIPT, '.indiedeck/receipts/mod-other.json']);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected network request during target review'));
+  const preview = await previewTranslatorMaintenance(reg, detect(root));
+  assert.equal(preview.reinstallBlockReasonKey, 'ui.maintenance.reason.loaderChoice');
+  assert.equal(preview.reinstallEligible, false);
+  const choices = preview.reinstallChoices!;
+  assert.deepEqual(choices.map(item => item.variantId).sort(), ['bepinex', 'melonmod']);
+  assert.ok(choices.every(item => item.loaderName && item.version === '5.6.1'));
+  assert.equal(choices.find(item => item.variantId === 'bepinex')?.blockedReasonKey, undefined);
+  assert.equal(choices.find(item => item.variantId === 'melonmod')?.blockedReasonKey, 'ui.maintenance.reason.sharedChanged');
+  for (const id of ['', 'ipa', 'bepinex-il2cpp', '../bepinex', 'BepInEx', null, {}]) {
+    await assert.rejects(selectReinstallTarget(preview, id as string), /ui\.maintenance\.reason\.stale/);
+  }
+  await assert.rejects(selectReinstallTarget(preview, 'melonmod'), /ui\.maintenance\.reason\.(sharedChanged|ownership)/);
+  for (const scope of ['force', 'fresh'] as const) {
+    const wrong = await previewTranslatorMaintenance(reg, detect(root), {}, scope);
+    await assert.rejects(selectReinstallTarget(wrong, 'bepinex'), /ui\.maintenance\.reason\.stale/);
+  }
+  const selected = await selectReinstallTarget(preview, 'bepinex');
+  assert.equal(selected.variantId, 'bepinex');
+  assert.equal(selected.reinstallEligible, true);
+  assert.equal(selected.removeEligible, false);
+  assert.equal(selected.reinstallChoices, undefined);
+  assert.equal(selected.context.plan?.loader?.alreadyInstalled, true);
+  assert.equal(preview.reinstallEligible, false);
+  assert.notEqual(selected.fingerprint, preview.fingerprint);
+  await assert.rejects(selectReinstallTarget(selected, 'bepinex'), /ui\.maintenance\.reason\.stale/);
+  await assert.rejects(runTranslatorMaintenance(selected, 'remove'), /ui\.maintenance\.reason\.stale/);
+  unchanged(root, retained);
+  assert.equal(exists(root, '.indiedeck/backups'), false);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+for (const phase of ['before selection', 'after selection']) test('reinstall target expires on changed evidence ' + phase, async t => {
+  const root = mixed('choice-' + phase);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected download for a stale approval'));
+  const preview = await previewTranslatorMaintenance(reg, detect(root));
+  const selected = phase === 'after selection' ? await selectReinstallTarget(preview, 'bepinex') : undefined;
+  fs.appendFileSync(path.join(root, selected ? CONFIG : MELON), 'changed outside launcher');
+  const retained = snapshot(root, [...Object.keys(userFiles), ...Object.keys(managed), ...Object.keys(manual),
+    ...Object.keys(neighbours), RECEIPT, '.indiedeck/receipts/mod-other.json']);
+  if (selected) {
+    await assert.rejects(runTranslatorMaintenance(selected, 'reinstall', { cacheDir: path.join(fixtureRoot(), 'stale-cache') }),
+      /ui\.maintenance\.reason\.stale/);
+  } else {
+    await assert.rejects(selectReinstallTarget(preview, 'bepinex'), /ui\.maintenance\.reason\.stale/);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(exists(root, '.indiedeck/backups'), false);
+  unchanged(root, retained);
+});
+
+for (const variantId of ['bepinex', 'melonmod']) for (const part of [
+  'host-only', 'core-only', 'complete',
+  ...(variantId === 'bepinex' ? ['receipt-failure', 'other-writer-new-dll', 'other-writer-removed-path'] : ['other-writer-existing-dll']),
+]) {
+  test('reinstall target validates the selected cached ' + variantId + ' package / ' + part, async t => {
+    const root = mixed('choice-' + variantId + '-' + part);
+    const shared = 'UserLibs/XUnity.Common.dll';
+    fs.unlinkSync(path.join(root, shared));
+    const melonConfig = 'AutoTranslator/Config.ini';
+    fs.mkdirSync(path.join(root, 'AutoTranslator'));
+    fs.writeFileSync(path.join(root, melonConfig), settings + '[DeepLLegitimate]\nApiKey=fixture-only-key\n');
+    const retained = snapshot(root, [...Object.keys(userFiles).filter(file => file !== shared), ...Object.keys(neighbours),
+      melonConfig, '.indiedeck/receipts/mod-other.json']);
+    const replaced = snapshot(root, [...Object.keys(managed), ...Object.keys(manual), RECEIPT]);
+    const before = await previewTranslatorMaintenance(reg, detect(root));
+    assert.equal(before.reinstallBlockReasonKey, 'ui.maintenance.reason.loaderChoice');
+    assert.deepEqual(before.reinstallChoices?.filter(item => !item.blockedReasonKey).map(item => item.variantId).sort(),
+      ['bepinex', 'melonmod']);
+    const selected = await selectReinstallTarget(before, variantId);
+    assert.equal(selected.reinstallEligible, true, selected.reinstallBlockReasonKey);
+    assert.equal(selected.variantId, variantId);
+    assert.deepEqual(selected.files, before.files);
+    assert.deepEqual(selected.settingsFiles, before.settingsFiles);
+    assert.equal(exists(root, '.indiedeck/backups'), false);
+    unchanged(root, retained);
+    unchanged(root, replaced);
+    const source = selected.context.plan?.steps.find(step => step.action === 'download')?.source;
+    assert.ok(source?.repo && source.tag && source.asset);
+    assert.match(source.asset, variantId === 'melonmod' ? /MelonMod/i : /BepInEx/i);
+    const names = variantId === 'melonmod' ? [MELON, 'UserLibs/XUnity.AutoTranslator.Plugin.Core.dll'] :
+      ['BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.BepInEx.dll',
+        'BepInEx/plugins/XUnity.AutoTranslator/XUnity.AutoTranslator.Plugin.Core.dll'];
+    const data = dllWithVersion('5.6.1');
+    const archive = reinstallArchive(part === 'host-only' ? [names[0]!] : part === 'core-only' ? [names[1]!] : names, data);
+    const cacheDir = path.join(fixtureRoot(), 'selection-cache-' + variantId + '-' + part);
+    const url = 'https://github.com/' + source.repo + '/releases/download/' + source.tag + '/' + source.asset;
+    let seeded = false;
+    t.mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (String(input) === 'https://api.github.com/repos/' + source.repo + '/releases/tags/' + source.tag) {
+        return Response.json({ tag_name: source.tag, assets: [{ name: source.asset, browser_download_url: url, size: archive.length }] });
+      }
+      assert.equal(String(input), url);
+      assert.equal(seeded, false, 'the approved reinstall must reuse the isolated cache');
+      return new Response(archive);
+    });
+    await downloadAsset(source, { cacheDir });
+    seeded = true;
+    let checks = 0;
+    const failReceipt = part === 'receipt-failure' || part.startsWith('other-writer');
+    const external = part === 'other-writer-removed-path' ? MELON : part.startsWith('other-writer') ? names[0]! : undefined;
+    const otherBytes = Buffer.from('changed by another writer');
+    let extracted = false, receiptFailed = false;
+    if (failReceipt) {
+      const open = fsp.open;
+      t.mock.method(fsp, 'open', async (...args: Parameters<typeof open>) => {
+        if (String(args[0]) === path.join(root, RECEIPT) && typeof args[1] === 'number' && (args[1] & 3) === 2 && !receiptFailed) {
+          receiptFailed = true;
+          throw new Error('fixture receipt commit failed');
+        }
+        return open(...args);
+      });
+    }
+    const pending = runTranslatorMaintenance(selected, 'reinstall', {
+      cacheDir, beforeUseAsset: async asset => {
+        checks++;
+        assert.equal(asset.fromCache, true);
+        assert.equal(asset.sha256, sha256(archive));
+        unchanged(root, replaced);
+      },
+      onEvent(event) {
+        if (!failReceipt || event.phase !== 'extract' || event.status !== 'completed') return;
+        if (external) {
+          if (part === 'other-writer-removed-path') fs.writeFileSync(path.join(root, external), otherBytes, { flag: 'wx' });
+          else {
+            if (!bytes(root, external).equals(data)) return;
+            fs.writeFileSync(path.join(root, external), otherBytes);
+          }
+        }
+        extracted = true;
+      },
+    });
+    if (failReceipt) {
+      await assert.rejects(pending, (error: unknown) => {
+        const { maintenanceResult: result } = error as { maintenanceResult: TranslatorMaintenanceResult };
+        assert.equal(result.failedStep, 'receipt');
+        assert.equal(result.receiptStatus, 'failed');
+        assert.equal(result.mutationStatus, external ? 'partial' : 'rolled-back');
+        assert.equal(result.rollbackStatus, external ? 'partial' : 'complete');
+        assert.deepEqual(result.rollbackFailures.map(item => item.path), external ? [external] : []);
+        const manifest = JSON.parse(fs.readFileSync(result.manifestPath, 'utf8'));
+        assert.equal(manifest.status, result.mutationStatus);
+        assert.deepEqual(manifest.rollbackFailures, result.rollbackFailures);
+        for (const [file, original] of replaced) {
+          assert.deepEqual(bytes(result.backupDirectory, 'files/' + file), original, file);
+          if (file !== external) assert.deepEqual(bytes(root, file), original, file);
+        }
+        return true;
+      });
+      assert.ok(extracted && receiptFailed);
+      assert.equal(checks, 1);
+      for (const file of names) if (!replaced.has(file) && file !== external) assert.equal(exists(root, file), false, file);
+      if (external) assert.deepEqual(bytes(root, external), otherBytes);
+      unchanged(root, retained);
+      return;
+    }
+    if (part !== 'complete') {
+      await assert.rejects(pending, /ui\.maintenance\.reason\.archive/);
+      assert.equal(checks, 1);
+      assert.equal(exists(root, '.indiedeck/backups'), false);
+      unchanged(root, retained);
+      unchanged(root, replaced);
+      return;
+    }
+    const result = await pending;
+    assert.equal(checks, 1);
+    assert.equal(result.mutationStatus, 'committed');
+    assert.deepEqual([...result.filesWritten].sort(), [...names].sort());
+    assert.equal(result.receipts.length, 1);
+    const receipt = JSON.parse(bytes(root, RECEIPT).toString());
+    assert.deepEqual(receipt, result.receipts[0]);
+    assert.equal(receipt.variantId, variantId);
+    assert.equal(receipt.version, selected.version);
+    assert.notEqual(receipt.id, JSON.parse(replaced.get(RECEIPT)!.toString()).id);
+    assert.deepEqual(receipt.entries.map((entry: { path: string }) => entry.path).sort(), [CONFIG, ...names].sort());
+    assert.doesNotMatch(JSON.stringify(result), /fixture-only-key/);
+    for (const [file, original] of replaced) {
+      assert.deepEqual(bytes(result.backupDirectory, 'files/' + file), original, file);
+      if (file !== RECEIPT && !names.includes(file)) assert.equal(exists(root, file), false, file);
+    }
+    for (const name of names) assert.deepEqual(bytes(root, name), data);
+    unchanged(root, retained);
+    assert.equal(detect(root).installedTranslators.find(item => item.translatorId === 'xunity-autotranslator')?.variantId, variantId);
+  });
 }
 
 test('standard recovery removes managed nested IPA and manual MelonMod and BepInEx copies in one backup', async () => {

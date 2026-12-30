@@ -1,10 +1,18 @@
 import path from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import {
   addRoot,
   applyPlan,
   auditGame,
   auditLibrary,
+  inspectXUnityPaths,
+  isXUnityEditSetting,
+  xunityEditChoices,
+  xunityLayouts,
+  planXUnityRecovery,
+  resolveXUnityRecovery,
+  compareXUnityPaths,
   compareVersions,
   summariseAudit,
   readGameConfig,
@@ -13,6 +21,7 @@ import {
   writeGameConfig,
   type ConfigSchema,
   createLogger,
+  createSecurityScanner,
   defaultCacheDir,
   defaultDataDir,
   detectGame,
@@ -29,12 +38,20 @@ import {
   modHosts,
   readReceiptEvidence,
   readReceipts,
+  prepareRemovalBatch,
+  type RemovalBatchResult,
+  type RemovalItem,
+  type RemovalStop,
+  reviewModRemovalState,
+  reviewModInstallations,
+  resolveModInstallation,
+  prepareModRemovalPreview,
+  type ModRemovalPreview,
   refreshLibrary,
   removeRoot,
   resolveGameArg,
   resolvePlans,
   summarisePlans,
-  uninstallReceipt,
   validateRegistry,
   type GameProfile,
   type Registry,
@@ -43,6 +60,9 @@ import {
 } from '@indiedeck/core';
 import { t } from '@indiedeck/core';
 import { CSI } from './ansi.ts';
+import { freshProfile, localModRoot } from './mod-profiles.ts';
+import { pendingFailure, pendingInfo, writeBlock } from './pending.ts';
+import { quoted, validPipeFlags } from './json-pipe.ts';
 import { bullet, c, engineBadge, formatBytes, heading, severityTone, table } from './ui.ts';
 
 const CLEAR_LINE = `${CSI}K`;
@@ -61,7 +81,7 @@ export interface Ctx {
 const str = (flags: Flags, key: string): string | undefined => (typeof flags[key] === 'string' ? (flags[key] as string) : undefined);
 const bool = (flags: Flags, key: string): boolean => flags[key] === true;
 
-function out(ctx: Ctx, data: unknown, render: () => void): void {
+function out(ctx: Pick<Ctx, 'json'>, data: unknown, render: () => void): void {
   if (ctx.json) console.log(JSON.stringify(data, null, 2));
   else render();
 }
@@ -302,6 +322,11 @@ function renderPlan(plan: TranslatorPlan, index: number): void {
   }
 }
 
+function reportBlock(ctx: Pick<Ctx, 'json'>, blocked: ReturnType<typeof pendingInfo>): number {
+  out(ctx, blocked, () => console.error(c.red(blocked.error)));
+  return 1;
+}
+
 export async function cmdPlan(ctx: Ctx): Promise<number> {
   const target = ctx.args[0];
   if (!target) {
@@ -313,9 +338,11 @@ export async function cmdPlan(ctx: Ctx): Promise<number> {
   const all = resolvePlans(ctx.reg, profile, options);
   const plans = bool(ctx.flags, 'all') ? all : summarisePlans(all).filter((p) => p.viable);
 
-  out(ctx, { profile, options, plans }, () => {
+  const blocked = await writeBlock(profile.path);
+  out(ctx, { profile, options, plans, ...(blocked && { installBlock: blocked }) }, () => {
     console.log(heading(`${profile.name}  ${c.dim(`${profile.engineName}${profile.unity ? ` / ${profile.unity.backend} ${profile.unity.version ?? ''}` : ''} ${profile.arch}`)}`));
     console.log(c.dim(`  target ${options.targetLanguage} <- ${options.sourceLanguage} via ${options.endpoint}`));
+    if (blocked) console.log(bullet(blocked.error, 'warn'));
     if (plans.length === 0) {
       console.log(
         bullet(
@@ -327,7 +354,7 @@ export async function cmdPlan(ctx: Ctx): Promise<number> {
     }
     plans.slice(0, Number(str(ctx.flags, 'limit') ?? 8)).forEach(renderPlan);
     const best = plans.find((p) => p.viable);
-    if (best) {
+    if (best && !blocked) {
       console.log(
         `\n  ${c.dim(t('cli.msg.installWith', undefined, 'install it with:'))} indiedeck install ${JSON.stringify(profile.name)} --translator ${best.translatorId} --variant ${best.variantId} --version ${best.version}`,
       );
@@ -340,17 +367,29 @@ export async function cmdPlan(ctx: Ctx): Promise<number> {
 
 export async function cmdInstall(ctx: Ctx): Promise<number> {
   const target = ctx.args[0];
-  if (!target) {
-    console.error('usage: indiedeck install <game|path> [--translator id] [--variant id] [--version v] [--dry-run]');
+  // Never let a mistyped preview or a repeated selector fall back to a
+  // real install of the automatically chosen translator.
+  const valid = Object.entries(ctx.flags).every(([key, value]) => {
+    if (['translator', 'variant', 'version', 'lang', 'from', 'endpoint', 'locale'].includes(key)) {
+      return typeof value === 'string' && value.trim() !== '';
+    }
+    return ['dry-run', 'yes', 'allow-run', 'stable-only', 'all', 'json', 'color', 'no-color', 'trace'].includes(key) && value === true;
+  });
+  if (!target?.trim() || ctx.args.length !== 1 || !valid || (ctx.flags.color && ctx.flags['no-color'])) {
+    const error = t('cli.msg.installUsage');
+    out({ json: Object.hasOwn(ctx.flags, 'json') }, { error }, () => console.error(error));
     return 2;
   }
   const profile = await resolveGameArg(ctx.reg, target, { deep: true });
+  const blocked = await writeBlock(profile.path);
+  if (blocked) return reportBlock(ctx, blocked);
   const options = await resolveOptions(ctx);
   const plans = summarisePlans(resolvePlans(ctx.reg, profile, options));
   const plan = plans.find((p) => p.viable);
 
   if (!plan) {
-    console.error(c.red(`No viable translator plan for ${profile.name}.`) + ' Run `indiedeck plan --all` to see the blockers.');
+    const error = t('cli.msg.noViablePlan');
+    out(ctx, { error }, () => console.error(c.red(error)));
     return 1;
   }
 
@@ -416,64 +455,409 @@ export async function cmdInstall(ctx: Ctx): Promise<number> {
 
 /* --------------------------------------------------------------- uninstall */
 
+function removalReason({ reason, item }: RemovalStop): string {
+  if (reason === 'pending') return t('ui.mods.removalPending');
+  if (reason === 'rolled-back' || reason === 'recovery') {
+    if (item.kind !== 'mod') return t('ui.operation.removalBatch.reason.failed');
+    return t(reason === 'rolled-back' ? 'ui.operation.modRemovalRolledBack' : 'ui.operation.modRecoveryRequired');
+  }
+  return t('ui.operation.removalBatch.reason.' + reason);
+}
+
+function printRetainedFiles(row: RemovalBatchResult['results'][number], stop: RemovalStop) {
+  if (stop.item.kind === 'mod' || !row?.receiptRetained || row.receipt !== stop.item.componentId) return;
+  const key = 'ui.operation.removalBatch.';
+  if (row.removed.length || row.restored.length) console.log('  ' + t(key + 'partial'));
+  const backup = (file: string) => /^\.indiedeck[\\/]backups[\\/]/i.test(file);
+  const groups = {
+    removed: row.removed, restored: row.restored, keptModified: row.keptModified,
+    missing: row.missing.filter(file => !backup(file)), missingBackup: row.missing.filter(backup),
+    preservedBackups: row.preservedBackups ?? [],
+  };
+  let more = 0;
+  for (const [name, paths] of Object.entries(groups)) {
+    if (!paths.length) continue;
+    console.log('    ' + t(key + 'files.' + name, { count: paths.length }));
+    for (const file of paths.slice(0, 3)) console.log('      ' + quoted(file));
+    more += Math.max(0, paths.length - 3);
+  }
+  if (more) console.log('  ' + t(key + 'moreCli', { count: more }));
+}
+
 export async function cmdUninstall(ctx: Ctx): Promise<number> {
   const [target, component] = ctx.args;
-  if (!target) {
-    console.error('usage: indiedeck uninstall <game|path> [componentId] [--dry-run]');
+  // Never interpret a malformed preview or component selector as a full removal.
+  const valid = Object.entries(ctx.flags).every(([key, value]) => key === 'locale'
+    ? typeof value === 'string' && value.trim()
+    : ['dry-run', 'json', 'color', 'no-color', 'trace'].includes(key) && value === true);
+  if (!target?.trim() || ctx.args.length > 2 || (component !== undefined && !component.trim()) || !valid) {
+    const error = t('cli.msg.uninstallUsage');
+    out(ctx, { error }, () => console.error(error));
     return 2;
   }
-  const profile = await resolveGameArg(ctx.reg, target);
-  const receipts = await readReceipts(profile.path);
-  if (receipts.length === 0) {
-    console.error(
-      `${c.yellow(t('cli.msg.noReceipts', { name: profile.name }, 'No IndieDeck receipts in {name}.'))} ${t('cli.msg.onlyIndieDeck', undefined, 'Only components installed through IndieDeck can be removed automatically.')}`,
-    );
-    return 1;
-  }
 
-  const selected = component ? receipts.filter((r) => r.componentId === component || r.kind === component) : receipts;
-  if (selected.length === 0) {
-    console.error(`No receipt for "${component}". Present: ${receipts.map((r) => r.componentId).join(', ')}`);
+  const profile = await resolveGameArg(ctx.reg, target).catch((cause: unknown) => {
+    const error = cause instanceof Error ? cause.message : t('cli.msg.uninstallUsage');
+    // Ambiguous game lookups include the query and matching library names.
+    out(ctx, { error }, () => console.error(quoted(error).slice(1, -1)));
+    return undefined;
+  });
+  if (!profile) return 1;
+  const batch = await prepareRemovalBatch(profile.path, profile.executable ? [profile.executable] : [], { component })
+    .catch(() => undefined);
+  if (!batch || !batch.available.length || !batch.selected.length) {
+    const error = !batch ? t('ui.operation.receiptBlocked')
+      : !batch.available.length ? t('cli.msg.noReceipts', { name: quoted(profile.name) }) + ' ' + t('cli.msg.onlyIndieDeck')
+      : t('cli.msg.componentMissing', { name: quoted(component ?? ''), available: batch.available.map(item => quoted(item.componentId)).join(', ') });
+    out(ctx, { error }, () => console.error(c.yellow(error)));
     return 1;
   }
 
   const dryRun = bool(ctx.flags, 'dry-run');
-  const results: ({ receipt: string } & Awaited<ReturnType<typeof uninstallReceipt>>)[] = [];
-  for (const receipt of selected) {
-    results.push({ receipt: receipt.componentId, ...(await uninstallReceipt(receipt, { dryRun })) });
+  const { results, stop } = await batch.run({ dryRun });
+  const error = stop ? removalReason(stop) : '';
+  // Preserve the original single-mod array and named errors. Ordinary
+  // components must include their stop even when only one was selected.
+  let output: unknown = results;
+  if (stop) {
+    if (batch.selected.length > 1 || stop.item.kind !== 'mod') output = { error, results, stop };
+    else if (stop.reason === 'pending') output = { error, modRemovalPending: true, results };
+    else if (stop.reason === 'rolled-back') output = { error, modRemovalRolledBack: true, results };
+    else if (!results.some(row => row.receiptRetained)) output = { error, results, stop };
   }
 
-  out(ctx, results, () => {
-    for (const r of results) {
-      console.log(bullet(`${r.receipt}: removed ${r.removed.length}, restored ${r.restored.length}, missing ${r.missing.length}`, 'ok'));
+  out(ctx, output, () => {
+    if (stop) {
+      const key = 'ui.operation.removalBatch.';
+      const item = (entry: RemovalItem) => entry.kind + ' ' + quoted(entry.componentId);
+      const list = (names: string[]) => names.length ? ' — ' + names.join(', ') : '';
+      const completed = results.slice(0, stop.completed).map(row => quoted(row.receipt));
+      const title = t(stop.item.kind === 'mod' ? 'ui.operation.modRemovalStopped' : key + 'stopped');
+      console.log(bullet(title + ' · ' + t(key + stop.phase), 'warn'));
+      console.log('  ' + t(key + 'completed', { count: stop.completed }) + list(completed));
+      console.log('  ' + t(key + 'blocked') + ' — ' + item(stop.item));
+      console.log('  ' + t(key + 'untouched', { count: stop.untouched.length }) + list(stop.untouched.map(item)));
+      console.log('  ' + error + (stop.completed ? ' ' + t('ui.operation.modRemovalPrior') : ''));
+      const held = results[stop.completed];
+      if (held) printRetainedFiles(held, stop);
     }
-    if (dryRun) console.log(c.dim(`  ${t('cli.msg.dryRunNothing', undefined, '(dry run - nothing was deleted)')}`));
+    for (const r of results) {
+      if (r.recoveryFiles?.length) {
+        if (stop?.reason !== 'recovery') console.log(bullet(quoted(r.receipt) + ' — ' + t('ui.operation.modRecoveryRequired'), 'warn'));
+        for (const { path, backup, reviewPath } of r.recoveryFiles) {
+          const source = backup ? t('ui.operation.modRecoveryBackup', { backup: quoted(backup) })
+            : t('ui.operation.modRecoveryUnverified');
+          console.log('    ' + quoted(path) + ' — ' + source);
+          if (reviewPath) console.log('      ' + t('ui.operation.modRecoveryReview') + ' — ' + quoted(reviewPath));
+        }
+        continue;
+      }
+      if (stop) continue;
+      console.log(bullet(quoted(r.receipt) + ' — ' + t(dryRun ? 'cli.msg.removalPlan' : 'cli.msg.removalResult', {
+        removed: r.removed.length, restored: r.restored.length, missing: r.missing.length, kept: r.keptModified.length,
+      }), r.receiptRetained ? 'warn' : 'ok'));
+    }
+    if (dryRun) console.log(c.dim('  ' + t('cli.msg.dryRunNothing')));
   });
-  return 0;
+  return stop || results.some(r => r.receiptRetained) ? 1 : 0;
 }
 
 /* -------------------------------------------------------------------- mods */
 
+function modError(error: unknown, loaderId?: string): never {
+  if (pendingFailure(error)) throw error;
+  if (!(error instanceof Error) || ![
+    'ui.mods.ambiguous', 'ui.mods.stale', 'ui.mods.unsafe', 'ui.mods.conflict', 'ui.mods.busy', 'ui.mods.registryReview',
+    'ui.mods.chooseHost', 'ui.mods.sharedHost', 'ui.mods.claimed', 'ui.mods.record', 'ui.mods.limit', 'ui.mods.installPending',
+    'ui.mods.receiptUnsupported', 'ui.modProfiles.status.pending',
+  ].includes(error.message)) throw error;
+  const choose = error.message === 'ui.mods.chooseHost' || (error.message === 'ui.mods.ambiguous' && !loaderId);
+  throw new Error(t(error.message) + (choose ? ' ' + t('cli.modTarget.hint') : ''));
+}
+
+// A missing or repeated --loader must never turn into an unqualified write.
+function modWriteLoader(ctx: Ctx, add: boolean): string | undefined {
+  const invalid = () => new Error(t('cli.modTarget.invalid'));
+  for (const [key, value] of Object.entries(ctx.flags)) {
+    if (['dry-run', 'json', 'color', 'no-color', 'trace'].includes(key) && value === true) continue;
+    if ((key === 'locale' || key === 'loader' || (add && key === 'name')) && typeof value === 'string' && value.trim()) continue;
+    throw invalid();
+  }
+  const loader = str(ctx.flags, 'loader');
+  if (loader !== undefined && !ctx.reg.loaders.some(l => l.id === loader && l.modLayout)) {
+    modError(new Error(add ? 'ui.mods.chooseHost' : 'ui.mods.stale'));
+  }
+  return loader;
+}
+
+function modRestoreLines(files: Exclude<ModRemovalPreview, { action: 'hold' }>['files']) {
+  const lines: string[] = [];
+  const add = (key: string, file: string) => lines.push(t('ui.modRemovalReview.preview.file.' + key) + ' — ' + quoted(file));
+  for (const file of files) {
+    if (!file.alreadyRestored) add(file.replace ? 'replace' : 'restore', file.path);
+    if (file.remove) add('remove', file.remove);
+    for (const directory of file.directories ?? []) add('directory', directory);
+  }
+  return lines;
+}
+
+// Match the desktop security controller's Defender metadata checks.
+function validDefenderVersion(value: unknown): boolean {
+  return typeof value === 'string' && value.length <= 64 && /^\d+(?:\.\d+){1,3}$/.test(value);
+}
+
+function modRestoreScan() {
+  const scanner = createSecurityScanner();
+  return async (file: string, sha256: string) => {
+    let scan;
+    try { scan = await scanner.scanTarget(file); }
+    catch { throw new Error('ui.security.block.notChecked'); }
+    if (scan?.verdict === 'attention') throw new Error('ui.security.block.attention');
+    if (scan?.reason === 'target-changed') throw new Error('ui.security.block.changed');
+    const fingerprint = scan?.fingerprint;
+    if (scan?.verdict !== 'clean' || scan.provider !== 'microsoft-defender' ||
+        !validDefenderVersion(scan.engineVersion) || !validDefenderVersion(scan.signatureVersion) ||
+        fingerprint?.scope !== 'file' || fingerprint.files !== 1 ||
+        !Number.isSafeInteger(fingerprint.bytes) || fingerprint.bytes < 0 || fingerprint.bytes > 100 * 1024 ** 3 ||
+        typeof fingerprint.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint.sha256)) {
+      throw new Error('ui.security.block.notChecked');
+    }
+    if (fingerprint.sha256 !== sha256) throw new Error('ui.security.block.changed');
+  };
+}
+
+// Approval is scoped to one exact operation. Restoring files never grants
+// permission to discard copies, even when both steps would now be possible.
+async function approveModRemoval(ctx: Omit<Ctx, 'reg'>, root: string, action: 'cleanup' | 'restore'): Promise<number> {
+  const key = 'ui.modRemovalReview.' + action + '.';
+  const fail = (reason: string) => {
+    const error = t(reason);
+    out(ctx, { error }, () => console.error(error));
+    return 1;
+  };
+  const approve = async (message: string, lines: string[] = [], mixed = false) => {
+    if (!ctx.json) {
+      console.log(message);
+      console.log(t(key + (mixed ? 'originalsScope' : 'scope')));
+      for (const line of lines) console.log('  ' + line);
+    }
+    if (ctx.flags.yes) return true;
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      fail(key + (mixed ? 'requireOriginals' : 'console'));
+      return false;
+    }
+    if (await confirmChoice(action, key + 'console', key + 'prompt')) return true;
+    fail(key + 'cancelled');
+    return false;
+  };
+  let reviewed = false;
+  // Never inspect an unvalidated game path. A switch takes precedence
+  // over removal, which can itself precede a suspended settings save.
+  const switchPending = async () => reviewed && (await writeBlock(root))?.code === 'switch';
+  try {
+    const { review, cleanup, restore } = await prepareModRemovalPreview(root);
+    const { preview } = review;
+    reviewed = !!preview;
+    if (await switchPending()) return reportBlock(ctx, pendingInfo('switch'));
+    if (review.status !== 'found') return fail(key + 'unavailable');
+    if (action === 'restore') {
+      if (!restore || preview?.action !== 'restore' || preview.canRestore !== true || !preview.files.length) {
+        return fail(key + 'unavailable');
+      }
+      const mixed = preview.includesOriginals === true;
+      if (!mixed && preview.files.some(file => file.replace || file.remove !== undefined ||
+          file.alreadyRestored || file.directories?.length)) return fail(key + 'unavailable');
+      if (!mixed && ctx.flags['include-originals']) return fail('cli.modTarget.recoveryUsage');
+      if (mixed && ctx.flags.yes && !ctx.flags['include-originals']) return fail(key + 'requireOriginals');
+      const lines = mixed ? modRestoreLines(preview.files) : preview.files.map(file => quoted(file.path));
+      if (!lines.length) return fail(key + 'unavailable');
+      const message = t(key + (mixed ? 'originalsMessage' : 'message'), { count: preview.files.length });
+      if (!await approve(message, lines, mixed)) return 1;
+      if (await switchPending()) return reportBlock(ctx, pendingInfo('switch'));
+      const scanSource = modRestoreScan();
+      const { restored } = mixed ? await restore(scanSource, { includeOriginals: true }) : await restore(scanSource);
+      out(ctx, { restored }, () => console.log(t(key + (mixed ? 'originalsDone' : 'done'), { restored })));
+      return 0;
+    }
+    if (!cleanup || (preview?.action !== 'keep' && preview?.action !== 'cleanup')) return fail(key + 'unavailable');
+    if (!await approve(t(key + preview.action, { copies: preview.copies, retained: preview.retained }))) return 1;
+    if (await switchPending()) return reportBlock(ctx, pendingInfo('switch'));
+    const { removed } = await cleanup();
+    out(ctx, { removed }, () => console.log(t(key + 'done', { removed })));
+    return 0;
+  } catch (error) {
+    if (await switchPending()) return reportBlock(ctx, pendingInfo('switch'));
+    const allowed = ['ui.mods.removalPending', 'ui.security.block.attention', 'ui.security.block.changed', 'ui.security.block.notChecked'];
+    return fail(error instanceof Error && allowed.includes(error.message) ? error.message : 'ui.mods.stale');
+  }
+}
+
+// An install may stop before the receipt exists. Do not infer ownership
+// from visible files, or require registry access to review a local journal.
+export async function cmdModInstallations(ctx: Omit<Ctx, 'reg'>): Promise<number> {
+  const { args, flags } = ctx;
+  const label = (key: string) => t('cli.modInstallations.' + key);
+  const fail = (error: string) => {
+    if (Object.hasOwn(flags, 'json')) console.log(quoted({ error }));
+    else console.error(error);
+    return 1;
+  };
+  const { action, revision, yes, 'game-closed': closed, ...readFlags } = flags;
+  const write = [action, revision, yes, closed].some(value => value !== undefined);
+  if (!write && validPipeFlags(flags) && flags.help && args.length === 1 && !flags.json && !flags.write) {
+    console.log(label('usage'));
+    return 0;
+  }
+  const target = args[1];
+  if (!validPipeFlags(readFlags) || flags.help || flags.write || args.length !== 2 || !target?.trim() ||
+      target.split(/[\\/]/).includes('..') ||
+      (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(target) && (/^[\\/]/.test(target) || target.includes(':')))) {
+    return fail(label('usage'));
+  }
+  // A standalone CLI does not own the launcher's game session. Require an
+  // explicit confirmation that it is closed, separately from the operation.
+  const approved = (action === 'close' || action === 'finish' || action === 'restore' || action === 'finalize') &&
+    yes === true && closed === true && typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision);
+  if (write && !approved) return fail(label('usage'));
+  const root = await localModRoot(target).catch(() => undefined);
+  if (!root || path.parse(root).root === root || root.split(/[\\/]/).includes('..')) return fail(t('cli.modProfiles.game'));
+  if (approved) {
+    try {
+      await resolveModInstallation(root, revision, action, action === 'restore' ? { scanSource: modRestoreScan() } : {});
+      out(ctx, { resolved: action }, () => console.log(bullet(label('done.' + action), 'ok')));
+      return 0;
+    } catch (error) {
+      const blocked = pendingFailure(error);
+      if (blocked) return reportBlock(ctx, blocked);
+      const allowed = ['ui.mods.stale', 'ui.mods.unsafe', 'ui.mods.busy', 'ui.mods.installPending', 'ui.mods.receiptUnsupported',
+        'ui.security.block.attention', 'ui.security.block.changed', 'ui.security.block.notChecked'];
+      return fail(error instanceof Error && allowed.includes(error.message) ? t(error.message) : label('unsafe'));
+    }
+  }
+  const review = await reviewModInstallations(root);
+  if (ctx.json) console.log(quoted(review));
+  else {
+    console.log(heading(label('title')));
+    console.log(bullet(label(review.status), review.status === 'unsafe' ? 'warn' : 'info'));
+    for (const item of review.items) {
+      const prefix = item.firstInstall ? label('firstInstall') + ' · ' : '';
+      console.log('  ' + prefix + quoted(item.name) + ' · ' + quoted(item.loaderId) + ' — ' + label('state.' + item.state));
+      console.log('    ' + label('target') + ' — ' + quoted(item.file));
+      console.log('    ' + label('receipt.' + item.receipt));
+      if (!item.firstInstall && item.backup) {
+        console.log('    ' + label(item.backupVerified ? 'backup' : 'unverifiedBackup') + ' — ' + quoted(item.backup));
+      }
+      if ((item.state === 'linked' || item.state === 'dll-linked') && item.temporary) {
+        console.log('    ' + label('temporary') + ' — ' + quoted(item.temporary));
+      }
+      if (!item.actions.length) console.log('    ' + label(item.waitingForPublication ? 'waitingForPublication' : 'hold'));
+      else {
+        for (const choice of item.actions) {
+          const copy = choice === 'finalize' && item.state === 'dll-linked' ? 'dllFinalize'
+            : choice === 'close' && item.state === 'vacant' ? 'vacantClose' : choice;
+          console.log('    --action ' + choice + ' · ' + label('action.' + copy));
+        }
+        console.log('    --revision ' + item.revision);
+      }
+    }
+    if (review.items.some(item => item.actions.length)) console.log(label('confirm'));
+  }
+  return review.status === 'unsafe' ? 1 : 0;
+}
+
+// Recovery copies may remain even when the original loader and receipts
+// are gone. Review just the selected directory without detecting a game.
+export async function cmdModRecovery(ctx: Omit<Ctx, 'reg'>): Promise<number> {
+  const { args, flags } = ctx;
+  const usage = t('cli.modTarget.recoveryUsage');
+  if (validPipeFlags(flags) && flags.help && args.length === 1 && !flags.json && !flags.write) {
+    console.log(usage);
+    return 0;
+  }
+  const target = args[1];
+  const { cleanup, restore, yes, 'include-originals': originals, ...readFlags } = flags;
+  const action = cleanup === true ? 'cleanup' : restore === true ? 'restore' : undefined;
+  if (!validPipeFlags(readFlags) || flags.help || flags.write || args.length !== 2 || !target?.trim() ||
+      (cleanup !== undefined && cleanup !== true) || (restore !== undefined && restore !== true) ||
+      (originals !== undefined && (originals !== true || restore !== true || yes !== true)) ||
+      (cleanup && restore) || (yes !== undefined && (yes !== true || !action)) || (action && ctx.json && !yes)) {
+    if (Object.hasOwn(flags, 'json')) console.log(JSON.stringify({ error: usage }));
+    else console.error(usage);
+    return 1;
+  }
+  // Let the core reject traversal and ambiguous Windows roots before
+  // path.resolve can erase '..' or silently supply a drive or directory.
+  const direct = path.isAbsolute(target) || target.split(/[\\/]/).includes('..') ||
+    (process.platform === 'win32' && target.includes(':'));
+  const root = direct ? target : await localModRoot(target).catch(() => undefined);
+  if (!root) {
+    const error = t('cli.modProfiles.game');
+    out(ctx, { error }, () => console.error(error));
+    return 1;
+  }
+  if (action) return approveModRemoval(ctx, root, action);
+  const review = await reviewModRemovalState(root);
+  out(ctx, review, () => {
+    const label = (key: string) => t('ui.modRemovalReview.' + key);
+    console.log(heading(label(review.progress ? 'progressTitle' : 'title')));
+    const status = review.progress ? 'progress.' + review.progress.phase : review.status;
+    console.log(bullet(label(status), review.status === 'incomplete' || review.progress?.phase === 'uncertain' ? 'warn' : 'info'));
+    const { preview } = review;
+    if (preview) {
+      console.log(bullet(label('preview.action.' + preview.action), preview.action === 'hold' ? 'warn' : 'info'));
+      if (preview.action === 'hold') {
+        console.log('  ' + label('preview.reason.' + preview.reason));
+      } else {
+        console.log('  ' + t('ui.modRemovalReview.preview.counts', { copies: preview.copies, retained: preview.retained }));
+        for (const line of modRestoreLines(preview.files)) console.log('  ' + line);
+        if (preview.action === 'restore' && preview.canRestore && preview.includesOriginals) {
+          console.log(label('restore.originalsScope'));
+          console.log(label('restore.requireOriginals'));
+        } else if (preview.action === 'restore') {
+          console.log(label(preview.canRestore ? 'restore.available' : 'restore.unavailable'));
+        }
+      }
+    }
+    for (const issue of review.issues) console.log(bullet(label('issue.' + issue), 'warn'));
+    for (const folder of review.folders) {
+      const details = folder.copies ? t('ui.modRemovalReview.count', { count: folder.copies })
+        : label(folder.issues.length ? 'partial' : 'empty');
+      console.log('  ' + quoted(folder.path) + ' — ' + details);
+      for (const issue of folder.issues) console.log('  ' + bullet(label('issue.' + issue), 'warn'));
+    }
+    if (review.status !== 'clear') console.log(label(review.progress ? 'progressNote' : 'disclaimer'));
+  });
+  return review.status === 'incomplete' ? 1 : 0;
+}
+
 export async function cmdMods(ctx: Ctx): Promise<number> {
   const [sub, target, ...rest] = ctx.args;
+  const toggle = sub === 'enable' || sub === 'disable';
+  const loaderId = toggle || sub === 'add' ? modWriteLoader(ctx, sub === 'add') : undefined;
+  if ((toggle || sub === 'add') && (!target?.trim() || rest.length !== 1 || !rest[0]?.trim())) {
+    throw new Error(t('cli.modTarget.invalid'));
+  }
   if (!sub || !target) {
-    console.error('usage: indiedeck mods <list|add|enable|disable> <game|path> [mod]');
+    console.error('usage: indiedeck mods <list|installations|recovery|add|enable|disable> <game|path> [mod]');
     return 2;
   }
-  const profile = await resolveGameArg(ctx.reg, target);
+  const profile = await freshProfile(ctx.reg, target).catch(() => undefined);
+  if (!profile) throw new Error(t('cli.modProfiles.game'));
 
   if (sub === 'list') {
     const mods = await listMods(ctx.reg, profile);
     const hosts = modHosts(ctx.reg, profile);
-    out(ctx, { mods, hosts: hosts.map((h) => ({ loader: h.loader.id, dir: h.dir })) }, () => {
+    const installations = await reviewModInstallations(profile.path);
+    out(ctx, { mods, hosts: hosts.map((h) => ({ loader: h.loader.id, dir: h.dir })), installations }, () => {
       console.log(heading(`${profile.name} - mods`));
+      if (installations.status !== 'clear') console.log(bullet(t('cli.modInstallations.list'), 'warn'));
       if (hosts.length === 0) {
         console.log(
           bullet(t('cli.msg.noModHost', undefined, 'No mod host for this game. Install a loader first (see `indiedeck plan`).'), 'warn'),
         );
         return;
       }
-      for (const h of hosts) console.log(c.dim(`  host: ${h.loader.name} -> ${h.dir}`));
+      for (const h of hosts) console.log(c.dim(`  ${h.loader.name} (--loader ${h.loader.id}) → ${h.dir}`));
       console.log();
       console.log(
         table(
@@ -497,36 +881,45 @@ export async function cmdMods(ctx: Ctx): Promise<number> {
     return 0;
   }
 
+  if ((toggle || sub === 'add') && !bool(ctx.flags, 'dry-run')) {
+    const blocked = await writeBlock(profile.path);
+    if (blocked) return reportBlock(ctx, blocked);
+  }
   if (sub === 'add') {
-    const source = rest[0];
-    if (!source) {
-      console.error('usage: indiedeck mods add <game|path> <file.zip|file.dll>');
-      return 2;
-    }
-    const loaderId = str(ctx.flags, 'loader');
-    const installOptions: Parameters<typeof installModFromFile>[3] = { dryRun: bool(ctx.flags, 'dry-run') };
-    if (loaderId) installOptions.loaderId = loaderId;
+    const source = rest[0]!;
+    const dryRun = bool(ctx.flags, 'dry-run');
+    const installOptions: Parameters<typeof installModFromFile>[3] = { dryRun, ...(loaderId ? { loaderId } : {}) };
     const name = str(ctx.flags, 'name');
     if (name) installOptions.name = name;
-    const result = await installModFromFile(ctx.reg, profile, source, installOptions);
+    const result = await installModFromFile(ctx.reg, profile, source, installOptions)
+      .catch((error: unknown) => modError(error, loaderId));
     out(ctx, result, () => {
-      console.log(
-        bullet(t('cli.msg.installedInto', { dir: result.host.dir, count: result.files.length }, 'Installed into {dir} ({count} files)'), 'ok'),
-      );
-      for (const f of result.files.slice(0, 12)) console.log(c.dim(`    ${f}`));
+      const target = { dir: result.host.dir, count: result.files.length, loader: result.host.loader.id };
+      const summary = dryRun ? t('cli.modTarget.addPreview', target) : t('cli.msg.installedInto', target);
+      console.log(bullet(summary, dryRun ? 'info' : 'ok'));
+      const overlaps = new Set(result.overwrites);
+      for (const f of result.files.filter(file => !overlaps.has(file)).slice(0, 12)) console.log(c.dim('    ' + quoted(f)));
+      if (overlaps.size) {
+        const key = dryRun ? 'cli.modTarget.willOverwrite' : 'cli.modTarget.overwritten';
+        console.log(bullet(t(key, { count: overlaps.size }), 'warn'));
+        for (const f of overlaps) console.log('    ' + quoted(f));
+      }
     });
     return 0;
   }
 
-  if (sub === 'enable' || sub === 'disable') {
-    const modId = rest[0];
-    if (!modId) {
-      console.error(`usage: indiedeck mods ${sub} <game|path> <mod>`);
-      return 2;
-    }
+  if (toggle) {
     const { setModEnabled } = await import('@indiedeck/core');
-    const result = await setModEnabled(ctx.reg, profile, modId, sub === 'enable', { dryRun: bool(ctx.flags, 'dry-run') });
-    out(ctx, result, () => console.log(bullet(`${sub}d ${result.mod} (${result.strategy})`, 'ok')));
+    const dryRun = bool(ctx.flags, 'dry-run');
+    const result = await setModEnabled(ctx.reg, profile, rest[0]!, sub === 'enable', {
+      dryRun, ...(loaderId ? { loaderId } : {}),
+    }).catch((error: unknown) => modError(error, loaderId));
+    out(ctx, result, () => {
+      const action = sub === 'enable' ? t('cli.modTarget.enable') : t('cli.modTarget.disable');
+      const label = dryRun ? t('cli.modTarget.preview', { action }) : action;
+      console.log(bullet(`${label}  ${result.mod} (${result.strategy})`, dryRun ? 'info' : 'ok'));
+      console.log(c.dim(`  ${result.from}${result.from === result.to ? '' : ' → ' + result.to}`));
+    });
     return 0;
   }
 
@@ -802,11 +1195,245 @@ function tierBadge(tier: string[]): string {
   return c.dim(tier.join(', '));
 }
 
+async function confirmChoice(choice: string, consoleKey: string, promptKey = 'cli.msg.recoveryConfirm'): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error(t(consoleKey));
+  const reader = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await new Promise<boolean>(resolve => {
+      reader.once('close', () => resolve(false));
+      reader.once('SIGINT', () => resolve(false));
+      reader.question(t(promptKey, { choice }), answer => resolve(answer === choice));
+    });
+  } finally { reader.close(); }
+}
+
+async function cmdConfigRecovery(ctx: Ctx): Promise<number> {
+  const flags = ctx.flags;
+  const choice = flags['resolve-recovery'];
+  const check = flags['check-recovery'];
+  const target = ctx.args[0];
+  // Validate everything before resolving a library entry or reading game files.
+  // Presence-only flags may not be assigned values or repeated via aliases.
+  const valid = Object.entries(flags).every(([key, value]) => {
+    if (key === 'resolve-recovery') return value === 'keep' || value === 'restore';
+    if (key === 'translator') return value === 'xunity-autotranslator';
+    if (key === 'locale') return typeof value === 'string' && value.length > 0;
+    return ['check-recovery', 'dry-run', 'json', 'color', 'no-color'].includes(key) && value === true;
+  });
+  if (!valid || !target || ctx.args.length !== 1 || (check === true && choice !== undefined) ||
+      (flags.color && flags['no-color'])) throw new Error(t('core.paths.invalid'));
+
+  const home = defaultDataDir();
+  const profile = await resolveGameArg(ctx.reg, target, { dataDir: home, deep: false });
+  const plan = await planXUnityRecovery(profile, home);
+  const { state, availability, choices, backup } = plan;
+  const blocked = plan.blockedBy && pendingInfo(plan.blockedBy);
+  out(ctx, { state, target: plan.target, backup, availability, choices, ...(blocked && { blockedBy: blocked.code, ...blocked }) }, () => {
+    console.log(heading(t('core.paths.recovery.check')));
+    const comparison = availability === 'ready' && state === 'different'
+      ? choices.includes('keep') ? 'completedWrite' : 'partialWrite'
+      : state;
+    console.log(t('core.paths.recovery.' + comparison));
+    if (plan.target) console.log(t('core.paths.recovery.target') + '  ' + plan.target);
+    if (backup) console.log(t('core.paths.recovery.backup') + '  ' + backup);
+    if (blocked) console.log(bullet(blocked.error, 'warn'));
+    else if (availability !== state) console.log(t('core.paths.recovery.' + availability));
+    for (const option of choices) console.log('  --resolve-recovery ' + option + '  ' + t('core.paths.recovery.' + option));
+    console.log(t('core.paths.recovery.scope'));
+    if ((choice === 'keep' || choice === 'restore') && choices.includes(choice)) {
+      console.log(t(choice === 'keep' ? 'core.paths.recovery.keepImpact' : 'core.paths.recovery.restoreImpact'));
+    }
+  });
+  if (check || ctx.json || flags.json || flags['dry-run']) return 0;
+  if (blocked || (choice !== 'keep' && choice !== 'restore') || availability !== 'ready' || !choices.includes(choice)) {
+    return 1;
+  }
+  if (!(await confirmChoice(choice, 'cli.msg.recoveryConsole'))) {
+    console.log(t('cli.msg.recoveryCancelled'));
+    return 1;
+  }
+
+  // Re-detect the reviewed folder itself. A library lookup can fall back to
+  // a stale cached profile, and a new plan would discard the original review.
+  const current = detectGame(ctx.reg, profile.path, { deep: false });
+  if (!current || current.path !== profile.path || current.engineId !== 'unity') throw new Error(t('core.paths.recovery.stale'));
+  const pending = await writeBlock(current.path);
+  if (pending && pending.code !== 'saving') return reportBlock(ctx, pending);
+  const result = await resolveXUnityRecovery(current, home, plan, choice);
+  console.log(t('core.paths.recovery.done'));
+  if (result.retained) console.log(t('core.paths.recovery.retained', { path: result.retained }));
+  return 0;
+}
+
+/** A host names a fixed layout, never an INI path supplied by the caller.
+ * The discovery-only branch doesn't open the INI. All saves require a new
+ * console confirmation, even if there were no validation warnings. */
+async function cmdConfigSelection(ctx: Ctx): Promise<number> {
+  const { flags, args, reg } = ctx;
+  const host = flags['select-host'];
+  const invalid = () => new Error(t('core.paths.selection.cliInvalid'));
+  const id = 'xunity-autotranslator';
+  const schema = reg.configSchemas.get(id);
+  const valid = Object.entries(flags).every(([key, value]) => {
+    if (key === 'select-host' || key === 'set') return true;
+    if (key === 'translator') return value === id;
+    if (key === 'locale') return typeof value === 'string' && value.length > 0;
+    return ['dry-run', 'json', 'color', 'no-color'].includes(key) && value === true;
+  });
+  if (!valid || args.length !== 1 || !args[0] || !schema || (flags.color && flags['no-color']) ||
+      typeof host !== 'string' || !xunityLayouts.some(item => item.variants.includes(host)) || host.endsWith('-il2cpp')) {
+    throw invalid();
+  }
+  const seen = new Set<string>();
+  const pairs = flags.set === undefined ? [] : Array.isArray(flags.set) ? flags.set : [flags.set];
+  const changes = pairs.map(pair => {
+    if (typeof pair !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(pair)) throw invalid();
+    const at = pair.indexOf('=');
+    const key = pair.slice(0, at);
+    if (at <= 0 || seen.has(key) || !schema.settings.some(item => item.id === key && isXUnityEditSetting(item))) throw invalid();
+    seen.add(key);
+    return { id: key, value: pair.slice(at + 1) };
+  });
+
+  const profile = await resolveGameArg(reg, args[0], { deep: changes.length > 0 });
+  if (changes.length && !ctx.json && !flags.json && !flags['dry-run']) {
+    const blocked = await writeBlock(profile.path);
+    if (blocked) return reportBlock(ctx, blocked);
+  }
+  // Collect the paths after the editor read. The dry run below rechecks
+  // that the editor snapshot still covers this set of files and receipts.
+  const config = changes.length ? await readGameConfig(reg, reg.configSchemas, profile, id, { selectedHost: host }) : undefined;
+  const review = await inspectXUnityPaths(profile);
+  const selected = xunityEditChoices(review).find(item => item.host === host);
+  if (!selected) throw new Error(t('core.paths.selection.cliUnavailable'));
+  const target = selected.path;
+  const preserved = review.candidates.filter(item => item.state === 'present' && item.path !== target).map(item => item.path);
+  const preview = { host, target, preserved, written: false };
+  // Game-controlled text must not be able to overwrite the prompt.
+  const safe = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�');
+  const showPaths = () => {
+    console.log(heading(t('core.paths.host.' + host) + '  ' + target));
+    console.log(c.dim(safe(profile.path)));
+    for (const file of preserved) console.log('  ' + t('core.paths.selection.cliPreserve') + '  ' + file);
+    console.log(t('core.paths.selection.cliScope'));
+  };
+  if (!config) {
+    out(ctx, preview, showPaths);
+    return 0;
+  }
+  if (config.location.path !== target || !config.location.exists) throw new Error(t('core.paths.stale'));
+  const plan = planConfigChanges(schema, config, changes, { fontBundles: profile.installedFontBundles });
+  if (plan.valid) await writeGameConfig(profile, config, plan, { dryRun: true });
+  const publicPlan = redactConfigPlan(plan);
+  out(ctx, { ...preview, plan: publicPlan }, () => {
+    showPaths();
+    for (const change of publicPlan.changes) {
+      console.log('  ' + change.id + '  ' + JSON.stringify(safe(change.from)) + ' → ' + JSON.stringify(safe(change.to)));
+    }
+    for (const issue of publicPlan.issues) {
+      console.log(bullet(safe(issue.message), issue.severity === 'error' ? 'err' : issue.severity === 'warn' ? 'warn' : 'info'));
+    }
+  });
+  if (!plan.valid) return 1;
+  if (ctx.json || flags.json || flags['dry-run'] || !plan.changes.length) return 0;
+  if (!(await confirmChoice(host, 'core.paths.selection.cliConsole'))) {
+    console.log(t('core.paths.selection.cliCancelled'));
+    return 1;
+  }
+  const current = detectGame(reg, profile.path, { deep: true });
+  if (!current || current.path !== profile.path || current.engineId !== 'unity') throw new Error(t('core.paths.stale'));
+  const pending = await writeBlock(current.path);
+  if (pending) return reportBlock(ctx, pending);
+  const result = await writeGameConfig(current, config, plan, { recoveryHome: defaultDataDir() });
+  if (result.recoveryPending) {
+    console.log(t('core.paths.interrupted'));
+    console.log(t('core.paths.recovery.check') + '  --check-recovery');
+    return 1;
+  }
+  console.log(t('cli.msg.configWritten', { count: result.changed }) + ' → ' + result.path);
+  if (result.backup) console.log(t('cli.msg.backedUp', { path: result.backup }));
+  return 0;
+}
+
+// A malformed preview must never become a write or a read with --reveal.
+// Never echo a malformed pair because it may contain a credential.
+function configEdits(ctx: Ctx) {
+  const { flags, args } = ctx;
+  if (!Object.hasOwn(flags, 'set')) return [];
+  const valid = Object.entries(flags).every(([key, value]) => {
+    if (key === 'set') return true;
+    if (key === 'locale' || key === 'translator') return typeof value === 'string' && value.trim() !== '';
+    return ['dry-run', 'yes', 'expert', 'reveal', 'providers', 'json', 'color', 'no-color', 'trace'].includes(key) && value === true;
+  });
+  if (!valid || args.length !== 1 || !args[0]?.trim() || (flags.color && flags['no-color'])) return;
+  const edits = [];
+  const seen = new Set<string>();
+  for (const pair of Array.isArray(flags.set) ? flags.set : [flags.set]) {
+    if (typeof pair !== 'string' || /[\r\n\0]/.test(pair)) return;
+    const at = pair.indexOf('=');
+    if (at < 1) return;
+    const id = pair.slice(0, at).trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    edits.push({ id, value: pair.slice(at + 1) });
+  }
+  return edits;
+}
+
+function invalidConfigEdit(ctx: Ctx) {
+  const error = t('cli.msg.configUsage');
+  out({ json: Object.hasOwn(ctx.flags, 'json') }, { error }, () => console.error(error));
+  return 2;
+}
+
 export async function cmdConfig(ctx: Ctx): Promise<number> {
+  if (Object.hasOwn(ctx.flags, 'select-host')) return cmdConfigSelection(ctx);
+  if (Object.hasOwn(ctx.flags, 'check-recovery') || Object.hasOwn(ctx.flags, 'resolve-recovery')) {
+    return cmdConfigRecovery(ctx);
+  }
+  const modes = ['paths', 'compare-paths'].filter(key => Object.hasOwn(ctx.flags, key));
+  const sets = modes.length ? [] : configEdits(ctx);
+  if (!sets) return invalidConfigEdit(ctx);
   const target = ctx.args[0];
   if (!target) {
-    console.error('usage: indiedeck config <game|path> [--set id=value ...] [--dry-run] [--expert] [--reveal] [--providers]');
+    console.error('usage: indiedeck config <game|path> [--paths | --compare-paths | --select-host <host> [--set id=value ...] | --check-recovery | --resolve-recovery <keep|restore> | --set id=value ...] [--dry-run] [--expert] [--reveal] [--providers]');
     return 2;
+  }
+
+  if (modes.length) {
+    if (modes.length !== 1 || ctx.flags[modes[0]!] !== true ||
+        ctx.args.length !== 1 || (ctx.flags.translator !== undefined &&
+        ctx.flags.translator !== 'xunity-autotranslator') || ['set', 'reveal', 'expert', 'providers'].some(key => Object.hasOwn(ctx.flags, key))) {
+      throw new Error(t('core.paths.invalid'));
+    }
+    const profile = await resolveGameArg(ctx.reg, target, { deep: false });
+    if (modes[0] === 'compare-paths') {
+      const report = await compareXUnityPaths(ctx.reg, profile);
+      out(ctx, report, () => {
+        console.log(heading(t('core.paths.compare')));
+        console.log(report.previousPath + ' → ' + report.expectedPath);
+        for (const item of report.changes) console.log('  ' + item.label + ' · ' + t('core.paths.' + item.difference));
+        if (!report.changes.length) console.log(t('core.paths.same'));
+        console.log(t('core.paths.compareScope'));
+      });
+      return 0;
+    }
+    const review = await inspectXUnityPaths(profile);
+    out(ctx, review, () => {
+      console.log(heading(t('core.paths.title')));
+      console.log(t('core.paths.' + review.status));
+      if (review.hosts.length) console.log(review.hosts.map(host => t('core.paths.host.' + host)).join(' · '));
+      if (review.nestedIPA) console.log(t('core.paths.nested'));
+      if (review.expectedPath) console.log(t('core.paths.expected', { path: review.expectedPath }));
+      for (const candidate of review.candidates) {
+        const label = t('core.paths.file.' + candidate.state);
+        console.log('  ' + label + '  ' + candidate.path + (candidate.legacy ? ' · ' + t('core.paths.old') : ''));
+      }
+      console.log(t('core.paths.scope'));
+      for (const choice of xunityEditChoices(review)) console.log('  --select-host ' + choice.host + '  ' + choice.path);
+      if (review.status === 'interrupted') console.log(t('core.paths.recovery.check') + '  --check-recovery');
+    });
+    return 0;
   }
 
   const profile = await resolveGameArg(ctx.reg, target, { deep: true });
@@ -818,8 +1445,17 @@ export async function cmdConfig(ctx: Ctx): Promise<number> {
 
   const schema = schemas.get(translatorId);
   if (!schema) {
+    if (sets.length) return invalidConfigEdit(ctx);
     console.error(c.red('error:') + ' no config schema for "' + translatorId + '".');
     return 1;
+  }
+  if (sets.some(({ id }) => !schema.settings.some(item => item.id === id) &&
+      !schema.providers.some(provider => provider.fields.some(field => id === 'provider:' + provider.id + ':' + field.key)))) {
+    return invalidConfigEdit(ctx);
+  }
+  if (translatorId === 'xunity-autotranslator' && sets.length && !bool(ctx.flags, 'dry-run') && !bool(ctx.flags, 'providers')) {
+    const blocked = await writeBlock(profile.path);
+    if (blocked) return reportBlock(ctx, blocked);
   }
 
   const config = await readGameConfig(ctx.reg, schemas, profile, translatorId, {
@@ -854,15 +1490,6 @@ export async function cmdConfig(ctx: Ctx): Promise<number> {
     });
     return 0;
   }
-
-  const rawSets = Array.isArray(ctx.flags['set']) ? ctx.flags['set'] : [ctx.flags['set']];
-  const sets = rawSets
-    .filter((v): v is string => typeof v === 'string')
-    .map((pair) => {
-      const at = pair.indexOf('=');
-      if (at < 0) throw new Error('--set expects id=value, got "' + pair + '"');
-      return { id: pair.slice(0, at).trim(), value: pair.slice(at + 1) };
-    });
 
   if (sets.length === 0) {
     out(ctx, config, () => {
@@ -937,7 +1564,7 @@ export async function cmdConfig(ctx: Ctx): Promise<number> {
 
   if (!ctx.json) {
     console.log(heading(dryRun ? t('cli.heading.plannedChanges', undefined, 'Planned changes') : t('cli.heading.changes', undefined, 'Changes')));
-    for (const change of plan.changes) {
+    for (const change of publicPlan.changes) {
       const from = change.from === '' ? c.dim('(empty)') : change.from;
       const to = change.to === '' ? '(empty)' : change.to;
       console.log('  ' + c.dim('[' + change.section + ']') + ' ' + change.key + ': ' + from + ' ' + c.dim('->') + ' ' + c.bold(to));
@@ -957,8 +1584,13 @@ export async function cmdConfig(ctx: Ctx): Promise<number> {
     return 1;
   }
 
-  const result = await writeGameConfig(profile, config, plan, { dryRun });
+  const result = await writeGameConfig(profile, config, plan, { dryRun, recoveryHome: defaultDataDir() });
   out(ctx, { plan: publicPlan, result }, () => {
+    if (result.recoveryPending) {
+      console.log(c.yellow(t('core.paths.interrupted')));
+      console.log(t('core.paths.recovery.check') + '  --check-recovery');
+      return;
+    }
     if (dryRun) {
       console.log(c.dim('\n  ' + t('cli.msg.dryRunUntouched', { path: config.location.path }, 'dry run - {path} was not touched')));
       return;
@@ -966,5 +1598,5 @@ export async function cmdConfig(ctx: Ctx): Promise<number> {
     console.log('\n  ' + c.green(t('cli.msg.configWritten', { count: result.changed }, '{count} setting(s) written')) + ' -> ' + result.path);
     if (result.backup) console.log(c.dim('  ' + t('cli.msg.backedUp', { path: result.backup }, 'original backed up to {path}')));
   });
-  return 0;
+  return result.recoveryPending ? 1 : 0;
 }

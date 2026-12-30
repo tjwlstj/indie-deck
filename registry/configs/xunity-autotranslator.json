@@ -33,6 +33,10 @@
   "configLocations": [
     { "variant": "bepinex", "path": "BepInEx/config/AutoTranslatorConfig.ini", "confidence": "verified" },
     { "variant": "bepinex-il2cpp", "path": "BepInEx/config/AutoTranslatorConfig.ini", "confidence": "verified" },
+    { "variant": "melonmod", "path": "AutoTranslator/Config.ini", "confidence": "verified" },
+    { "variant": "melonmod-il2cpp", "path": "AutoTranslator/Config.ini", "confidence": "verified" },
+    { "variant": "ipa", "path": "Plugins/AutoTranslatorConfig.ini", "confidence": "verified" },
+    { "variant": "unityinjector", "path": "UnityInjector/Config/AutoTranslatorPlugin.ini", "confidence": "community" },
     { "variant": "melonmod", "path": "UserData/AutoTranslatorConfig.ini", "confidence": "community" },
     { "variant": "melonmod-il2cpp", "path": "UserData/AutoTranslatorConfig.ini", "confidence": "community" },
     { "variant": "reipatcher", "path": "AutoTranslator/Config.ini", "confidence": "community" },

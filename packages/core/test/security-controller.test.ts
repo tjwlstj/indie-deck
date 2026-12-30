@@ -55,6 +55,28 @@ test('a before-use scan runs afresh on every call and is never reused as an exec
   assert.equal(item.controller.current().task?.sequence, 2);
 });
 
+test('cancelling a before-use owner interrupts only its own scan', async () => {
+  const item = fixture();
+  const previous = new AbortController();
+  await item.controller.scanBeforeUse('/fixture', undefined, undefined, previous.signal);
+  const owner = new AbortController();
+  let signal: AbortSignal | undefined;
+  item.scanner.scanTarget = async (_file, options) => {
+    signal = options?.signal;
+    await new Promise(resolve => signal!.addEventListener('abort', resolve, { once: true }));
+    return clean();
+  };
+  const pending = item.controller.scanBeforeUse('/current', undefined, undefined, owner.signal);
+  previous.abort();
+  assert.equal(signal?.aborted, false);
+  owner.abort();
+  assert.equal(signal?.aborted, true);
+  await assert.rejects(pending, /ui.security.block.notChecked/);
+  assert.equal(item.controller.current().task?.status, 'cancelled');
+  await assert.rejects(item.controller.scanBeforeUse('/revoked', undefined, undefined, owner.signal), /ui.security.block.notChecked/);
+  assert.equal(item.controller.current().task?.status, 'cancelled');
+});
+
 test('attention, unavailable results and provider exceptions block both file use and stage publication', async () => {
   for (const kind of ['attention', 'not-checked', 'throw'] as const) {
     const item = fixture();

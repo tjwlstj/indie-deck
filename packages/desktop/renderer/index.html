@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="style.css" />
     <link rel="stylesheet" href="status.css" />
     <link rel="stylesheet" href="deepl.css" />
+    <link rel="stylesheet" href="mod-profiles.css" />
+    <link rel="stylesheet" href="ocr.css" />
   </head>
   <body>
     <!--
@@ -147,6 +149,7 @@
             <option value="launcherUpdates" data-i18n="ui.update.title">Launcher updates</option>
             <option value="gamingSettings" data-i18n="ui.gaming.settingsTitle">Gaming mode and launcher integration</option>
             <option value="translationSettings" data-i18n="ui.settings.translationDefaults">Translation defaults</option>
+            <option value="localServiceSettings" data-i18n="ui.localService.title">Local translation service</option>
             <option value="deeplSettings" data-i18n="ui.deepl.title">DeepL API keys</option>
             <option value="librarySettings" data-i18n="ui.settings.library">Library</option>
             <option value="securitySettings" data-i18n="ui.security.title">Security</option>
@@ -212,6 +215,81 @@
             <button id="saveDefaults" class="primary" data-i18n="ui.settings.save">Save</button>
             <span id="defaultsSaved" class="save-state" role="status"></span>
           </div>
+        </section>
+
+        <section id="localServiceSettings" class="settings-section">
+          <h2 data-i18n="ui.localService.title">Local translation service</h2>
+          <div id="localServicePanel">
+            <p data-i18n="ui.localService.scope">Check the response of a service already running on this computer. No game will be connected.</p>
+            <div class="local-service-fields">
+              <label><span data-i18n="ui.localService.providerLabel">Service</span>
+                <select id="localServiceProvider">
+                  <option value="ollama">Ollama</option>
+                  <option value="llama.cpp">llama.cpp</option>
+                </select>
+              </label>
+              <label><span data-i18n="ui.localService.hostLabel">Local address</span>
+                <select id="localServiceHost">
+                  <option value="127.0.0.1">http://127.0.0.1</option>
+                  <option value="[::1]">http://[::1]</option>
+                  <option value="localhost">http://localhost</option>
+                </select>
+              </label>
+              <label><span data-i18n="ui.localService.portLabel">Port</span>
+                <input id="localServicePort" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,4}" value="11434"
+                       autocomplete="off" spellcheck="false" aria-describedby="localServiceStatus" />
+              </label>
+            </div>
+            <div id="localServicePlan" hidden>
+              <code dir="ltr"></code>
+              <p data-i18n="ui.localService.limits">One GET request with a 3-second timeout. No redirects, retries, text or credentials.</p>
+            </div>
+            <div class="settings-save">
+              <button id="localServicePreview" type="button" class="ghost" data-i18n="ui.localService.preview">Preview request</button>
+              <button id="localServiceCheck" type="button" class="primary" hidden disabled aria-describedby="localServicePlan" data-i18n="ui.localService.check">Check once</button>
+              <button id="localServiceCancel" type="button" class="ghost" hidden data-i18n="ui.localService.cancel">Cancel</button>
+            </div>
+            <p id="localServiceStatus" role="status" aria-live="polite" aria-atomic="true"></p>
+          </div>
+          <details id="managedServicePanel" hidden>
+            <summary>
+              <span data-i18n="ui.managedService.title">Launch a server from this PC</span>
+              <span id="managedServiceBadge" hidden></span>
+            </summary>
+            <p data-i18n="ui.managedService.scope">Only the server started in this launcher session can be stopped here. It may keep running when you quit.</p>
+            <div id="managedServiceOwned" hidden>
+              <strong></strong>
+              <code dir="ltr"></code>
+              <button type="button" id="managedServiceInspect" class="ghost" hidden disabled data-i18n="ui.managedService.inspect">Preview check</button>
+              <button type="button" id="managedServiceStop" class="ghost" hidden disabled data-i18n="ui.managedService.stop">Stop…</button>
+              <button type="button" id="managedServiceAbort" class="ghost" hidden data-i18n="ui.managedService.abort">Cancel startup</button>
+            </div>
+            <div id="managedServiceSetup">
+              <div class="local-service-fields">
+                <label><span data-i18n="ui.localService.providerLabel">Service</span>
+                  <select id="managedServiceProvider">
+                    <option value="ollama">Ollama</option>
+                    <option value="llama.cpp">llama.cpp</option>
+                  </select>
+                </label>
+                <label><span data-i18n="ui.localService.hostLabel">Local address</span>
+                  <input type="text" readonly value="http://127.0.0.1" dir="ltr" />
+                </label>
+                <label><span data-i18n="ui.localService.portLabel">Port</span>
+                  <input id="managedServicePort" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,4}" value="11434"
+                         autocomplete="off" spellcheck="false" aria-describedby="managedServiceStatus" />
+                </label>
+              </div>
+              <div id="managedServicePlan" hidden></div>
+              <div class="settings-save">
+                <button type="button" id="managedServicePreview" class="ghost" disabled data-i18n="ui.managedService.preview">Choose files and preview</button>
+                <button type="button" id="managedServiceStart" class="primary" aria-describedby="managedServicePlan" hidden disabled data-i18n="ui.managedService.start">Approve and start</button>
+                <button type="button" id="managedServiceCancel" class="ghost" hidden data-i18n="ui.managedService.cancel">Cancel</button>
+              </div>
+            </div>
+            <p id="managedServiceStatus" role="status" aria-live="polite" aria-atomic="true"></p>
+            <button id="managedServiceRefresh" type="button" class="ghost" hidden data-i18n="ui.managedService.refresh">Refresh status</button>
+          </details>
         </section>
 
         <section id="deeplSettings" class="settings-section">
@@ -292,7 +370,7 @@
     <dialog id="statusMessagesDialog" class="library-options-dialog" aria-labelledby="statusMessagesHeading" aria-describedby="statusMessagesHint">
       <div class="messages-head">
         <h2 id="statusMessagesHeading" data-i18n="ui.messages.heading">Recent messages</h2>
-        <button type="button" class="ghost" id="closeStatusMessages" data-i18n="ui.messages.close" autofocus>Close</button>
+        <button type="button" class="ghost" id="closeStatusMessages" data-i18n="ui.messages.close">Close</button>
       </div>
       <p id="statusMessagesHint" data-i18n="ui.messages.hint">The last 20 messages stay in this window until you close or reload it.</p>
       <div class="messages-controls">
@@ -311,7 +389,7 @@
       <h2 id="installationLogHeading" data-i18n="ui.operation.showLog">Installation log</h2>
       <p id="installationLogStatus" role="status"></p>
       <pre id="installationLogText" class="operation-log" tabindex="0" aria-labelledby="installationLogHeading"></pre>
-      <button id="closeInstallationLog" class="ghost" type="button" data-i18n="ui.operation.dismiss" autofocus>Close</button>
+      <button id="closeInstallationLog" class="ghost" type="button" data-i18n="ui.operation.dismiss">Close</button>
     </dialog>
     <script type="module" src="app.js"></script>
   </body>

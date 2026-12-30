@@ -8,8 +8,9 @@
  */
 
 import { renderAudit, renderFacts, renderFontRecommendation, renderHeader, renderMods, renderPlans } from './detail.js';
-import { renderConfigSection } from './config.js';
+import { renderConfigSection, renderPathReview, hasPathReview } from './config.js';
 import { renderMToolIntegration } from './mtool.js';
+import { renderOcrPanel } from './ocr.js';
 import { hasMToolIntegration } from '../mtool-model.js';
 import { renderComparisonHistory } from './maintenance.js';
 import { renderGameSecurity } from './security.js';
@@ -23,15 +24,18 @@ export const SECTIONS = [
   { id: 'gaming', render: renderGameGamingActions },
   { id: 'security', render: renderGameSecurity },
   { id: 'diagnostics', render: renderDiagnostics },
+  { id: 'xunity-paths', render: renderPathReview, when: hasPathReview },
   {
     id: 'config',
     render: renderConfigSection,
-    when: (ctx) => ctx.profile.installedTranslators.length > 0,
+    when: (ctx) => ctx.profile.installedTranslators.length > 0 && !ctx.configReadFailed &&
+      (!ctx.xunityPaths || ['matched', 'missing'].includes(ctx.xunityPaths.status)),
   },
   { id: 'audit', render: renderAudit, when: (ctx) => ctx.audit.issues.length > 0 },
   { id: 'comparison-history', render: renderComparisonHistory,
     when: (ctx) => Boolean(ctx.comparisonHistory?.record) || ctx.comparisonHistory?.state === 'unavailable' },
   { id: 'mtool', render: renderMToolIntegration, when: hasMToolIntegration },
+  { id: 'ocr', render: renderOcrPanel },
   { id: 'plans', render: renderPlans },
   { id: 'mods', render: renderMods },
 ];

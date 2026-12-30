@@ -203,6 +203,16 @@ test('missing configs and absent schemas have honest read-only report states', a
   assert.equal(absent.available, false); assert.equal(absent.reasonKey, 'ui.configComparison.reason.schemaUnavailable');
 });
 
+test('comparison refuses an INI shared via a hard link', async () => {
+  const root = game('shared', fixture);
+  const other = path.join(temporary, 'shared.ini');
+  fs.linkSync(path.join(root, 'BepInEx/config/AutoTranslatorConfig.ini'), other);
+  const report = await buildTranslationConfigComparison(registry, detectGame(registry, root)!, { version: '5.6.1', variantId: 'bepinex' });
+  assert.equal(report.available, false);
+  assert.equal(report.reasonKey, 'ui.configComparison.reason.readUnavailable');
+  assert.equal(fs.readFileSync(other, 'utf8'), fixture);
+});
+
 test('comparison refuses linked config ancestry without reading or changing the linked target', async (context) => {
   const root = game('linked'), outside = path.join(temporary, 'outside'); fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'AutoTranslatorConfig.ini'), fixture);
   try { fs.symlinkSync(outside, path.join(root, 'BepInEx/config'), process.platform === 'win32' ? 'junction' : 'dir'); }

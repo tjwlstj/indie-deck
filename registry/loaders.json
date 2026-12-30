@@ -141,7 +141,7 @@
         "entry": "dll-or-folder",
         "disable": "rename-suffix",
         "disabledSuffix": ".disabled",
-        "note": "BepInEx loads every .dll under plugins/, one level of subfolders included. Renaming the extension is the standard way to disable a plugin without deleting it."
+        "note": "BepInEx 5 scans plugins/ recursively for .dll files. IndieDeck disables loose files with the .disabled suffix and moves whole folders to BepInEx/plugins.disabled/ under their original names."
       }
     },
     {

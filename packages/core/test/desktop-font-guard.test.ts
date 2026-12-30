@@ -98,7 +98,7 @@ test('a previously installed BepInEx translator can add a font despite independe
   assert.equal(await block(profile, plan, config), undefined);
 });
 
-test('MelonLoader with retained BepInEx and shared IPA settings uses the installed Melon payload and config', async () => {
+test('MelonLoader cannot write retained BepInEx or shared IPA settings and can use a sole matching INI', async () => {
   const profile = game('fresh-melon');
   fs.unlinkSync(path.join(profile.path, PLUGIN)); // Prior cleanup leaves the BepInEx directory, Common, and INI.
   const root = profile.path;
@@ -116,10 +116,18 @@ test('MelonLoader with retained BepInEx and shared IPA settings uses the install
     entries: [{ path: melonPlugin, operation: 'create', sha256: sha256(dllWithVersion('5.6.1')) }] });
   const detected = detectGame(reg, root, { deep: true })!;
   assert.equal(detected.installedTranslators[0]?.variantId, 'melonmod');
-  const { plan, config } = await context(detected);
-  assert.equal(config.location.path, melonConfig);
-  assert.deepEqual(collectTranslatorEvidence(reg, detected)[0]!.healthIssues, []);
-  assert.equal(await block(detected, plan, config), undefined);
+  await assert.rejects(readGameConfig(reg, schemas, detected, 'xunity-autotranslator'), { code: 'CONFIG_UNSAFE' });
+  assert.equal(resolveFontPlan(reg, detected, { targetLanguage: 'ko' }), undefined);
+  assert.equal(fs.readFileSync(path.join(root, melonConfig), 'utf8'), ORIGINAL_CONFIG);
+  fs.unlinkSync(path.join(root, CONFIG));
+  await assert.rejects(readGameConfig(reg, schemas, detected, 'xunity-autotranslator'), { code: 'CONFIG_UNSAFE' });
+  fs.mkdirSync(path.join(root, 'AutoTranslator'));
+  fs.renameSync(path.join(root, melonConfig), path.join(root, MELON_CONFIG));
+  const active = detectGame(reg, root, { deep: true })!;
+  const { plan, config } = await context(active);
+  assert.equal(config.location.path, MELON_CONFIG);
+  assert.deepEqual(collectTranslatorEvidence(reg, active)[0]!.healthIssues, []);
+  assert.equal(await block(active, plan, config), undefined);
 });
 
 test('another component that owns the font destination, config, or config directory blocks font writes', async () => {
@@ -174,7 +182,7 @@ test('an atlas missed by detection still blocks an ordinary plan that would copy
 });
 
 const UNITY6_FONT = 'arialuni_sdf_u6000';
-const MELON_CONFIG = 'UserData/AutoTranslatorConfig.ini';
+const MELON_CONFIG = 'AutoTranslator/Config.ini';
 for (const { backend, hosts } of [
   { backend: 'mono', hosts: [['bepinex', CONFIG], ['melonmod', MELON_CONFIG]] },
   { backend: 'il2cpp', hosts: [['bepinex-il2cpp', CONFIG], ['melonmod-il2cpp', MELON_CONFIG]] },
@@ -338,9 +346,10 @@ test('version disagreement with an otherwise valid translator receipt blocks fon
 
 test('a second translator payload family blocks a standalone font plan', async () => {
   const profile = game('duplicate');
+  const { plan, config } = await context(profile);
   fs.mkdirSync(path.join(profile.path, 'Mods'), { recursive: true });
   fs.writeFileSync(path.join(profile.path, 'Mods/XUnity.AutoTranslator.Plugin.MelonMod.dll'), dllWithVersion('5.6.1'));
-  const { plan, config } = await context(profile);
+  await assert.rejects(readGameConfig(reg, schemas, profile, 'xunity-autotranslator'), { code: 'CONFIG_UNSAFE' });
   assert.ok(collectTranslatorEvidence(reg, profile)[0]!.healthIssues.includes('duplicate-variants'));
   assert.equal(await block(profile, plan, config), 'payload');
 });

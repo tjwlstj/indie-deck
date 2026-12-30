@@ -4,6 +4,7 @@ import { $, clear, el } from '../dom.js';
 import { currentLocale, t } from '../i18n.js';
 import { api, emit, mutationBlocked, state, visibleGames } from '../store.js';
 import { archiveRecordForGame, managedInstallationForGame } from '../archive-model.js';
+import { sameWriteHold } from '../maintenance-model.js';
 import { releaseThumbnails, thumbnailElement } from '../thumbnail.js';
 import { storeLinksForGame } from '../store-model.js';
 import { duplicateNameCounts, gameLibrarySettings, LIBRARY_PURCHASE_STORES, normaliseLibraryPreferences } from '../library-preferences.js';
@@ -17,7 +18,6 @@ function purchaseName(id) {
 }
 
 let preferencesStarted = false;
-let preferencesWrites = Promise.resolve();
 function loadPreferences() {
   if (preferencesStarted || state.libraryPreferencesLoaded) return;
   preferencesStarted = true;
@@ -28,18 +28,21 @@ function loadPreferences() {
     emit('library');
   });
 }
-function updatePreferences(change) {
-  if (!state.libraryPreferencesLoaded || state.libraryPreferencesError || mutationBlocked()) return Promise.resolve(false);
+async function updatePreferences(change) {
+  if (!state.libraryPreferencesLoaded || state.libraryPreferencesError || mutationBlocked()) return false;
   state.libraryPreferences = { ...state.libraryPreferences, ...change };
   const snapshot = structuredClone(state.libraryPreferences);
   emit('library');
-  const pending = preferencesWrites.then(async () => {
-    if (state.libraryPreferencesError) return false;
+  // Send every accepted snapshot immediately. Main owns the queue so a
+  // renderer reload cannot discard the last edit behind a slower save.
+  try {
     await api.libraryPreferences.save(snapshot);
     return true;
-  }).catch(() => { state.libraryPreferencesError = true; emit('library'); return false; });
-  preferencesWrites = pending.then(() => {});
-  return pending;
+  } catch {
+    state.libraryPreferencesError = true;
+    emit('library');
+    return false;
+  }
 }
 
 /** Explicit per-copy display labels. A product link never proves purchase or
@@ -195,6 +198,9 @@ function operationBadge(gameId) {
         ? t('ui.operation.removingShort', undefined, 'Removing…')
         : t('ui.operation.installingShort', undefined, 'Installing…'),
     );
+  }
+  if (sameWriteHold(operation.outcome, operation.outcome.postState?.detail)) {
+    return el('span', 'pill operation-badge warn', t('ui.operation.heldShort'));
   }
   if (operation.outcome.status === 'failed') {
     return el('span', 'pill operation-badge err', t('ui.operation.failedShort', undefined, 'Failed'));

@@ -1,15 +1,25 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import type { GameProfile, InstallReceipt, LoaderDef, ModLayout, Registry } from '../types.ts';
+import type { GameProfile, InstallReceipt, LoaderDef, ModLayout, ReceiptEntry, Registry } from '../types.ts';
 
-import { ensureDir, pathExists } from '../util/fsx.ts';
+import { ensureDir } from '../util/fsx.ts';
 import type { Logger } from '../util/log.ts';
 import { silentLogger } from '../util/log.ts';
 import { isNativeLoader } from '../registry/index.ts';
-import { BACKUP_DIR, isSafeReceiptComponentId, writeReceipt } from '../install/apply.ts';
-import { withTransaction } from '../install/transaction.ts';
-import { extractZip } from '../install/unzip.ts';
+import { BACKUP_DIR, isSafeReceiptComponentId, receiptStoragePath, writeReceipt } from '../install/apply.ts';
+import { updateModRegistry, withTransaction } from '../install/transaction.ts';
+import { modSourceHash, reviewModOutputs } from './install-review.ts';
+import { originalModHashes, bindModBackups } from '../install/mod-removal.ts';
+import { requireNewModOperation } from './mutation-guard.ts';
+import { claimModWrites, modWriteTargets } from './write-lease.ts';
+import { preparePayload, prepareReceipt } from './receipt-publication.ts';
+import { confirmFirstInstall } from './installations.ts';
+import {
+  assertInstallation, bindStagedDll, closeInstallation, intendedReceipt, requireFreeModTargets,
+  startInstallation, supportedInstall, type Installation,
+} from './install-record.ts';
+import { inspectModPath, modMove, readModBytes, requireVacant, selectMod, type ModToggleOptions } from './target.ts';
 
 export type { ModLayout };
 
@@ -30,6 +40,8 @@ export interface ModHost {
   layout: ModLayout;
   /** Resolved, root-relative mod directory. */
   dir: string;
+  /** Hosts that keep disabled folders separately but rename loose files. */
+  disabledFolderDir?: string;
   registryFile?: string;
 }
 
@@ -63,6 +75,9 @@ export function modHosts(reg: Registry, profile: GameProfile): ModHost[] {
     const primary = substitute(layout.dir, profile);
     const dir = layout.altDir && !existsRelSync(profile, primary) && existsRelSync(profile, layout.altDir) ? layout.altDir : primary;
     const host: ModHost = { loader, layout, dir };
+    // BepInEx 5 scans *.dll recursively. A renamed folder is still active
+    // anywhere below plugins/, regardless of its original name.
+    if (loader.id === 'bepinex5') host.disabledFolderDir = dir + '.disabled';
     const registryFile =
       dir === layout.altDir ? layout.altRegistryFile ?? layout.registryFile : layout.registryFile;
     if (registryFile) host.registryFile = substitute(registryFile, profile);
@@ -178,26 +193,66 @@ function formatFor(host: ModHost): RegistryFormat {
 /* ------------------------------------------------------------------- listing */
 
 export async function listMods(reg: Registry, profile: GameProfile): Promise<ModEntry[]> {
+  return inventory(reg, profile, false);
+}
+
+// A partial inventory is useful for display, but cannot prove that a
+// requested name is unique across all installed hosts.
+export async function inventory(reg: Registry, profile: GameProfile, strict: boolean,
+  review?: { registrations: Map<string, 'missing' | 'duplicate'> }): Promise<ModEntry[]> {
   const out: ModEntry[] = [];
+  let remaining = 8192;
+  async function namesIn(dir: string): Promise<string[]> {
+    try {
+      if (!await inspectModPath(profile.path, dir, true)) return [];
+      const names = await fsp.readdir(path.join(profile.path, dir));
+      if (review && (remaining -= names.length) < 0) throw new Error('ui.mods.limit');
+      return names;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'ui.mods.limit') throw error;
+      if (strict) throw new Error('ui.mods.unsafe');
+      return [];
+    }
+  }
+  async function entry(file: string) {
+    try {
+      const info = await fsp.lstat(file);
+      if (info.isSymbolicLink()) throw new Error('ui.mods.unsafe');
+      return info;
+    } catch {
+      if (strict) throw new Error('ui.mods.unsafe');
+    }
+  }
 
   for (const host of modHosts(reg, profile)) {
     const absDir = path.join(profile.path, host.dir);
-    let names: string[];
-    try {
-      names = await fsp.readdir(absDir);
-    } catch {
-      continue;
-    }
+    const names = await namesIn(host.dir);
 
     if (host.layout.disable === 'registry-flag' && host.registryFile) {
+      if (!names.length) continue;
       const registryPath = path.join(profile.path, host.registryFile);
-      const text = (await pathExists(registryPath)) ? await fsp.readFile(registryPath, 'utf8') : '';
-      const records = new Map(formatFor(host).parse(text).map((r) => [r.name, r.status]));
+      let text = '';
+      try {
+        if (await inspectModPath(profile.path, host.registryFile, false)) {
+          text = review ? (await readModBytes(profile.path, host.registryFile, 4 * 1024 ** 2)).toString('utf8')
+            : await fsp.readFile(registryPath, 'utf8');
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'ui.mods.limit') throw error;
+        if (strict) throw new Error('ui.mods.unsafe');
+        continue;
+      }
+      const records = new Map<string, boolean>();
+      const duplicates = new Set<string>();
+      for (const r of formatFor(host).parse(text)) {
+        if (records.has(r.name)) duplicates.add(r.name);
+        records.set(r.name, r.status);
+      }
       const wanted = EXT_BY_ENTRY[host.layout.entry];
 
       for (const name of names) {
         const full = path.join(absDir, name);
-        const stat = await fsp.stat(full).catch(() => undefined);
+        const stat = await entry(full);
         if (!stat) continue;
         // A folder-entry host (UE4SS) lists directories; a js-entry host
         // (RPG Maker) lists .js files.
@@ -205,6 +260,9 @@ export async function listMods(reg: Registry, profile: GameProfile): Promise<Mod
           continue;
         }
         const id = wanted.length > 0 ? name.replace(/\.[^.]+$/, '') : name;
+        if (review && (!records.has(id) || duplicates.has(id))) {
+          review.registrations.set(host.dir + '/' + name, duplicates.has(id) ? 'duplicate' : 'missing');
+        }
         out.push({
           id,
           name: id,
@@ -218,14 +276,28 @@ export async function listMods(reg: Registry, profile: GameProfile): Promise<Mod
       continue;
     }
 
+    const foldersOnly = host.layout.disable === 'move-to-disabled';
+    const disabledDir = foldersOnly ? host.layout.disabledDir ?? host.dir + '.disabled' : host.disabledFolderDir;
+    if (disabledDir) {
+      for (const name of await namesIn(disabledDir)) {
+        const stat = await entry(path.join(profile.path, disabledDir, name));
+        if (!stat?.isDirectory()) continue;
+        out.push({
+          id: name, name, file: disabledDir + '/' + name, enabled: false, isDirectory: true,
+          loaderId: host.loader.id, managedByIndieDeck: name.startsWith(host.layout.filePrefix ?? 'indiedeck_'),
+        });
+      }
+    }
+
     const exts = EXT_BY_ENTRY[host.layout.entry];
     const suffix = host.layout.disabledSuffix ?? '.disabled';
 
     for (const name of names) {
       const full = path.join(absDir, name);
-      const stat = await fsp.stat(full).catch(() => undefined);
+      const stat = await entry(full);
       if (!stat) continue;
-      const disabled = name.toLowerCase().endsWith(suffix);
+      if (foldersOnly && !stat.isDirectory()) continue;
+      const disabled = !(stat.isDirectory() && disabledDir) && name.toLowerCase().endsWith(suffix);
       const bare = disabled ? name.slice(0, -suffix.length) : name;
 
       if (stat.isDirectory()) {
@@ -268,62 +340,137 @@ export interface ToggleResult {
   strategy: ModLayout['disable'];
 }
 
+// A folder rename changes the visibility of every nested DLL. Reject links
+// before scanning and bind the result to the same bounded tree afterwards.
+async function inspectPluginFolder(root: string, folder: string) {
+  const entries: [string, string][] = [];
+  let remaining = 8192;
+  async function visit(dir: string, depth: number) {
+    if (depth > 16) throw new Error('ui.mods.limit');
+    const names = await fsp.readdir(path.join(root, dir), { withFileTypes: true });
+    if ((remaining -= names.length) < 0) throw new Error('ui.mods.limit');
+    for (const item of names.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      if (item.name.includes('\\') || (!item.isDirectory() && !item.isFile())) throw new Error('ui.mods.unsafe');
+      const file = dir + '/' + item.name;
+      const identity = await inspectModPath(root, file, item.isDirectory());
+      if (!identity) throw new Error('ui.mods.stale');
+      entries.push([file, identity]);
+      if (item.isDirectory()) await visit(file, depth + 1);
+    }
+  }
+  await visit(folder, 0);
+  return JSON.stringify(entries);
+}
+
 export async function setModEnabled(
   reg: Registry,
   profile: GameProfile,
   modId: string,
   enabled: boolean,
-  options: { dryRun?: boolean; logger?: Logger } = {},
+  options: ModToggleOptions = {},
 ): Promise<ToggleResult> {
   const log = options.logger ?? silentLogger;
-  const mods = await listMods(reg, profile);
-  const mod = mods.find((m) => m.id === modId || m.name === modId);
-  if (!mod) throw new Error(`No mod named "${modId}" in ${profile.name}.`);
-  if (mod.enabled === enabled) return { mod: mod.name, from: mod.file, to: mod.file, strategy: 'rename-suffix' };
-
+  if (!options.dryRun) await requireNewModOperation(profile.path);
+  const mod = selectMod(await inventory(reg, profile, true), modId, options);
   const host = modHosts(reg, profile).find((h) => h.loader.id === mod.loaderId);
-  if (!host) throw new Error(`Mod host for ${mod.loaderId} is no longer available.`);
+  if (!host) throw new Error('ui.mods.stale');
+  // A parked BepInEx 5 folder can be unique in the inventory while
+  // restoring it would still activate it under another detected loader.
+  const parked = mod.isDirectory && host.disabledFolderDir;
+  if (parked) selectModHost(reg, profile, mod.loaderId);
+  const strategy = parked ? 'move-to-disabled' : host.layout.disable;
+  const source = await inspectModPath(profile.path, mod.file, mod.isDirectory);
+  if (!source) throw new Error('ui.mods.stale');
+  if (mod.enabled === enabled) return { mod: mod.name, from: mod.file, to: mod.file, strategy };
+  const tree = parked ? await inspectPluginFolder(profile.path, mod.file) : undefined;
+  const change = async (active: string, write: (guard: () => Promise<void>) => Promise<void>) => {
+    if (enabled && options.beforeEnable) {
+      await requireNewModOperation(profile.path);
+      await options.beforeEnable(path.join(profile.path, mod.file));
+      await requireNewModOperation(profile.path);
+      const next = selectMod(await inventory(reg, profile, true), modId, options);
+      if (next.loaderId !== mod.loaderId || next.file !== mod.file || next.enabled !== mod.enabled) throw new Error('ui.mods.stale');
+    }
+    const lease = await claimModWrites(profile.path, modWriteTargets(host, [active]));
+    try {
+      const guard = async () => {
+        await requireNewModOperation(profile.path);
+        await requireFreeModTargets(profile.path, [active]);
+        lease.check();
+      };
+      await guard();
+      if (tree !== undefined && enabled && options.beforeEnable) {
+        selectModHost(reg, profile, mod.loaderId);
+        if (await inspectPluginFolder(profile.path, mod.file) !== tree) throw new Error('ui.mods.stale');
+      }
+      if (await inspectModPath(profile.path, mod.file, mod.isDirectory) !== source) throw new Error('ui.mods.stale');
+      await write(guard);
+    } finally { await lease.release(); }
+  };
 
   if (host.layout.disable === 'registry-flag' && host.registryFile) {
     const registryPath = path.join(profile.path, host.registryFile);
-    const text = await fsp.readFile(registryPath, 'utf8');
+    const initial = await inspectModPath(profile.path, host.registryFile, false);
+    if (!initial) throw new Error('ui.mods.stale');
+    const original = await fsp.readFile(registryPath);
+    const text = original.toString('utf8');
+    const records = formatFor(host).parse(text).filter(record => record.name === mod.id);
+    if (records.length > 1) throw new Error('ui.mods.ambiguous');
+    if (records[0]?.status !== mod.enabled) throw new Error('ui.mods.stale');
     const updated = formatFor(host).setStatus(text, mod.id, enabled);
-    if (updated === text) throw new Error(`${mod.id} is not registered in ${host.registryFile}.`);
-    if (!options.dryRun) {
-      // Only the first toggle snapshots the file: overwriting the backup each
-      // time would lose the pristine original after one flip.
-      const backup = `${registryPath}.indiedeck.bak`;
-      if (!(await pathExists(backup))) await fsp.copyFile(registryPath, backup);
-      await fsp.writeFile(registryPath, updated, 'utf8');
-    }
+    if (updated === text) throw new Error('ui.mods.stale');
+    const backup = host.registryFile + '.indiedeck.bak';
+    await inspectModPath(profile.path, backup, false);
+    const registryFile = host.registryFile;
+    if (!options.dryRun) await change(mod.file, async guard => {
+      const checkReview = async () => {
+        if (await inspectModPath(profile.path, registryFile, false) !== initial) throw new Error('ui.mods.stale');
+      };
+      await checkReview();
+      // Preserve the first snapshot through subsequent registry edits.
+      if (!await inspectModPath(profile.path, backup, false)) {
+        await guard();
+        await fsp.copyFile(registryPath, path.join(profile.path, backup), fs.constants.COPYFILE_EXCL);
+      }
+      await updateModRegistry(registryPath, original, Buffer.from(updated), checkReview, guard);
+    });
     log.info(`${enabled ? 'Enabled' : 'Disabled'} ${mod.id} in ${host.registryFile}`);
     return { mod: mod.name, from: host.registryFile, to: host.registryFile, strategy: 'registry-flag' };
   }
 
-  if (host.layout.disable === 'move-to-disabled') {
-    const disabledDir = host.layout.disabledDir ?? `${host.dir}.disabled`;
-    const from = enabled ? path.join(profile.path, disabledDir, mod.name) : path.join(profile.path, mod.file);
-    const to = enabled ? path.join(profile.path, host.dir, mod.name) : path.join(profile.path, disabledDir, mod.name);
-    if (!options.dryRun) {
-      await ensureDir(path.dirname(to));
-      await fsp.rename(from, to);
-    }
-    return { mod: mod.name, from: path.relative(profile.path, from), to: path.relative(profile.path, to), strategy: 'move-to-disabled' };
-  }
-
-  const suffix = host.layout.disabledSuffix ?? '.disabled';
-  const from = path.join(profile.path, mod.file);
-  const to = enabled ? from.slice(0, -suffix.length) : `${from}${suffix}`;
-  if (!options.dryRun) await fsp.rename(from, to);
+  const { dir, to } = modMove(host, mod, enabled);
+  if (options.dryRun) await requireFreeModTargets(profile.path, [enabled ? to : mod.file]);
+  await requireVacant(profile.path, to, mod.isDirectory);
+  if (!options.dryRun) await change(enabled ? to : mod.file, async guard => {
+    if (strategy === 'move-to-disabled') await ensureDir(path.join(profile.path, dir));
+    await guard();
+    await requireVacant(profile.path, to, mod.isDirectory);
+    if (await inspectModPath(profile.path, mod.file, mod.isDirectory) !== source) throw new Error('ui.mods.stale');
+    await fsp.rename(path.join(profile.path, mod.file), path.join(profile.path, to));
+  });
   log.info(`${enabled ? 'Enabled' : 'Disabled'} ${mod.name}`);
-  return { mod: mod.name, from: mod.file, to: path.relative(profile.path, to), strategy: 'rename-suffix' };
+  return { mod: mod.name, from: mod.file, to: path.normalize(to), strategy };
 }
 
 /* ------------------------------------------------------------------ install */
 
+/** A bare loader ID is sufficient only if it resolves to one distinct
+ * installation folder in the freshly detected game. */
+export function selectModHost(reg: Registry, profile: GameProfile, loaderId?: string): ModHost {
+  const hosts = modHosts(reg, profile);
+  const selected = loaderId === undefined ? hosts : hosts.filter(h => h.loader.id === loaderId);
+  if (selected.length !== 1) throw new Error('ui.mods.chooseHost');
+  const host = selected[0]!;
+  const key = (dir: string) => path.resolve(profile.path, dir).normalize('NFC').toLowerCase();
+  if (hosts.some(h => h !== host && key(h.dir) === key(host.dir))) throw new Error('ui.mods.sharedHost');
+  return host;
+}
+
 export interface InstallModOptions {
   /** Bind UI antivirus inspection to the exact bytes used by the transaction. */
   expectedSha256?: string;
+  /** Desktop approval for existing, unclaimed payloads. Not called during dry runs. */
+  confirmOverwrites?: (files: readonly string[]) => Promise<boolean>;
   loaderId?: string;
   dryRun?: boolean;
   logger?: Logger;
@@ -341,37 +488,91 @@ export async function installModFromFile(
   profile: GameProfile,
   sourcePath: string,
   options: InstallModOptions = {},
-): Promise<{ receipt?: InstallReceipt; files: string[]; host: ModHost }> {
+): Promise<{ receipt?: InstallReceipt; files: string[]; host: ModHost; overwrites: string[] }> {
   const log = options.logger ?? silentLogger;
-  const hosts = modHosts(reg, profile);
-  const host = options.loaderId ? hosts.find((h) => h.loader.id === options.loaderId) : hosts[0];
-  if (!host) {
-    throw new Error(
-      `No mod host available for ${profile.name}. Install a loader first (${(reg.engines.find((e) => e.id === profile.engineId)?.loaders ?? []).join(', ') || 'none registered for this engine'}).`,
-    );
-  }
+  let lease: Awaited<ReturnType<typeof claimModWrites>> | undefined;
+  let installation: Installation | undefined;
+  const guard = async () => {
+    await requireNewModOperation(profile.path);
+    if (installation) await assertInstallation(installation);
+    lease?.check();
+  };
+  if (!options.dryRun) await guard();
+  const host = selectModHost(reg, profile, options.loaderId);
 
-  const destDir = path.join(profile.path, host.dir);
   const name = options.name ?? path.basename(sourcePath).replace(/\.(zip|dll|js|rpy)$/i, '');
   if (!isSafeReceiptComponentId(name)) {
     throw new Error(`Mod name cannot be used as a safe receipt filename: ${JSON.stringify(name)}.`);
   }
   const isZip = sourcePath.toLowerCase().endsWith('.zip');
+  // A receipt name belongs to the whole game, even when another loader
+  // uses a different directory. Reject an existing record before staging.
+  const identity = { kind: 'mod' as const, componentId: name };
+  const receiptFile = path.relative(profile.path, receiptStoragePath(profile.path, identity));
+  await requireFreeModTargets(profile.path, [receiptFile]);
+  if (await inspectModPath(profile.path, receiptFile, false)) throw new Error('ui.mods.record');
+  const expectedSha256 = await modSourceHash(sourcePath, options.expectedSha256);
+  let overwrites: string[] = [];
+  let originals = new Map<string, string>();
+  const confirm = options.dryRun ? undefined : options.confirmOverwrites;
+  const review = async (files: readonly string[]) => {
+    const targets = modWriteTargets(host, files, receiptFile);
+    await requireFreeModTargets(profile.path, targets);
+    overwrites = await reviewModOutputs(profile, host, files, sourcePath, expectedSha256,
+      confirm && (async targets => {
+        await guard();
+        const approved = await confirm(targets);
+        await guard();
+        return approved;
+      }), options.dryRun ? undefined : async () => {
+        lease = await claimModWrites(profile.path, targets);
+        await guard();
+        await requireFreeModTargets(profile.path, targets);
+        if (await inspectModPath(profile.path, receiptFile, false)) throw new Error('ui.mods.record');
+      });
+    if (!options.dryRun) {
+      originals = await originalModHashes(profile.path, overwrites);
+      await guard();
+    }
+  };
 
-  // Everything below runs in one transaction: a mod archive that lands on a
-  // file the game (or another mod) owns backs that file up first, and any
-  // failure puts the folder back exactly as it was.
-  const { result, entries } = await withTransaction(
+  // The review runs before the first journal entry. After approval the
+  // payload, any registry edit and the receipt share a rollback journal.
+  const { result } = await withTransaction(
     {
       root: profile.path,
       backupDir: BACKUP_DIR,
+      verifyBackups: true,
+      ...(!options.dryRun && { beforeMutation: guard }),
       logger: log,
       ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
     },
     async (tx) => {
+      const loose = host.dir + '/' + path.basename(sourcePath);
+      const installLoose = async (): Promise<ReceiptEntry> => {
+        await review([loose]);
+        const original = originals.get(loose);
+        const recoverable = supportedInstall(host.loader.id);
+        if (!options.dryRun && /\.dll$/i.test(loose)) {
+          if (original) {
+            return tx.replaceModDll(sourcePath, loose, expectedSha256, original, recoverable ? async entry => {
+              const active = await startInstallation(profile.path, name, host.loader.id, entry);
+              installation = active;
+              return temporary => bindStagedDll(active, temporary, 'staged');
+            } : undefined);
+          }
+          if (recoverable && !overwrites.length) {
+            return tx.addModDll(sourcePath, loose, expectedSha256, async (entry, bytes) => {
+              installation = await startInstallation(profile.path, name, host.loader.id, entry);
+              return preparePayload(installation, bytes, guard);
+            });
+          }
+        }
+        return tx.copyIn(sourcePath, loose, expectedSha256, !overwrites.length);
+      };
       const written = isZip
-        ? await tx.extract(sourcePath, host.dir, { expectedSha256: options.expectedSha256 })
-        : [await tx.copyIn(sourcePath, `${host.dir}/${path.basename(sourcePath)}`, options.expectedSha256)];
+        ? await tx.extract(sourcePath, host.dir, { expectedSha256 }, review)
+        : [await installLoose()];
 
       // RPG Maker plugins only take effect once registered in plugins.js. That
       // file belongs to the game, so it is patched - never replaced wholesale -
@@ -404,17 +605,38 @@ export async function installModFromFile(
         }
       }
 
-      return written.map((entry) => entry.path);
+      const files = written.map((entry) => entry.path);
+      if (options.dryRun) return { files, host, overwrites };
+      // Use the journal snapshot before the receipt itself is added. An
+      // exclusive creation failure must roll back the payload and registry.
+      try {
+        const entries = tx.entries;
+        await guard();
+        await bindModBackups(profile.path, entries, originals);
+        await guard();
+        const receipt = installation ? intendedReceipt(installation) : await writeReceipt(profile.path, {
+          ...identity, version: 'local', entries,
+        }, tx);
+        if (installation) await tx.publishModFile(await prepareReceipt(installation, guard));
+        await guard();
+        await tx.verifyModInstallation().catch(() => { throw new Error('ui.mods.stale'); });
+        await guard();
+        if (installation?.marker.version === 2) await confirmFirstInstall(installation);
+        return { files, host, receipt, overwrites };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('ui.mods.record');
+        throw error;
+      }
     },
-  );
+  ).then(async committed => {
+    if (installation) await closeInstallation(installation).catch(() => { throw new Error('ui.mods.installPending'); });
+    return committed;
+  }, async error => {
+    if (installation && error?.rollbackResult?.status === 'complete') {
+      await closeInstallation(installation).catch(() => { /* A changed marker must stay available for review. */ });
+    }
+    throw error;
+  }).finally(() => lease?.release());
 
-  if (options.dryRun) return { files: result, host };
-
-  const receipt = await writeReceipt(profile.path, {
-    kind: 'mod',
-    componentId: name,
-    version: 'local',
-    entries,
-  });
-  return { receipt, files: result, host };
+  return result;
 }

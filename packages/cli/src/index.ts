@@ -6,10 +6,12 @@ import { loadConfig, loadRegistry, setLocale, t } from '@indiedeck/core';
 import { setColorEnabled } from './ansi.ts';
 import { COMMANDS, commandMap, groupLabel, type CommandGroup } from './registry.ts';
 import { c, pad, width } from './ui.ts';
-import type { Flags } from './commands.ts';
+import { cmdModInstallations, cmdModRecovery, type Flags } from './commands.ts';
+import { pendingFailure } from './pending.ts';
 
 const require = createRequire(import.meta.url);
 const { version: VERSION } = require('../package.json') as { version: string };
+const privateCommands = ['local-service', 'memory', 'service-launch', 'ocr-launch', 'mod-profiles'];
 
 /**
  * Help is rendered from the command table, not hand-aligned - which is what
@@ -69,9 +71,16 @@ function wrap(text: string, indent: string, limit = 62): string {
 }
 
 export function parseArgs(argv: string[]): { command: string; args: string[]; flags: Flags } {
-  const flags: Flags = {};
+  const flags: Flags = Object.create(null);
   const args: string[] = [];
   let command = '';
+  // Preserve duplicates (including short aliases) for strict mode validation.
+  const addFlag = (key: string, value: string | boolean) => {
+    const existing = flags[key];
+    if (existing === undefined) flags[key] = value;
+    else if (Array.isArray(existing)) existing.push(value);
+    else flags[key] = [existing, value];
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
@@ -81,6 +90,20 @@ export function parseArgs(argv: string[]): { command: string; args: string[]; fl
       let value: string | boolean;
       if (inlineValue !== undefined) {
         value = inlineValue;
+      } else if (['json', 'no-color', 'color', 'dry-run', 'check-recovery'].includes(key) ||
+          (command === 'mods' && args[0] === 'installations' && ['yes', 'game-closed', 'help'].includes(key)) ||
+          (command === 'local-service' && ['check', 'help', 'version'].includes(key)) ||
+          (command === 'mod-profiles' && key === 'switch') ||
+          ((command === 'memory' || command === 'mod-profiles') && ['write', 'help', 'version'].includes(key)) ||
+          ((command === 'service-launch' || command === 'ocr-launch') && ['help', 'version'].includes(key)) ||
+          // A mistyped leading option must not swallow the command and
+          // turn the next argument (potentially a private URL) into its name.
+          // Preserve e.g. --name local-service mods add ...
+          (!command && privateCommands.includes(argv[i + 1] ?? '') &&
+            !(['name', 'engine', 'backend', 'loader', 'translator', 'variant', 'endpoint', 'from', 'lang'].includes(key) &&
+              commandMap().has(argv[i + 2] ?? ''))) ||
+          (command === 'config' && ['paths', 'compare-paths'].includes(key))) {
+        value = true;
       } else {
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('-')) {
@@ -90,27 +113,29 @@ export function parseArgs(argv: string[]): { command: string; args: string[]; fl
           value = true;
         }
       }
-      // Repeating a flag accumulates rather than overwrites, so
-      // `--set a=1 --set b=2` keeps both.
-      const existing = flags[key];
-      if (existing === undefined) flags[key] = value;
-      else if (Array.isArray(existing)) existing.push(value);
-      else flags[key] = [existing, value];
+      addFlag(key, value);
       continue;
     }
     if (token.startsWith('-') && token.length > 1) {
       const short: Record<string, string> = { h: 'help', v: 'version', j: 'json' };
-      for (const ch of token.slice(1)) flags[short[ch] ?? ch] = true;
+      for (const ch of token.slice(1)) addFlag(short[ch] ?? ch, true);
       continue;
     }
-    if (!command) command = token;
-    else args.push(token);
+    if (!command) {
+      command = token;
+      // Only --version <value> after install can select a package. Never
+      // turn a leading launcher version request into a game modification.
+      if (command === 'install' && typeof flags.version === 'string') flags.version = true;
+    } else args.push(token);
   }
   return { command, args, flags };
 }
 
 export async function main(argv: string[]): Promise<number> {
   const { command, args, flags } = parseArgs(argv);
+  const modRecovery = command === 'mods' && args[0] === 'recovery';
+  const modInstallations = command === 'mods' && args[0] === 'installations';
+  const privateCommand = modRecovery || modInstallations || privateCommands.includes(command);
 
   if (flags['no-color'] === true || flags['json'] === true) setColorEnabled(false);
   else if (flags['color'] === true) setColorEnabled(true);
@@ -118,16 +143,27 @@ export async function main(argv: string[]): Promise<number> {
   // Language: --locale wins, then the saved preference, then the environment.
   const localeFlag = typeof flags['locale'] === 'string' ? (flags['locale'] as string) : undefined;
   try {
-    setLocale(localeFlag ?? (await loadConfig()).locale);
+    // Standalone offline commands do not need the launcher settings.
+    setLocale(localeFlag ?? (modRecovery || modInstallations || commandMap().get(command)?.standalone ? undefined : (await loadConfig()).locale));
   } catch {
     setLocale(localeFlag);
   }
 
-  if (flags['version']) {
+  const selection = Object.hasOwn(flags, 'select-host');
+  const strictConfig = selection || Object.hasOwn(flags, 'check-recovery') || Object.hasOwn(flags, 'resolve-recovery');
+  const jsonError = flags.json === true || (strictConfig && Array.isArray(flags.json) && flags.json.includes(true));
+  if (!privateCommand && strictConfig && (command !== 'config' || flags['help'] !== undefined || flags['version'] !== undefined)) {
+    const error = t(selection ? 'core.paths.selection.cliInvalid' : 'core.paths.invalid');
+    if (jsonError) console.log(JSON.stringify({ error }));
+    else console.error(error);
+    return 1;
+  }
+  const launcherVersion = command === 'install' ? flags.version === true : flags.version;
+  if (launcherVersion && (!privateCommand || (!args.length && Object.keys(flags).length === 1 && flags.version === true))) {
     console.log(VERSION);
     return 0;
   }
-  if (!command || flags['help'] || command === 'help') {
+  if (!command || (flags['help'] && !privateCommand) || command === 'help') {
     console.log(renderHelp());
     return command && command !== 'help' ? 1 : 0;
   }
@@ -138,21 +174,34 @@ export async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  let reg;
   try {
-    reg = loadRegistry();
+    const context = { args, flags, json: flags['json'] === true };
+    if (modRecovery) return await cmdModRecovery(context);
+    if (modInstallations) return await cmdModInstallations(context);
+    if (found.standalone) return await found.run(context);
+    let reg;
+    try {
+      reg = loadRegistry();
+    } catch (err) {
+      console.error(c.red((err as Error).message));
+      return 3;
+    }
+    return await found.run({ ...context, reg });
   } catch (err) {
-    console.error(c.red((err as Error).message));
-    return 3;
-  }
-
-  try {
-    return await found.run({ reg, args, flags, json: flags['json'] === true });
-  } catch (err) {
-    const message = (err as Error).message;
-    if (flags['json'] === true) console.log(JSON.stringify({ error: message }, null, 2));
-    else console.error(`${c.red('error:')} ${message}`);
-    if (flags['trace']) console.error(err);
+    // A save, switch or removal can also start after CLI preflight.
+    const blocked = ['install', 'config', 'mods'].includes(command) ? pendingFailure(err) : undefined;
+    const message = blocked ? blocked.error :
+      modInstallations ? t('cli.modInstallations.unsafe') :
+      modRecovery ? t('ui.modRemovalReview.issue.unreadable') :
+      command === 'mod-profiles' ? t('cli.modProfiles.storage') :
+      command === 'memory' ? t('cli.translationMemory.storage') :
+      command === 'service-launch' ? t('cli.serviceLaunch.failed') :
+      command === 'ocr-launch' ? t('cli.ocr.failed') :
+      command === 'local-service' ? t('cli.localService.failed') : (err as Error).message;
+    if (jsonError) {
+      console.log(JSON.stringify(blocked ?? { error: message }, null, 2));
+    } else console.error(`${c.red('error:')} ${message}`);
+    if (flags['trace'] && !blocked && !strictConfig && !privateCommand) console.error(err);
     return 1;
   }
 }

@@ -4,8 +4,12 @@ import { constants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { InstallReceipt, PlanStep, ReceiptEntry, TranslatorPlan } from '../types.ts';
+import { canApplyXUnityFont, inspectXUnityPaths, xunityIdentity, xunityLayouts } from '../config/xunity-paths.ts';
 import { ensureDir, pathExists } from '../util/fsx.ts';
 import { applyIni } from '../util/ini.ts';
+import { t } from '../i18n/index.ts';
+import { requireNoModSwitch } from '../mods/switch-guard.ts';
+import { pendingGameOperation, pendingOperationKey, requireNoPendingSave } from './pending-operation.ts';
 import type { Logger } from '../util/log.ts';
 import { silentLogger } from '../util/log.ts';
 import {
@@ -18,6 +22,7 @@ import {
 } from './download.ts';
 import { extract7z, findExtractedEntry } from './sevenzip.ts';
 import { FileTransaction, restoreVerifiedPreimage, type RollbackFailure } from './transaction.ts';
+import { removeRecordedMods } from './mod-removal.ts';
 
 export const RECEIPT_DIR = '.indiedeck/receipts';
 export const BACKUP_DIR = '.indiedeck/backups';
@@ -117,14 +122,18 @@ function resolveDest(gameRoot: string, dest: string | undefined, toolsDir: strin
  *
  * Nothing in the game folder is written without first recording whether it
  * displaced an existing file. Pre-commit failures attempt journal rollback and
- * report any gaps. Standalone font installs publish their receipt within the
- * transaction. Other plans report a post-commit receipt failure as unmanaged. Downloads are
- * cached and content-hashed; third-party executables require `allowRun`.
+ * report any gaps. XUnity publishes loader, translator and font receipts in
+ * the same transaction. Other plans report a post-commit receipt failure as
+ * unmanaged. Downloads are cached and content-hashed. Executables require allowRun.
  */
 export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}): Promise<ApplyResult> {
-  if (plan.purpose === 'font' && (!plan.fontBundle || plan.loader || plan.steps.some((step) =>
+  const xunity = plan.translatorId === 'xunity-autotranslator';
+  const configs = plan.steps.filter(step => step.action === 'config');
+  const configDest = configs[0]?.dest;
+  if (plan.purpose === 'font' && (!xunity || !plan.fontBundle || plan.loader || !configDest || plan.steps.some((step) =>
     step.action === 'extract' || step.action === 'run' || step.action === 'backup' ||
     (step.action === 'copy' && step.dest !== plan.fontBundle!.file)) ||
+    plan.config['Behaviour']?.['FallbackFontTextMeshPro'] !== plan.fontBundle.file ||
     Object.keys(plan.config).some((section) => section !== 'Behaviour') ||
     Object.keys(plan.config['Behaviour'] ?? {}).some((key) => key !== 'FallbackFontTextMeshPro'))) {
     throw new Error('A font-only plan may write only its selected bundle and TMP fallback configuration.');
@@ -132,7 +141,10 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
   const log = options.logger ?? silentLogger;
   const gameRoot = plan.gamePath;
   const preserved = plan.preservedFontFile;
-  const configDest = plan.steps.find(step => step.action === 'config')?.dest;
+  const official = xunityLayouts.find(item => item.variants.includes(plan.variantId))?.config;
+  if (xunity && configs.length && (configs.length !== 1 || !official || configDest !== official)) {
+    throw new Error(t('core.paths.wrongLoader'));
+  }
   if (preserved && (plan.translatorId !== 'xunity-autotranslator' || plan.purpose === 'font' ||
       plan.fontBundle || plan.steps.some(step => step.action === 'copy') || !configDest ||
       plan.config['Behaviour']?.['FallbackFontTextMeshPro'] !== undefined)) {
@@ -192,6 +204,8 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
   const tx = new FileTransaction({
     root: gameRoot,
     backupDir: BACKUP_DIR,
+    verifyBackups: true,
+    beforeMutation: guardInstall,
     ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
     logger: log,
   });
@@ -204,16 +218,6 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
   let currentStepIndex = 1;
   let currentPhase: ApplyProgressPhase = 'preflight';
   let failureEventEmitted = false;
-
-  emit({
-    phase: 'preflight',
-    status: 'completed',
-    stepIndex: 1,
-    stepCount,
-    description: preflightDescription,
-    descriptionKey: 'core.progress.preflight',
-    descriptionParams: { translator: plan.translatorName, version: plan.version },
-  });
 
   /**
    * Which receipt a written file belongs to is decided by the step itself, not
@@ -246,13 +250,55 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
     );
   };
 
+  async function guardInstall() {
+    if (options.dryRun) return;
+    // A plain file cannot contain a switch marker. Preserve the existing
+    // receipt failure report for installers that don't require this folder.
+    const meta = await fsp.lstat(path.join(gameRoot, '.indiedeck')).catch(err => {
+      if (err.code === 'ENOENT') return undefined;
+      throw err;
+    });
+    if (!meta || (!xunity && meta.isFile())) return;
+    const pending = await pendingGameOperation(gameRoot);
+    if (!pending) return;
+    // Preserve the existing public errors for config writes and generic installers.
+    const message = pending === 'saving' ? t('core.paths.interrupted')
+      : pending === 'switch' && !xunity ? 'ui.modProfiles.status.pending' : t(pendingOperationKey(pending));
+    throw Object.assign(new Error(message), { code: pending });
+  }
+
   try {
+    await guardInstall();
+    // Protect both current and historical INIs from *all* game archives,
+    // including the loader ZIP. Only the config step can create defaults.
+    const inspect = () => inspectXUnityPaths({ path: gameRoot, engineId: 'unity' });
+    const before = xunity && !options.dryRun ? await inspect() : undefined;
+    const initialState = before?.candidates.find(item => item.path === configDest)?.state;
+    if (initialState === 'unsafe' || initialState === 'unreadable') {
+      throw new Error(t('core.paths.inaccessible'));
+    }
+    if (before && plan.purpose === 'font' && !canApplyXUnityFont(before, plan.variantId, configDest!)) {
+      throw new Error(t('core.paths.fontRequiresMatch'));
+    }
+    const protectedFiles = before?.candidates.map(item => item.path) ?? [];
+    if (preserved) protectedFiles.push(preserved);
+    emit({
+      phase: 'preflight',
+      status: 'completed',
+      stepIndex: 1,
+      stepCount,
+      description: preflightDescription,
+      descriptionKey: 'core.progress.preflight',
+      descriptionParams: { translator: plan.translatorName, version: plan.version },
+    });
+    await guardInstall();
     for (const [planStepIndex, step] of plan.steps.entries()) {
       currentStep = step;
       currentStepIndex = planStepIndex + 2;
       currentPhase = phaseOf(step);
       failureEventEmitted = false;
       if (step.action !== 'download') progressFor(step, currentStepIndex, currentPhase, 'started');
+      await guardInstall();
       switch (step.action) {
         case 'backup': {
           if (options.dryRun) {
@@ -294,6 +340,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
               callerDownloadEvent?.(event);
             },
           });
+          await guardInstall();
           await options.beforeUseAsset?.(dl);
           lastDownload = { path: dl.path, name: path.basename(dl.path), sha256: dl.sha256 };
           record(
@@ -344,8 +391,11 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           const relDest = step.dest && step.dest !== '.' ? step.dest : '.';
           const entries = await tx.extract(lastDownload.path, relDest, {
             expectedSha256: lastDownload.sha256,
-            // A loader/translator ZIP must not claim the retained font or INI either.
-            ...(preserved && configDest && relDest === '.' ? { preserveFiles: [preserved, configDest] } : {}),
+            preserveFiles: protectedFiles.map(file => path.relative(dest.abs, path.join(gameRoot, file)))
+              .filter(file => file && !file.startsWith('..') && !path.isAbsolute(file)),
+          }, async files => {
+            // Only the launcher may publish operation markers and receipts.
+            if (files.some(name => /^\.indiedeck(?:\/|$)/i.test(name))) throw new Error(t('core.paths.inaccessible'));
           });
           collect(step, entries);
           record(
@@ -409,6 +459,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
             record(step, 'skipped', `${exe} not found`);
             break;
           }
+          await guardInstall();
           externalWrites.push({
             path: exe,
             operation: 'modify',
@@ -454,17 +505,31 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
             break;
           }
           const configPath = path.join(gameRoot, step.dest);
-          if (preserved) {
+          if (xunity && plan.purpose !== 'font') {
             // Keep the original owner's bytes, backup and removal order. A new
             // loader can have a different INI, so create defaults only if absent.
-            if (await pathExists(configPath)) {
+            const state = (await inspect()).candidates.find(item => item.path === step.dest)?.state;
+            if (state === 'present') {
+              if (plan.fontBundle && changes['Behaviour']?.['FallbackFontTextMeshPro'] === plan.fontBundle.file) {
+                result.pendingUserActions.push(t('core.paths.fontRetained'));
+              }
               record(step, 'skipped', 'retained existing translator settings');
               break;
+            }
+            if (step.dest !== official || state !== 'missing' || initialState !== 'missing') {
+              throw new Error(t('core.paths.installChanged'));
             }
             const entry = await tx.create(step.dest, Buffer.from(applyIni('', changes)));
             collect(step, [entry]);
             record(step, 'done', Object.keys(changes).join(', '));
             break;
+          }
+          // Downloads and extraction may have outlived the reviewed host/INI.
+          if (plan.purpose === 'font') {
+            const current = await inspect();
+            if (!before || !canApplyXUnityFont(current, plan.variantId, step.dest) || xunityIdentity(before) !== xunityIdentity(current)) {
+              throw new Error(t('core.paths.fontChanged'));
+            }
           }
           const original = plan.purpose === 'font' ? await readRegularPreimage(configPath)
             : (await pathExists(configPath)) ? await fsp.readFile(configPath) : undefined;
@@ -491,6 +556,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
         }
       }
     }
+    await guardInstall();
   } catch (err) {
     const failed = currentStep?.description ?? 'install';
     result.failedStep = failed;
@@ -530,11 +596,11 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
         : {}),
     });
     result.rolledBack = { failedStep: failed, error: (err as Error).message };
-    if (result.mutationStatus === 'rolled-back') result.filesWritten = [];
+    if (result.mutationStatus === 'rolled-back') { result.filesWritten = []; result.receipts = []; }
     throw Object.assign(err as Error, { applyResult: result });
   }
 
-  if (plan.purpose !== 'font') {
+  if (!xunity) {
     tx.commit();
     result.mutationStatus = 'committed';
   }
@@ -555,25 +621,25 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
     ((plan.loader !== undefined && !plan.loader.alreadyInstalled && loaderEntries.length > 0 ? 1 : 0) +
       (translatorEntries.length > 0 ? 1 : 0));
 
-  if (!receiptsExpected) {
-    if (plan.purpose === 'font') {
-      tx.commit();
-      result.mutationStatus = 'committed';
-    }
-    result.receiptStatus = options.dryRun ? 'not-run' : 'not-needed';
-    emit({
-      phase: 'receipt',
-      status: 'skipped',
-      stepIndex: receiptStepIndex,
-      stepCount,
-      description: receiptDescription,
-      descriptionKey: 'core.progress.receipt',
-      detail: options.dryRun ? 'dry run' : 'no managed files were written',
-    });
-    return result;
-  }
-
   try {
+    await guardInstall();
+    if (!receiptsExpected) {
+      if (xunity) {
+        tx.commit();
+        result.mutationStatus = 'committed';
+      }
+      result.receiptStatus = options.dryRun ? 'not-run' : 'not-needed';
+      emit({
+        phase: 'receipt',
+        status: 'skipped',
+        stepIndex: receiptStepIndex,
+        stepCount,
+        description: receiptDescription,
+        descriptionKey: 'core.progress.receipt',
+        detail: options.dryRun ? 'dry run' : 'no managed files were written',
+      });
+      return result;
+    }
     if (plan.loader && !plan.loader.alreadyInstalled && loaderEntries.length > 0) {
       result.receipts.push(
         await writeReceipt(gameRoot, {
@@ -581,7 +647,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           componentId: plan.loader.loaderId,
           version: plan.loader.version,
           entries: loaderEntries,
-        }),
+        }, xunity ? tx : undefined),
       );
     }
     if (translatorEntries.length > 0) {
@@ -593,10 +659,11 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
           version: plan.version,
           entries: translatorEntries,
           planFindings: plan.findings,
-        }, plan.purpose === 'font' ? tx : undefined),
+        }, xunity ? tx : undefined),
       );
     }
-    if (plan.purpose === 'font') {
+    if (xunity) {
+      await guardInstall();
       tx.commit();
       result.mutationStatus = 'committed';
     }
@@ -623,7 +690,7 @@ export async function applyPlan(plan: TranslatorPlan, options: ApplyOptions = {}
       descriptionKey: 'core.progress.receipt',
       detail: result.receiptError,
     });
-    if (plan.purpose === 'font') return rollback(err, receiptDescription, receiptStepIndex);
+    if (xunity) return rollback(err, receiptDescription, receiptStepIndex);
     throw Object.assign(err as Error, { applyResult: result });
   }
 
@@ -684,7 +751,7 @@ export function isSafeReceiptComponentId(value: unknown): value is string {
   return !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(value);
 }
 
-function receiptStoragePath(gameRoot: string, receipt: Pick<InstallReceipt, 'kind' | 'componentId'>): string {
+export function receiptStoragePath(gameRoot: string, receipt: Pick<InstallReceipt, 'kind' | 'componentId'>): string {
   if (!isSafeReceiptComponentId(receipt.componentId)) {
     throw new Error(
       `Refusing to use a receipt component ID outside the receipts folder or unsafe as a Windows filename: ${JSON.stringify(receipt.componentId)}.`,
@@ -749,9 +816,18 @@ export interface UninstallResult {
   keptModified: string[];
   /** True when unresolved entries kept the receipt available for a retry. */
   receiptRetained?: boolean;
+  /** Known backup locations to keep when a component cannot be removed. */
+  preservedBackups?: string[];
+  /** Unresolved removal. All paths are game-relative. The verified copy
+   * belongs to path only. reviewPath is a conflicting active slot to inspect. */
+  recoveryFiles?: { path: string; backup?: string; reviewPath?: string }[];
 }
 
 export interface UninstallOptions {
+  /** Internal batch guard. No file path or authority is supplied by the caller. */
+  beforeModWrite?: (staged: boolean) => Promise<void>;
+  /** Launcher-owned storage outside the game, for interrupted mod removals. */
+  recoveryHome?: string;
   /** Overrides the receipt's own gamePath. The caller knows where it read it from. */
   root?: string;
   dryRun?: boolean;
@@ -797,6 +873,8 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
   const root = path.resolve(options.root ?? receipt.gamePath);
   // Validate the untrusted receipt identity before touching any managed file.
   const receiptFile = receiptStoragePath(root, receipt);
+  if (!options.dryRun) await requireNoPendingSave(root);
+  if (!options.dryRun) await requireNoModSwitch(root);
   const normalised = normaliseReceipt(receipt);
   for (const entry of normalised.entries) {
     if (entry.backupSha256 !== undefined && (entry.operation !== 'modify' || !entry.backup ||
@@ -804,6 +882,15 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
       throw new Error('Invalid backupSha256 on install receipt.');
     }
   }
+  const mods = await removeRecordedMods(root, normalised, receiptFile, options.dryRun === true,
+    options.recoveryHome, options.beforeModWrite);
+  if (mods) {
+    if (!options.dryRun && !mods.receiptRetained) {
+      await pruneEmptyDirs(root, [...mods.removed, path.join(RECEIPT_DIR, 'x'), path.join(BACKUP_DIR, 'x')]);
+    }
+    return mods;
+  }
+  if (normalised.kind === 'mod' && !options.dryRun) await options.beforeModWrite?.(false);
   const unresolved: ReceiptEntry[] = [];
 
   for (const entry of [...normalised.entries].reverse()) {
@@ -848,10 +935,12 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
       log.warn(`kept ${entry.path}: unable to verify its recorded backup`);
       continue;
     }
+    let reviewedTarget: Buffer | undefined;
     if (!options.force && (await pathExists(target))) {
       if (entry.operation === 'modify' && entry.sha256) {
+        if (entry.backupSha256) reviewedTarget = await readRegularPreimage(target, entry.sha256);
         const matches = entry.backupSha256
-          ? Boolean(await readRegularPreimage(target, entry.sha256))
+          ? Boolean(reviewedTarget)
           : crypto.createHash('sha256').update(await fsp.readFile(target)).digest('hex') === entry.sha256;
         if (!matches) {
           result.keptModified.push(entry.path);
@@ -874,7 +963,9 @@ export async function uninstallReceipt(receipt: InstallReceipt, options: Uninsta
     }
     if (!options.dryRun) {
       await ensureDir(path.dirname(target));
-      if (preimage) await restoreVerifiedPreimage(target, preimage);
+      if (preimage) await restoreVerifiedPreimage(target, preimage, reviewedTarget && {
+        current: reviewedTarget, backup: from, receipt: receiptFile,
+      });
       else await fsp.cp(from, target, { recursive: true });
     }
     result.restored.push(entry.path);
@@ -930,7 +1021,7 @@ async function samePathContents(left: string, right: string): Promise<boolean> {
  * ancestor up to the game root - otherwise a bare `BepInEx/config/` tree is
  * left behind and the folder still looks modded.
  */
-async function pruneEmptyDirs(root: string, files: string[]): Promise<void> {
+export async function pruneEmptyDirs(root: string, files: string[]): Promise<void> {
   const dirs = new Set<string>();
   for (const file of files) {
     let dir = path.dirname(file);

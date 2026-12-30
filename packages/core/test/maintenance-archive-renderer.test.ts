@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   canConfirmTranslatorMaintenance, canReviewCompletedCleanup, captureFreshInstall, captureTranslatorMaintenance,
-  freshConflictReviewId, freshFontOutcomeKey, hasTranslatorMaintenance, translatorMaintenancePresentation,
+  freshConflictReviewId, freshFontOutcomeKey, hasTranslatorMaintenance, matchesReinstallChoice,
+  reinstallChoices, translatorMaintenancePresentation,
 } from '../../desktop/renderer/maintenance-model.js';
 import {
   archiveCandidatePresentation, archiveRecordForGame, isArchiveActive,
@@ -50,6 +51,32 @@ test('confirmation refuses changed game selection and refreshed opaque authority
   assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-a', detail }, captured), true);
   assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-b', detail }, captured), false);
   assert.equal(canConfirmTranslatorMaintenance({ selected: 'game-a', detail: { ...detail, translatorMaintenance: { ...detail.translatorMaintenance, previewId: 'new-preview' } } }, captured), false);
+});
+
+test('an ambiguous loader choice requires a new reinstall-only preview for the exact displayed target', () => {
+  const safe = { variantId: 'melonmod', loaderName: 'MelonLoader', version: '5.6.1' };
+  const blocked = { ...safe, variantId: 'bepinex', loaderName: 'BepInEx', blockedReasonKey: 'ui.maintenance.reason.sharedChanged' };
+  const base = { ...context().translatorMaintenance, scope: 'standard', canReinstall: false,
+    reinstallBlockReasonKey: 'ui.maintenance.reason.loaderChoice', reinstallChoices: [safe, blocked] };
+  const detail = { ...context(), translatorMaintenance: base };
+  const selected = { scope: 'standard', supported: true, canRemove: false, canReinstall: true,
+    variantId: safe.variantId, targetVersion: safe.version, loaderName: safe.loaderName, previewId: 'new-preview' };
+  assert.deepEqual(reinstallChoices(detail), [safe, blocked]);
+  assert.equal(captureTranslatorMaintenance(detail, 'reinstall-translator'), null);
+  assert.ok(captureTranslatorMaintenance(detail, 'remove-translator'));
+  assert.ok(matchesReinstallChoice(detail, safe, selected));
+  assert.equal(matchesReinstallChoice(detail, { ...safe }, selected), false);
+  assert.equal(matchesReinstallChoice(detail, blocked, { ...selected, ...blocked }), false);
+  for (const change of [{ previewId: base.previewId }, { previewId: '' }, { scope: 'fresh' }, { supported: false },
+    { variantId: 'bepinex' }, { loaderName: 'Other' }, { targetVersion: '6.0' }, { canReinstall: false },
+    { canRemove: true }, { installsLoader: true }]) {
+    assert.equal(matchesReinstallChoice(detail, safe, { ...selected, ...change }), false);
+  }
+  for (const change of [{ supported: false }, { scope: 'force' }, { previewId: '' }, { canRemove: false },
+    { canReinstall: true }, { reinstallBlockReasonKey: 'ui.maintenance.reason.receipt' },
+    { reinstallChoices: [safe, safe] }, { reinstallChoices: [{ ...safe, variantId: '../outside' }] }]) {
+    assert.deepEqual(reinstallChoices({ ...detail, translatorMaintenance: { ...base, ...change } }), []);
+  }
 });
 
 test('force confirmation binds the separately inspected files to the current game and game detail revision', () => {

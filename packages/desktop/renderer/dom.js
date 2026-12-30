@@ -71,7 +71,11 @@ export function bindStatusMessages() {
   const dialog = $('statusMessagesDialog'), opener = $('openStatusMessages'), mode = $('statusSensitivity');
   mode.value = messages.sensitivity;
   mode.onchange = () => { messages.setSensitivity(mode.value); paintStatus(); paintHistory(); };
-  opener.onclick = () => { dialog.showModal(); paintHistory(); };
+  opener.onclick = () => {
+    dialog.showModal();
+    paintHistory();
+    $('closeStatusMessages').focus({ preventScroll: true });
+  };
   $('closeStatusMessages').onclick = () => dialog.close();
   dialog.onclose = () => { if (!dialog.open) clear($('statusMessagesList')); };
   $('clearStatusMessages').onclick = () => {

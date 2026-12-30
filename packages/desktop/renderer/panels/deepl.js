@@ -131,7 +131,7 @@ export function openKeyLibrary() {
 }
 
 // Read only public aliases, and only when a user expands the game's key panel.
-export function renderGameKeys(current, gameId, perform) {
+export function renderGameKeys(current, gameId, perform, blockedBy) {
   const panel = el('details', 'deepl-panel deepl-game');
   const summary = el('summary', null, label('title'));
   const use = el('fieldset');
@@ -183,6 +183,10 @@ export function renderGameKeys(current, gameId, perform) {
           if (result && !result.changed) feedback(label('unchanged'));
         } catch (err) { feedback(err.message, true); }
       });
+      if (blockedBy) {
+        apply.disabled = true;
+        apply.setAttribute('aria-describedby', 'gameWritePendingReason');
+      }
       row.append(field('select', key), field('role', role));
       picker.replaceChildren(row, note('plaintext'), apply);
     } catch (err) { feedback(err.message, true); }

@@ -3,6 +3,10 @@
 IndieDeck identifies a game's engine and runtime, selects compatible loaders
 and translators, and manages configuration and local installations.
 
+The [translation integration plan (Korean)](translation-development-plan.ko.md)
+tracks v0.1.34, its verification criteria and follow-up research.
+Its P0–P3 milestones apply to that track only.
+
 The 2026-11-02 research and implementation proposal is in
 [store-install-update-plan.md](store-install-update-plan.md). As of v0.1.29,
 IndieDeck manages full ZIP installations, opens official store and client
@@ -140,6 +144,8 @@ The detailed contract and remaining acceptance criteria live in
       remains a per-game manual verification.
 - [x] XUnity cleanup and reinstall with preview, retained backups, original
       receipt baselines and rollback on failure within the running process
+- [x] Review compatible installed BepInEx and MelonLoader targets for ambiguous
+      mixed installs, with per-loader shared file checks and backup verification.
 - [x] Review conflicting files before replacing them after cleanup of a manual
       install. Include a compatible TMP font or retry the font separately.
 - [x] Open the detected XUnity translation folder or reveal the generated file
@@ -192,6 +198,32 @@ Browser/OAuth research and the current connection scope are recorded in
 
 ## P2 — Mods
 
+- [x] Resolve single toggles by loader and reviewed file, reject ambiguous targets and show inactive GDWeave folders (v0.1.34 source)
+- [x] Record and compare [local mod profiles](mod-profiles.ko.md) per game, including missing loaders and changed installation evidence (v0.1.34 source)
+- [x] Require an explicit installation host when several are present and check loose files and ZIP outputs against prior installation records (v0.1.34 source)
+- [x] Check GDWeave and BepInEx 5 declarations for the current setup and a read-only estimate of saved switches, including missing requirements, cycles and conflicts (v0.1.34 source)
+- [x] Keep disabled BepInEx 5 folders out of recursive plugin discovery (v0.1.34 source)
+- [x] Preview switches for verified installations and recompute dependencies after excluding other files (v0.1.34 source)
+- [x] Apply reviewed mod switches with approval, recover interrupted moves and track inactive files during removal (v0.1.34 source)
+- [x] Recover earlier deletions on errors within a single create-only mod receipt and identify unresolved paths in the desktop and CLI (v0.1.34 source)
+- [x] Extend removal recovery to mixed create and overwrite records with verified original backups (v0.1.34 source)
+- [x] Identify leftover mod removal copies after interruption in a read-only review, without guessing their destination (v0.1.34 source)
+- [x] Record active and disabled mod locations and distinguish interrupted removal from pending cleanup on restart (v0.1.34 source)
+- [x] Preview single-record recovery in the CLI and desktop, checking the removal owner, previous slots and conflicts (v0.1.34 source)
+- [x] Confirm and resume cleanup of verified copies without changing mod files for untouched or completed removals (v0.1.34 source)
+- [x] Restore added files to vacant active or disabled slots after approval, including interruption and separate cleanup (v0.1.34 source)
+- [x] Restore a mixed receipt after a restart, verify original backups, resume disabled-file recovery and retire only empty temporary folders after explicit approval (v0.1.34 source)
+- [x] Review all selected mod receipts before removing the first one. Show completed, blocked and untouched items separately in the desktop and CLI.
+- [x] Recheck pending operations and receipt identity across mods, fonts, loaders and translators. Keep unresolved components out of the completed count and show partial file changes.
+- [x] Predict removal of a verified font overlay before its translator. Verify displaced originals during installation and reuse that evidence on removal retries.
+- [x] Recheck pending operations during XUnity cleanup, reinstall, fresh installs and font setup. Roll back verified files and receipts together, leaving conflicting files for manual review.
+- [x] Check for competing writers during XUnity settings saves, individual mod changes and profile switches. Review interrupted switches before removals, then settings. Test a live writer, paired interruptions and identical replacement files in isolated fixtures.
+- [x] Exercise two competing mod installers across independent processes. Reserve shared mod targets through rollback, verify loose DLL publication and distinguish a preflight hold from partial recovery in the desktop UI.
+- [x] Review interrupted replacements of existing loose BepInEx and MelonLoader DLLs on both clients. Check an independent launcher record, file identities and hashes before closing the review, creating a missing receipt or restoring a scanned original. Leave unverified and empty receipts intact (v0.1.34 source).
+- [x] Publish complete receipts for existing loose DLL replacements without overwriting another receipt. Recover only a proven pair of names after interruption. Verify normal removal for both loaders and keep older unverified files intact (v0.1.34 source).
+- [x] Review interrupted first installs of a single BepInEx or MelonLoader DLL. Keep unknown files, distinguish temporary DLL and receipt names, then confirm ordinary removal (v0.1.34 source).
+- [ ] Protect the game's installation notice and launcher record during interrupted writes. Keep unverified or busy records intact and bound the scope of a hold.
+- [ ] Plan recovery for ZIPs that contain multiple files, including mixed replacements and new files.
 - [ ] Mod manifest (id, version, loader, source, hash, dependencies, conflicts)
 - [ ] Dependency and conflict resolution
 - [ ] Mod update checks
@@ -222,16 +254,20 @@ See [DeepL keys and Windows Hello review](deepl-library.ko.md) for scope and tes
 A local endpoint that XUnity's `CustomTranslate` points at, so IndieDeck owns the
 provider instead of the game's config file.
 
+- [x] Preview and explicitly check an existing loopback Ollama or llama.cpp service from Settings and the CLI (diagnostics only, v0.1.34 source)
+- [x] [Optional launch of an installed server](managed-service.ko.md) with desktop approval, file checks, cancellation and same-session child verification before stop. The CLI only previews the launch (v0.1.34 source).
 - [ ] localhost broker speaking the `CustomTranslate` protocol
 - [ ] Provider abstraction (Google, DeepL, Azure, OpenAI, Ollama, local models)
 - [ ] Credentials never leave IndieDeck — the game config holds a localhost URL
-- [ ] Shared translation cache keyed by text + languages + provider + glossary
-- [ ] Per-game glossary
+- [x] Offline per-game translation memory keyed by exact text, languages, provider, model and glossary, shared by CLI and desktop (v0.1.34 source)
+- [x] Per-game glossary with literal term matches and a preview of affected translations (v0.1.34 source)
+- [ ] Connect the broker to each game's memory and glossary with explicit consent for text transmission
 - [ ] Per-game metering and spending limits, opt-in fallback routing,
       broker startup/shutdown lifecycle and protected local client sessions
 
 ## P3
 
+- [x] [External OCR tools](ocr-tools.ko.md) with per-game links for MORT and LunaTranslator, manual setup, a launch review and same-session stop. Recognition stays in the external app (v0.1.34 source).
 - [ ] Local LLM translation with dialogue context
 - [x] Fullscreen gaming mode with keyboard and standard gamepad navigation
 - [ ] Themes

@@ -1,3 +1,5 @@
+@import url('./translation-memory.css');
+
 :root {
   --bg: #101119;
   --bg-raised: #171925;
@@ -650,6 +652,103 @@ body.gaming-mode { font-size: 16px; }
   margin-top: 3px;
 }
 
+.mod-installation-review, .mod-removal-review {
+  margin: 8px 0 12px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.mod-installation-review {
+  padding-block: 10px;
+  border-left-color: var(--warn);
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.mod-installation-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  justify-content: space-between;
+  align-items: center;
+}
+.mod-installation-header > button { padding: 4px 8px; }
+.mod-installation-review > .mod-installation-header { color: var(--warn); }
+.mod-installation-item { border-top: 1px solid var(--line); padding-top: 9px; margin-top: 9px; }
+.mod-installation-item .mod-installation-header { margin-bottom: 3px; }
+.mod-installation-item .mod-review-file span { color: var(--text-dim); }
+.mod-installation-item .mod-review-file code { word-break: normal; }
+.mod-installation-receipt, .mod-installation-item button[data-action="restore"] { color: var(--warn); }
+.mod-installation-item[data-state="recorded"] .mod-installation-receipt { color: var(--ok); }
+.mod-installation-item .actions { margin: 10px 0 0; }
+.mod-installation-item button { max-width: 100%; white-space: normal; }
+.mod-removal-review summary { cursor: pointer; padding: 10px 0; color: var(--accent); }
+.mod-removal-review summary:focus-visible { outline: 2px solid var(--accent); }
+.mod-removal-review summary strong { margin-right: 10px; color: var(--text); }
+.mod-removal-review summary span, .mod-review-folder span { white-space: nowrap; }
+.mod-removal-review p { margin: 0 0 10px; color: var(--text-dim); }
+.mod-removal-review .mod-review-progress { color: var(--text); font-weight: 600; }
+.mod-removal-review[data-phase="uncertain"] .mod-review-progress { color: var(--warn); }
+.mod-removal-review p, .mod-review-issue, .mod-review-preview { word-break: keep-all; overflow-wrap: anywhere; }
+.mod-review-preview { margin-bottom: 10px; }
+.mod-review-cleanup, .mod-review-restore { max-width: 100%; margin: 0 0 10px; white-space: normal; overflow-wrap: anywhere; }
+.mod-review-action { color: var(--accent); }
+.mod-removal-review[data-action="hold"] .mod-review-action,
+.mod-review-restore[data-originals="true"],
+.mod-review-file[data-operation="directory"] span,
+.mod-review-file[data-operation="replace"] span,
+.mod-review-file[data-operation="remove"] span { color: var(--warn); }
+.mod-review-counts { color: var(--text-dim); }
+.mod-review-file {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 6px;
+}
+.mod-review-file span { flex: 0 1 10em; }
+.mod-removal-review[data-status="incomplete"] { border-left-color: var(--warn); }
+.mod-removal-review[data-status="incomplete"] summary, .mod-review-issue { color: var(--warn); }
+.mod-review-issue { padding-bottom: 6px; }
+.mod-review-folder {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.mod-review-folder code, .mod-review-file code {
+  flex: 1 1 230px;
+  min-width: 0;
+  font: 12px/1.5 'Cascadia Mono', Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+  cursor: text;
+}
+.mod-review-folder span { color: var(--text-dim); }
+.mod-review-folder .mod-review-issue { flex-basis: 100%; padding: 0; }
+
+.mod-install {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.mod-install label, .mod-install-warning {
+  flex-basis: 100%;
+  color: var(--text-dim);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.mod-install-warning { color: var(--warn); }
+.mod-install select { min-width: 0; max-width: 100%; flex: 1 1 230px; text-overflow: ellipsis; }
+.mod-install :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .mod {
   display: flex;
   align-items: center;
@@ -859,6 +958,70 @@ body.gaming-mode { font-size: 16px; }
   justify-self: start;
 }
 
+.cfg-path-review {
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.cfg-path-review summary { cursor: pointer; }
+.cfg-path-host { margin-inline-start: 10px; color: var(--accent); font-size: 12px; }
+.cfg-path-message { display: block; margin-top: 4px; font-size: 12px; color: var(--text-dim); }
+.cfg-path-review:is([data-status="conflict"], [data-status="unsafe"], [data-status="unreadable"], [data-status="interrupted"]) .cfg-path-message,
+.cfg-path-warning { color: var(--warn); }
+.cfg-path-review p { margin: 6px 0 0; font-size: 12px; }
+.cfg-path-files { list-style: none; margin: 8px 0; padding: 0; font-size: 12px; }
+.cfg-path-files li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.cfg-path-files span { color: var(--text-dim); }
+.cfg-path-files code { min-width: 0; overflow-wrap: anywhere; }
+.cfg-path-files li:has(.cfg-select-host) { align-items: center; }
+.cfg-select-host { font-size: 12px; }
+.maintenance-confirm.cfg-selection-dialog { width: min(620px, calc(100vw - 48px)); }
+.maintenance-confirm.cfg-selection-confirm { width: min(520px, calc(100vw - 64px)); }
+.cfg-selection-heading {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 12px 0;
+  margin-top: -12px;
+  position: sticky;
+  top: -22px;
+  z-index: 1;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--line);
+}
+.cfg-selection-heading h2 { margin: 0; }
+.cfg-selection-heading code { grid-column: 1 / -1; overflow-wrap: anywhere; color: var(--accent); }
+.cfg-selection-scope { color: var(--text-dim); font-size: 12.5px; line-height: 1.6; }
+.cfg-selection-dialog .cfg-technical { font-size: 12px; margin-bottom: 10px; }
+.cfg-selection-dialog .cfg-technical summary { cursor: pointer; }
+.cfg-selection-dialog .cfg-footer { bottom: -22px; padding-bottom: 14px; flex-wrap: wrap; }
+.cfg-selection-dialog .log { margin-block: 12px; scroll-margin-block: 80px; }
+.cfg-selection-target { background: var(--bg); padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); }
+.cfg-selection-target code { color: var(--accent); overflow-wrap: anywhere; }
+.cfg-selection-change { display: grid; grid-template-columns: 1.5fr 1fr auto 1fr; align-items: center; gap: 10px; margin-top: 8px; overflow-wrap: anywhere; }
+.cfg-selection-change bdi:first-of-type { text-align: end; color: var(--text-dim); }
+.cfg-selection-change bdi:last-of-type { font-weight: 600; }
+.cfg-selection-arrow { color: var(--accent); }
+.cfg-selection-confirm .cfg-path-warning { font-size: 12.5px; overflow-wrap: anywhere; }
+.cfg-selection-confirm .cfg-path-files { font-family: 'Cascadia Mono', Consolas, monospace; color: var(--text-dim); overflow-wrap: anywhere; }
+.cfg-recovery-result:not([data-availability="ready"]):is([data-state="unverified"], [data-state="different"], [data-state$="Missing"]) > p:first-child { color: var(--warn); }
+.cfg-recovery-result[data-availability="ready"] > p { line-height: 1.55; margin-block: 10px; }
+.cfg-recovery-result[data-availability="ready"] + .cfg-help { color: var(--text-dim); }
+.cfg-recovery-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.cfg-recovery-confirm {
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.cfg-recovery-confirm[data-choice="restore"] { border-color: var(--warn); }
+.cfg-recovery-confirm code { display: block; margin-top: 4px; font-size: 12px; color: var(--text-dim); }
+.cfg-recovery-confirm p { line-height: 1.55; }
 .cfg-help {
   grid-column: 1 / -1;
   color: var(--text-faint);
@@ -927,6 +1090,27 @@ dialog.translation-files-dialog { width: min(560px, calc(100vw - 32px)); line-he
 .detail-sticky-inner .actions {
   margin: 0;
 }
+
+.game-write-pending {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--warn);
+  border-radius: 5px;
+  background: var(--bg-raised);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.game-write-reason { flex: 1 1 205px; word-break: keep-all; overflow-wrap: anywhere; }
+.game-write-order { display: block; margin-top: 3px; color: var(--text-dim); }
+.game-write-refresh { flex: none; margin-left: auto; }
+.game-write-actions { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 5px; }
+.game-write-actions .game-write-refresh { margin-left: 0; }
+.game-write-actions .operation-log-open { margin-top: 0; }
+.game-write-actions .operation-dismiss { margin-left: auto; }
 
 /* ---------------------------------------------------- operation progress */
 
@@ -1056,6 +1240,7 @@ dialog.translation-files-dialog { width: min(560px, calc(100vw - 32px)); line-he
 .operation-errors,
 .operation-error {
   color: var(--err);
+  overflow-wrap: anywhere;
 }
 
 .operation-error {
@@ -1065,6 +1250,67 @@ dialog.translation-files-dialog { width: min(560px, calc(100vw - 32px)); line-he
 }
 
 .operation-log-open { margin-top: 8px; }
+.operation-card[data-removal-stopped] .operation-phase { color: var(--err); font-size: 13px; }
+.operation-card[data-removal-stopped]:has(.removal-batch) { max-height: min(380px, 48vh); }
+.removal-batch {
+  display: grid;
+  gap: 3px;
+  margin-top: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.removal-blocked { color: var(--text); font-weight: 600; }
+.operation-card[data-removal-stopped] .operation-error {
+  color: var(--text);
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+.operation-card[data-mod-recovery] .operation-errors { padding: 0; list-style: none; }
+.operation-card[data-removal-stopped] .operation-log-open { margin: 0 auto 0 0; }
+.removal-files {
+  margin-top: 7px;
+  display: grid;
+  gap: 6px;
+  padding: 7px 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.removal-retained, .removal-file-missingBackup span { color: var(--warn); }
+.removal-file-preservedBackups span { color: var(--accent); }
+.removal-files code { display: block; unicode-bidi: isolate; }
+.mod-recovery-paths {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 10px;
+  padding: 9px 10px;
+  margin: 6px 0;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text-dim);
+}
+.mod-recovery-paths code, .removal-files code {
+  color: var(--text);
+  font: 12px/1.5 'Cascadia Mono', Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+  cursor: text;
+}
+.mod-recovery-paths .mod-recovery-copy { color: var(--accent); }
+.operation-path { user-select: all; cursor: text; overflow-wrap: anywhere; }
+.operation-path:focus-visible, .operation-log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.operation-backup { margin-top: 6px; font-size: 12px; }
+.operation-backup summary { cursor: pointer; color: var(--text-dim); }
+.operation-backup .operation-path { display: block; line-height: 1.5; margin: 5px 0; }
+.mod-recovery-unknown { color: var(--warn); font-weight: 500; }
 dialog.installation-log-dialog { width: min(680px, calc(100vw - 32px)); }
 .installation-log-dialog h2 { margin-top: 0; }
 .operation-log {
@@ -1220,6 +1466,85 @@ select {
   margin-top: 10px;
 }
 
+#localServicePanel p { font-size: 12.5px; line-height: 1.6; color: var(--text-dim); margin-block: 8px; }
+#localServicePanel p:lang(ko) { word-break: keep-all; overflow-wrap: anywhere; text-wrap: pretty; }
+.local-service-fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 12px 0; }
+.local-service-fields label { display: grid; flex: 1 1 116px; gap: 5px; color: var(--text-dim); }
+.local-service-fields label:nth-child(2) { flex-basis: 175px; }
+.local-service-fields label:last-child { flex: 0 1 88px; }
+.local-service-fields :is(select, input) {
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--bg);
+  padding: 6px 8px;
+}
+#localServicePanel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#localServicePanel .settings-save { flex-wrap: wrap; }
+#localServicePlan { background: var(--bg); padding: 10px 12px; border-radius: var(--radius); }
+#localServicePlan code { color: var(--accent); overflow-wrap: anywhere; }
+#localServiceSettings code, .managed-service-confirm code { font-family: Consolas, "Segoe UI", sans-serif; }
+#localServicePlan p { margin: 5px 0 0; }
+#localServicePort[aria-invalid="true"] { border-color: var(--warn); }
+#localServiceStatus[data-state="compatible"] { color: var(--ok); }
+#localServiceStatus:is([data-state="previewing"], [data-state="ready"], [data-state="checking"]) { color: var(--accent); }
+#localServiceStatus:not([data-state="idle"], [data-state="cancelled"], [data-state="compatible"],
+    [data-state="previewing"], [data-state="ready"], [data-state="checking"]) { color: var(--warn); }
+
+#managedServicePanel {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+  overflow-wrap: anywhere;
+}
+#managedServicePanel summary { cursor: pointer; font-weight: 600; }
+#managedServicePanel summary::marker { color: var(--accent); }
+#managedServicePanel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#managedServicePanel p { color: var(--text-dim); font-size: 12.5px; line-height: 1.6; margin: 8px 0; }
+#managedServicePanel p:lang(ko) { word-break: keep-all; text-wrap: pretty; }
+#managedServicePanel .settings-save { flex-wrap: wrap; }
+#managedServicePanel input:read-only { color: var(--text-dim); }
+#managedServiceBadge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 9px;
+  color: var(--accent);
+  font-size: 12px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+}
+#managedServicePlan, #managedServiceOwned { padding: 12px; background: var(--bg); border-radius: var(--radius); }
+#managedServicePlan dl { display: grid; grid-template-columns: minmax(70px, 22%) 1fr; gap: 7px 12px; margin: 0; }
+#managedServicePlan dt { color: var(--text-dim); font-size: 12px; }
+#managedServicePlan dd { margin: 0; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+#managedServicePlan code { max-width: 100%; font-size: 12px; white-space: pre-wrap; }
+#managedServicePlan code:first-child:not(:only-child), #managedServicePlan code + code {
+  padding: 1px 5px;
+  background: var(--bg-hover);
+  border-radius: 4px;
+}
+#managedServicePlan p:last-child { margin-bottom: 0; }
+#managedServiceOwned { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#managedServiceOwned code { color: var(--accent); margin-right: auto; }
+#managedServicePanel .managed-trust, #managedServiceStatus[data-warning="true"] { color: var(--warn); }
+#managedServicePort[aria-invalid="true"] { border-color: var(--warn); }
+#managedServiceStatus[data-state="running"] { color: var(--ok); }
+.managed-service-confirm {
+  width: min(400px, calc(100vw - 32px));
+  background: var(--bg-raised);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+.managed-service-confirm::backdrop { background: #060811a8; }
+.managed-service-confirm h2 { margin: 0 0 10px; font-size: 17px; }
+.managed-service-confirm p { color: var(--warn); }
+.managed-service-confirm .settings-save { justify-content: flex-end; flex-wrap: wrap; }
+
 .save-state {
   font-size: 11.5px;
   color: var(--ok);
@@ -1334,6 +1659,19 @@ select {
 .maintenance-preview summary { cursor: pointer; color: var(--accent); }
 .maintenance-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .maintenance-actions button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.maintenance-reinstall-choices {
+  min-width: 0;
+  margin: 14px 0;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.maintenance-reinstall-choices legend { padding: 0 4px; font-weight: 600; }
+.translator-reinstall-choice { display: block; width: 100%; text-align: left; color: var(--accent); overflow-wrap: anywhere; }
+.translator-reinstall-choice + .translator-reinstall-choice { margin-top: 7px; }
+.maintenance-reinstall-blocked, .maintenance-reinstall-status { margin: 6px 0; }
+.maintenance-reinstall-status { color: var(--text-dim); font-size: 12px; }
+.maintenance-reinstall-status:empty { margin: 0; }
 .maintenance-help,
 .maintenance-safety,
 .archive-warning { font-size: 11.5px; line-height: 1.6; }
@@ -1342,6 +1680,10 @@ select {
 .archive-warning { color: var(--warn); }
 .maintenance-files { padding-left: 19px; max-height: 280px; overflow: auto; line-height: 1.8; }
 .maintenance-files code { overflow-wrap: anywhere; }
+.maintenance-settings { margin-block: 12px; padding: 12px 14px; border-radius: var(--radius); background: var(--bg); }
+.maintenance-settings .cfg-path-files { margin-bottom: 0; }
+.maintenance-settings li:last-child { padding-bottom: 0; }
+.maintenance-settings li:not([data-action="keep"]) span { color: var(--accent); }
 .maintenance-confirm {
   width: min(960px, calc(100vw - 48px));
   max-height: calc(100vh - 60px);

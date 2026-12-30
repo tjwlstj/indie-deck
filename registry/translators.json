@@ -190,6 +190,7 @@
             "UserLibs/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
+            "AutoTranslator/Config.ini",
             "UserData/AutoTranslatorConfig.ini"
           ],
           "configConfidence": "community",
@@ -229,6 +230,7 @@
             "UserLibs/XUnity.AutoTranslator.Plugin.Core.dll"
           ],
           "configCandidates": [
+            "AutoTranslator/Config.ini",
             "UserData/AutoTranslatorConfig.ini"
           ],
           "configConfidence": "community",
@@ -303,6 +305,7 @@
             "dest": "UnityInjector"
           },
           "configCandidates": [
+            "UnityInjector/Config/AutoTranslatorPlugin.ini",
             "UnityInjector/Config/AutoTranslatorConfig.ini"
           ],
           "configConfidence": "community",
@@ -334,6 +337,7 @@
             "kind": "extract-root"
           },
           "configCandidates": [
+            "Plugins/AutoTranslatorConfig.ini",
             "UserData/AutoTranslatorConfig.ini"
           ],
           "configConfidence": "community",

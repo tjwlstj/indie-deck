@@ -150,6 +150,18 @@ test('a failed step reports the actual step and a verified rollback result', asy
   assert.ok(events.some((event) => event.phase === 'rollback' && event.status === 'completed'));
 });
 
+test('a pending mod switch prevents translator payload writes, including forced installs', async () => {
+  const root = path.join(tmp, 'pending-switch');
+  await fsp.mkdir(path.join(root, '.indiedeck'), { recursive: true });
+  const marker = path.join(root, '.indiedeck', 'mod-switch.json');
+  await fsp.writeFile(marker, 'partially written');
+  await assert.rejects(applyPlan(plan(root), {
+    cacheDir: path.join(tmp, 'cache-pending'), force: true,
+  }), /ui\.modProfiles\.status\.pending/);
+  assert.equal(fs.existsSync(path.join(root, 'plugin.dll')), false);
+  assert.equal(await fsp.readFile(marker, 'utf8'), 'partially written');
+});
+
 test('receipt failure is reported as committed files, never as rolled back', async () => {
   const root = path.join(tmp, 'receipt-failure');
   await fsp.mkdir(root, { recursive: true });

@@ -236,7 +236,13 @@ async function checkedStage(file: string, bytes: number, expectedSha256: string)
   if (!after || !sameFile(before, after) || received !== bytes || hash.digest('hex') !== expectedSha256) throw new Error('ZIP staged output differs from decoded bytes.');
   return after;
 }
-export async function extractZip(archivePath: string, destDir: string, options: ExtractOptions = {}): Promise<ExtractResult> {
+interface PublicationGuard {
+  beforePublish(target: string, digest: string): Promise<void>;
+  published(target: string, staged: Stats): void;
+}
+
+export async function extractZip(archivePath: string, destDir: string, options: ExtractOptions = {},
+  guard?: PublicationGuard): Promise<ExtractResult> {
   if (options.stripComponents !== undefined && (!Number.isSafeInteger(options.stripComponents) || options.stripComponents < 0 || options.stripComponents > 1000)) throw new Error('Invalid ZIP strip count.');
   if (options.filterPrefix !== undefined) normalizedName(options.filterPrefix, true);
   const buffer = await archiveBuffer(archivePath);
@@ -272,12 +278,14 @@ export async function extractZip(archivePath: string, destDir: string, options: 
       const handle = await fsp.open(temporary, 'wx', 0o600);
       try { await handle.writeFile(decoded); await handle.sync(); } finally { await handle.close(); }
       const staged = await checkedStage(temporary, decoded.length, digest);
+      await guard?.beforePublish(item.target, digest);
       await ordinaryDirectory(path.dirname(item.target));
       const current = await ordinaryFile(item.target);
       if (item.stat ? !current || !sameFile(item.stat, current) : current !== undefined) throw new Error('ZIP destination changed during extraction.');
       const stagedAfter = await ordinaryFile(temporary);
       if (!stagedAfter || !sameFile(staged, stagedAfter)) throw new Error('ZIP staged output changed before publication.');
       await fsp.rename(temporary, item.target);
+      guard?.published(item.target, staged);
     } finally {
       try { if (await ordinaryDirectory(path.dirname(item.target))) await fsp.rm(temporary, { force: true }); } catch {}
     }

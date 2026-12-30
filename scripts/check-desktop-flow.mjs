@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { screenshotDirectory } from './offline/screenshots.mjs';
 import { createRequire } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { loadRegistry, refreshLibrary, saveConfig } from '../packages/core/dist/index.js';
@@ -10,8 +11,9 @@ import { metadataFromProductUrl, serializeStoreLink } from '../extensions/browse
 // End-to-end desktop verification against disposable games and mocked release
 // downloads. No real executable is launched and no external service is called.
 const locale = process.argv[2] ?? 'ko';
-const screenshot = path.resolve('out', `desktop-flow-${locale}.png`);
-const progressScreenshot = path.resolve('out', `desktop-progress-${locale}.png`);
+const shots = screenshotDirectory(process.env.INDIEDECK_CHECK_SCREENSHOTS);
+const screenshot = path.join(shots, `desktop-flow-${locale}.png`);
+const progressScreenshot = path.join(shots, `desktop-progress-${locale}.png`);
 const tempParent = path.resolve(os.tmpdir());
 const temp = await fs.mkdtemp(path.join(tempParent, 'indiedeck-desktop-flow-'));
 const dataDir = path.join(temp, 'data');
@@ -160,25 +162,27 @@ try {
       INDIEDECK_SMOKE_FONT_ARCHIVE: fontArchive, INDIEDECK_SMOKE_FONT_ASSET: registry.fonts.source.asset,
       INDIEDECK_SMOKE_MTOOL_EXE: mtoolExecutable,
       INDIEDECK_SMOKE_GAME_EXE: path.join(gamesRoot, 'Aster Test Game', 'Game.exe'),
-      INDIEDECK_GAMING_SCREENSHOT: path.resolve('out', `desktop-gaming-${locale}.png`),
+      INDIEDECK_GAMING_SCREENSHOT: path.join(shots, `desktop-gaming-${locale}.png`),
       INDIEDECK_SMOKE_GAME_ARCHIVE: gameArchive,
       INDIEDECK_SMOKE_GAME_ARCHIVE_V2: gameArchiveV2,
       INDIEDECK_SMOKE_STORE_LINK: storeLink,
       INDIEDECK_SMOKE_COVER: manualCover,
-      INDIEDECK_STORES_SCREENSHOT: path.resolve('out', `desktop-stores-${locale}.png`),
+      INDIEDECK_STORES_SCREENSHOT: path.join(shots, `desktop-stores-${locale}.png`),
       INDIEDECK_SCAN_SMOKE_ROOT: scanContainers,
-      INDIEDECK_SCAN_SCREENSHOT: path.resolve('out', `desktop-scan-${locale}.png`),
-      INDIEDECK_THUMBNAIL_SCREENSHOT: path.resolve('out', `desktop-thumbnail-${locale}.png`),
-      INDIEDECK_STORE_ARTWORK_SCREENSHOT: path.resolve('out', `desktop-store-artwork-${locale}.png`),
-      INDIEDECK_LIBRARY_CLASSIFICATION_SCREENSHOT: path.resolve('out', `desktop-library-classification-${locale}.png`),
+      INDIEDECK_SCAN_SCREENSHOT: path.join(shots, `desktop-scan-${locale}.png`),
+      INDIEDECK_THUMBNAIL_SCREENSHOT: path.join(shots, `desktop-thumbnail-${locale}.png`),
+      INDIEDECK_STORE_ARTWORK_SCREENSHOT: path.join(shots, `desktop-store-artwork-${locale}.png`),
+      INDIEDECK_LIBRARY_CLASSIFICATION_SCREENSHOT: path.join(shots, `desktop-library-classification-${locale}.png`),
       INDIEDECK_FLOW_SCREENSHOT: screenshot, INDIEDECK_FLOW_PROGRESS_SCREENSHOT: progressScreenshot,
-      INDIEDECK_FONT_SCREENSHOT: path.resolve('out', `desktop-fonts-${locale}.png`),
-      INDIEDECK_MTOOL_SCREENSHOT: path.resolve('out', `desktop-mtool-${locale}.png`),
-      INDIEDECK_MAINTENANCE_SCREENSHOT: path.resolve('out', `desktop-maintenance-${locale}.png`),
-      INDIEDECK_CONFIG_COMPARISON_SCREENSHOT: path.resolve('out', `desktop-config-comparison-${locale}.png`),
-      INDIEDECK_SECURITY_SCREENSHOT: path.resolve('out', `desktop-security-${locale}.png`),
-      INDIEDECK_ARCHIVES_SCREENSHOT: path.resolve('out', `desktop-archives-${locale}.png`),
-      INDIEDECK_UPDATES_SCREENSHOT: path.resolve('out', `desktop-updates-${locale}.png`),
+      INDIEDECK_FONT_SCREENSHOT: path.join(shots, `desktop-fonts-${locale}.png`),
+      INDIEDECK_MTOOL_SCREENSHOT: path.join(shots, `desktop-mtool-${locale}.png`),
+      INDIEDECK_MAINTENANCE_SCREENSHOT: path.join(shots, `desktop-maintenance-${locale}.png`),
+      INDIEDECK_WRITE_GUARD_SCREENSHOT: path.join(shots, `desktop-game-write-guard-${locale}.png`),
+      INDIEDECK_REINSTALL_SCREENSHOT: path.join(shots, `desktop-reinstall-${locale}.png`),
+      INDIEDECK_CONFIG_COMPARISON_SCREENSHOT: path.join(shots, `desktop-config-comparison-${locale}.png`),
+      INDIEDECK_SECURITY_SCREENSHOT: path.join(shots, `desktop-security-${locale}.png`),
+      INDIEDECK_ARCHIVES_SCREENSHOT: path.join(shots, `desktop-archives-${locale}.png`),
+      INDIEDECK_UPDATES_SCREENSHOT: path.join(shots, `desktop-updates-${locale}.png`),
       INDIEDECK_DISABLE_UPDATES: '1',
       INDIEDECK_SMOKE_SECURITY: '1',
       INDIEDECK_REGISTRY: path.resolve('registry') },
@@ -196,6 +200,7 @@ try {
   if (smokeOutput.includes('[renderer:error]')) throw new Error('A renderer exception occurred during the desktop flow.');
   const requiredSmokeMarkers = [
     '[smoke] rendered 3 game rows', '[smoke] exact-file confirmation',
+    '[smoke] duplicate translator invalidated preview and preserved conflicting settings',
     '[smoke] font opt-out', '[smoke] existing external TMP atlas', '[smoke] RPG Maker', '[smoke] ZIP → explicit product/edition grouping',
     '[smoke] launcher update mock flow',
     '[smoke] quick results',
@@ -207,7 +212,11 @@ try {
     '[smoke] browser companion metadata',
     '[smoke] library keyboard focus and settings navigation',
     '[smoke] old/current options',
+    '[smoke] manual dual-loader reinstall',
     '[smoke] nested manual plugin',
+    '[smoke] pending save, mod switch and removal blocked install, font, cleanup and fresh actions; late reinstall refused, game unchanged and controls rechecked',
+    '[smoke] settings preview and discard available, mod writes held before scanning and recovery priority rechecked',
+    '[smoke] one hold notice after recheck, other priorities, cancel, game switch, reload and focusable backup log verified',
     '[smoke] fresh translator install after forced cleanup',
     '[smoke] fresh install conflict → review/cancel',
     '[smoke] fresh font scan failure',

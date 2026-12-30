@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { findConfigPath, gte, parseIni, planConfigChanges, readGameConfig, readReviewedIni, writeGameConfig,
   type ConfigSchema, type GameProfile, type Registry } from '@indiedeck/core';
@@ -14,17 +15,38 @@ export type KeyReview = {
 };
 type Confirm = (review: KeyReview) => Promise<boolean>;
 
+// Only the active runtime file can be a credential source or destination.
+// Re-run discovery after the dialog, even if the first INI still has identical bytes.
+async function target(schema: ConfigSchema, game: GameProfile) {
+  const installed = game.installedTranslators.filter(item => item.translatorId === translator);
+  if (game.engineId !== 'unity' || installed.length !== 1 || !installed[0]?.variantId) throw new Error('game');
+  const location = await findConfigPath(schema, game);
+  if (!location?.exists || location.variant !== installed[0].variantId) throw new Error('game');
+  const file = path.resolve(game.path, location.path);
+  const stat = await lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new Error('game');
+  return { location, file, stat, installed: installed[0] };
+}
+
+async function recheck(game: GameProfile, reviewed: Awaited<ReturnType<typeof inspect>>) {
+  const current = await target(reviewed.schema, game).catch(() => undefined);
+  if (!current || current.file !== reviewed.file || current.location.variant !== reviewed.location.variant ||
+      current.stat.dev !== reviewed.stat.dev || current.stat.ino !== reviewed.stat.ino ||
+      current.stat.ctimeNs !== reviewed.stat.ctimeNs || current.stat.mtimeNs !== reviewed.stat.mtimeNs) {
+    throw new Error('stale');
+  }
+  const bytes = await readReviewedIni(current.file).catch(() => undefined);
+  if (!bytes?.equals(reviewed.original)) throw new Error('stale');
+}
+
 // Called only for one selected game. The renderer cannot supply a path, section,
 // endpoint URL or secret destination. No key or INI content in the review DTO.
 async function inspect(registry: Registry, game: GameProfile) {
   const schemas = registry.configSchemas as Map<string, ConfigSchema>;
   const schema = schemas.get(translator);
-  const installed = game.installedTranslators.filter(item => item.translatorId === translator);
-  if (!schema || game.engineId !== 'unity' || installed.length !== 1) throw new Error('game');
-  const location = await findConfigPath(schema, game);
-  if (!location?.exists || location.variant !== installed[0]?.variantId) throw new Error('game');
-  const file = path.resolve(game.path, location.path);
-  const original = await readReviewedIni(file);
+  if (!schema) throw new Error('game');
+  const selected = await target(schema, game);
+  const original = await readReviewedIni(selected.file);
   const duplicates = new Set<string>();
   const ini = parseIni(original.toString('utf8'), duplicates);
   for (const [section, keys] of [['DeepLLegitimate', ['ApiKey', 'Free']], ['Service', ['Endpoint', 'FallbackEndpoint']]] as const) {
@@ -38,22 +60,23 @@ async function inspect(registry: Registry, game: GameProfile) {
   const key = ini.DeepLLegitimate?.ApiKey ?? '';
   const free = ini.DeepLLegitimate?.Free;
   if (free && !/^(true|false)$/i.test(free)) throw new Error('ambiguous');
-  return { file, original, key, free: free ? /^true$/i.test(free) : key.endsWith(':fx'),
-    explicitServer: Boolean(free), schema, schemas, location, service: ini.Service, installed: installed[0]! };
+  return { ...selected, original, key, free: free ? /^true$/i.test(free) : key.endsWith(':fx'),
+    explicitServer: Boolean(free), schema, schemas, service: ini.Service };
 }
 
 export async function importGameKey(registry: Registry, game: GameProfile, vault: DeepLVault, name: string, confirm: Confirm) {
   if (typeof name !== 'string' || !name.trim() || name.length > 64 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|[a-z0-9._-]{20,}|:fx\b/iu.test(name)) throw new Error('invalid');
-  const { file, original, key, free } = await inspect(registry, game);
+  const reviewed = await inspect(registry, game);
+  const { file, key, free } = reviewed;
   if (!key) throw new Error('noKey');
   if (name.toLowerCase().includes(key.toLowerCase().replace(/:fx$/, ''))) throw new Error('invalid');
   if (!await confirm({ action: 'import', file, name, free, replacesKey: false })) return null;
-  if (!(await readReviewedIni(file)).equals(original)) throw new Error('stale');
+  await recheck(game, reviewed);
   return vault.add(name, key, free);
 }
 
 export async function applyGameKey(registry: Registry, game: GameProfile, vault: DeepLVault, id: string,
-  role: 'primary' | 'fallback', confirm: Confirm) {
+  role: 'primary' | 'fallback', confirm: Confirm, recoveryHome?: string) {
   if (role !== 'primary' && role !== 'fallback') throw new Error('invalid');
   const reviewed = await inspect(registry, game);
   const { file, original, schema, schemas, installed, service } = reviewed;
@@ -61,7 +84,9 @@ export async function applyGameKey(registry: Registry, game: GameProfile, vault:
   const version = current.detected.version;
   if (!version || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version) || !gte(version, '5.5.2') ||
       (installed.version && !gte(installed.version, '5.5.2'))) throw new Error('version');
-  if (current.location.path !== reviewed.location.path || !(await readReviewedIni(file)).equals(original)) throw new Error('stale');
+  if (!current.location.exists || current.location.path !== reviewed.location.path ||
+      current.location.variant !== reviewed.location.variant) throw new Error('stale');
+  await recheck(game, reviewed);
   const item = await vault.get(id);
   const selected = role === 'primary' ? service?.Endpoint : service?.FallbackEndpoint;
   const other = role === 'primary' ? service?.FallbackEndpoint : service?.Endpoint;
@@ -80,7 +105,7 @@ export async function applyGameKey(registry: Registry, game: GameProfile, vault:
     replacesKey: Boolean(reviewed.key && reviewed.key !== item.key) })) return null;
   const active = await vault.get(id);
   if (active.key !== item.key || active.free !== item.free) throw new Error('stale');
-  if (!(await readReviewedIni(file)).equals(original)) throw new Error('stale');
-  const saved = await writeGameConfig(game, current, plan, { expectedOriginal: original });
-  return { changed: true, backup: saved.backup };
+  await recheck(game, reviewed);
+  const saved = await writeGameConfig(game, current, plan, { expectedOriginal: original, recoveryHome });
+  return { changed: true, backup: saved.backup, ...(saved.recoveryPending ? { recoveryPending: true } : {}) };
 }

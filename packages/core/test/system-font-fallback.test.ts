@@ -269,7 +269,8 @@ test('preview is read-only and saving patches the fallback alone, retaining the 
 });
 
 const official = process.env.INDIEDECK_XUNITY_564_FIXTURE;
-if (official) test('the pinned 5.6.4 package provides the IL2CPP assembly evidence without launching a binary', async t => {
+test('the pinned 5.6.4 package provides the IL2CPP assembly evidence without launching a binary', async t => {
+  if (!official) return t.skip('Set INDIEDECK_XUNITY_564_FIXTURE to the official BepInEx IL2CPP 5.6.4 ZIP.');
   windowsFixture(t, 'zip');
   const stat = fs.lstatSync(official);
   assert.ok(stat.isFile() && stat.size === 764228);

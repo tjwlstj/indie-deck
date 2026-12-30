@@ -17,9 +17,13 @@ import { renderLauncherUpdates } from './updates.js';
 import { renderStoreSettings } from './stores.js';
 import { validScanDepth } from '../scan-model.js';
 import { renderSecuritySettings } from './security.js';
+import { syncLocalService } from './local-service.js';
+import { syncManagedService } from './managed-service.js';
 
 export function setSettingsMutationDisabled() {
   const disabled = mutationBlocked();
+  syncLocalService();
+  syncManagedService();
   const keys = $('deeplLibrary')?.querySelector('fieldset');
   if (keys) keys.disabled = disabled || keys.hasAttribute('aria-busy');
   for (const id of ['uiLocale', 'targetLanguage', 'sourceLanguage', 'endpoint', 'saveDefaults', 'scanDepth', 'saveScanSettings', 'addRoot', 'rescanRoots', 'importArchive']) {

@@ -175,6 +175,11 @@ test('library labels and visibility controls keep hidden artwork inert and prese
       saveResponse = async value => { if (first) { first = false; return pending.promise; } return value; };
       const before = saves.length; selectFilter('libraryPurchaseFilter', 'gog'); await waitFor(() => saves.length === before + 1);
       selectFilter('libraryAdultFilter', 'only'); assert.equal(store.libraryPreferences.adultFilter, 'only');
+      // A reload discards renderer continuations. The last change must
+      // already be in the main process even while the first save is pending.
+      assert.equal(saves.length, before + 2);
+      assert.equal(saves.at(-1).purchaseFilter, 'gog');
+      assert.equal(saves.at(-1).adultFilter, 'only');
       pending.resolve(defaultLibraryPreferences()); await waitFor(() => saves.length === before + 2);
       assert.equal(store.libraryPreferences.adultFilter, 'only'); assert.equal(store.libraryPreferences.purchaseFilter, 'gog');
       saveResponse = async value => value; selectFilter('libraryPurchaseFilter', 'all'); selectFilter('libraryAdultFilter', 'all');
